@@ -217,6 +217,69 @@ fn p99_ms(v: &mut [u32]) -> Option<f64> {
     percentile(v, 99.0).map(ms)
 }
 
+/// One row of the land gate.
+#[derive(Debug, PartialEq)]
+struct LandGate {
+    name: &'static str,
+    /// The p99 of what it judges, `None` if there was nothing to judge.
+    p99: Option<f64>,
+    /// Left out because they overlapped a restart.
+    over_restart: usize,
+    /// Whether the run had agents that land this way.
+    expected: bool,
+}
+
+/// The land p99s the gate judges: every land request the client waited
+/// for, whatever the answer (a slow 409 or 503 is a slow land too), and
+/// `leep land` runs apart, the lands of a CLI soak, each timed from its own
+/// start, the command's own resends included. A request or run that
+/// overlapped a restart is not judged: it waited the restart out.
+fn land_gates(
+    st: &crate::shared::StatsInner,
+    restarts: &[crate::shared::ChaosEvent],
+    args: &crate::config::Args,
+) -> [LandGate; 2] {
+    let gate = |name, route: &str, expected| {
+        let spans = st.land_spans.get(route).map_or(&[][..], Vec::as_slice);
+        let (over, judged): (Vec<_>, Vec<_>) = spans
+            .iter()
+            .partition(|(from, to, _)| restarts.iter().any(|e| e.overlaps(*from, *to)));
+        let mut us: Vec<u32> = judged.iter().map(|(_, _, us)| *us).collect();
+        LandGate {
+            name,
+            p99: p99_ms(&mut us),
+            over_restart: over.len(),
+            expected,
+        }
+    };
+    [
+        gate("land p99 (client, ms)", "land", args.agents > 0),
+        gate("leep land p99 (ms)", "cli.land", args.cli_agents > 0),
+    ]
+}
+
+/// A land gate's threshold row, and whether it passed: `None` for a row the
+/// run had no agents for. Where lands were expected and none can be judged,
+/// the row says so, as the other gates not judged do.
+fn land_gate_row(g: &LandGate, limit_ms: f64) -> Option<(Value, Option<bool>)> {
+    let note =
+        (g.over_restart > 0).then(|| format!("{} over a restart not judged", g.over_restart));
+    let Some(p) = g.p99 else {
+        let why = note.unwrap_or_else(|| "none ran".into());
+        return g.expected.then(|| {
+            (
+                json!({ "name": g.name, "limit": limit_ms, "value": null, "pass": null, "note": why }),
+                None,
+            )
+        });
+    };
+    let pass = p <= limit_ms;
+    Some((
+        json!({ "name": g.name, "limit": limit_ms, "value": p, "pass": pass, "note": note }),
+        Some(pass),
+    ))
+}
+
 /// Record what the whole run is judged on. `run_secs` is when the swarm
 /// stopped, which is what was measured: the report is written after the final
 /// verify, which can end an hour later.
@@ -250,6 +313,7 @@ pub fn write(i: Inputs) -> Result<bool> {
     let mut land_us: Vec<u32> = st.land_samples.iter().map(|(_, us)| *us).collect();
     let land = dist(land_us.clone());
     let land_p99 = p99_ms(&mut land_us);
+    let land_gates = land_gates(&st, &sh.chaos.lock().unwrap(), args);
     let mut windows: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (t, us) in &st.land_samples {
         windows.entry(t / 60).or_default().push(*us);
@@ -322,17 +386,17 @@ pub fn write(i: Inputs) -> Result<bool> {
     // ---- thresholds ----
     let mut thresholds = Vec::new();
     let limit_ms = args.max_land_p99.as_secs_f64() * 1000.0;
-    if let Some(p) = land_p99 {
-        let pass = p <= limit_ms;
-        thresholds.push(
-            json!({ "name": "land p99 (client, ms)", "limit": limit_ms, "value": p, "pass": pass }),
-        );
-        if !pass {
+    for g in &land_gates {
+        let Some((row, pass)) = land_gate_row(g, limit_ms) else {
+            continue;
+        };
+        thresholds.push(row);
+        if let (Some(false), Some(p)) = (pass, g.p99) {
             push_violation(
                 sh,
                 run_secs,
                 "threshold_land_p99",
-                format!("land p99 {p} ms exceeds {limit_ms} ms"),
+                format!("{} {p} exceeds {limit_ms} ms", g.name),
             );
         }
     }
@@ -351,7 +415,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        (_, _, limit) => thresholds.push(json!({ "name": "server RSS slope (MiB/h)", "limit": limit, "value": fit.slope_mib_per_hour.map(round2), "pass": true, "note": fit.why_not.clone().or_else(|| limit.is_none().then(|| "reported, not judged".to_string())) })),
+        (_, _, limit) => thresholds.push(json!({ "name": "server RSS slope (MiB/h)", "limit": limit, "value": fit.slope_mib_per_hour.map(round2), "pass": null, "note": fit.why_not.clone().or_else(|| limit.is_none().then(|| "reported, not judged".to_string())) })),
     }
     match (ceiling.evaluated, ceiling.over_mib) {
         (true, Some(over)) => {
@@ -369,7 +433,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        _ => thresholds.push(json!({ "name": "server RSS over its bounds at the end (MiB)", "limit": args.max_rss_over_bounds_mib, "value": null, "pass": true, "note": ceiling.why_not })),
+        _ => thresholds.push(json!({ "name": "server RSS over its bounds at the end (MiB)", "limit": args.max_rss_over_bounds_mib, "value": null, "pass": null, "note": ceiling.why_not })),
     }
     match (held.evaluated, held.kib_per_land) {
         (true, Some(k)) => {
@@ -386,7 +450,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        _ => thresholds.push(json!({ "name": "server memory outside caches (KiB per land)", "limit": args.max_held_kib_per_land, "value": held.kib_per_land, "pass": true, "note": held.why_not })),
+        _ => thresholds.push(json!({ "name": "server memory outside caches (KiB per land)", "limit": args.max_held_kib_per_land, "value": held.kib_per_land, "pass": null, "note": held.why_not })),
     }
     match (held.evaluated, held.index_kib_per_land) {
         (true, Some(k)) => {
@@ -403,7 +467,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        _ => thresholds.push(json!({ "name": "server segment indexes (KiB per land)", "limit": args.max_index_kib_per_land, "value": held.index_kib_per_land, "pass": true, "note": held.why_not })),
+        _ => thresholds.push(json!({ "name": "server segment indexes (KiB per land)", "limit": args.max_index_kib_per_land, "value": held.index_kib_per_land, "pass": null, "note": held.why_not })),
     }
     match &held_slope {
         Ok(m) => {
@@ -420,7 +484,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        Err(why) => thresholds.push(json!({ "name": "server memory outside caches (MiB/h)", "limit": args.max_held_mib_h, "value": held.mib_per_hour.map(round2), "pass": true, "note": why })),
+        Err(why) => thresholds.push(json!({ "name": "server memory outside caches (MiB/h)", "limit": args.max_held_mib_h, "value": held.mib_per_hour.map(round2), "pass": null, "note": why })),
     }
     let name = "server memory outside caches and segment indexes (MiB/h)";
     match (&held_slope, held.rest_mib_per_hour) {
@@ -438,7 +502,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        (why, m) => thresholds.push(json!({ "name": name, "limit": args.max_held_rest_mib_h, "value": m.map(round2), "pass": true, "note": why.as_ref().err() })),
+        (why, m) => thresholds.push(json!({ "name": name, "limit": args.max_held_rest_mib_h, "value": m.map(round2), "pass": null, "note": why.as_ref().err() })),
     }
     if let Some(p) = &tr.pg {
         let pass = p.deadlocks == 0;
@@ -478,7 +542,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        None => thresholds.push(json!({ "name": "blob store size ratio, second half (max)", "limit": args.max_blob_store_ratio, "value": null, "pass": true, "note": "no automatic delta repack ran in the second half" })),
+        None => thresholds.push(json!({ "name": "blob store size ratio, second half (max)", "limit": args.max_blob_store_ratio, "value": null, "pass": null, "note": "no automatic delta repack ran in the second half" })),
     }
     // Derived segments (ADR 0104, 0105): passes ran under the load, sealed,
     // and in mode retire deleted rows, in every family. Counted over every
@@ -680,6 +744,13 @@ pub fn write(i: Inputs) -> Result<bool> {
     }
     if c("land_conflicts") == 0 && args.duration.as_secs() >= 60 {
         warnings.push("no land ever conflicted; the conflict paths were not exercised".into());
+    }
+    let slope_judged = fit.evaluated && fit.slope_mib_per_hour.is_some();
+    if let (Some(limit), false) = (args.max_rss_slope_mib_h, slope_judged) {
+        warnings.push(format!(
+            "--max-rss-slope-mib-h {limit} was not judged: {}",
+            fit.why_not.as_deref().unwrap_or("no reason given")
+        ));
     }
 
     let violations: Vec<Violation> = sh.violations.lock().unwrap().clone();
@@ -986,10 +1057,10 @@ pub fn write(i: Inputs) -> Result<bool> {
             t["name"].as_str().unwrap_or(""),
             t["value"],
             t["limit"],
-            if t["pass"].as_bool().unwrap_or(true) {
-                "ok"
-            } else {
-                "EXCEEDED"
+            match t["pass"].as_bool() {
+                Some(true) => "ok",
+                Some(false) => "EXCEEDED",
+                None => "not judged",
             },
             t["note"]
                 .as_str()
@@ -1157,6 +1228,81 @@ mod tests {
             .note
             .unwrap()
             .contains("answered no scrape; that is over the 90 s"));
+    }
+
+    /// The land gate takes every answer, not only 200s, and `leep land`
+    /// runs on their own row; the throughput samples stay lands only. What
+    /// overlapped a restart is left out, and counted.
+    #[test]
+    fn the_land_gate_judges_every_answer_and_leep_land_runs() {
+        let args = <crate::config::Args as clap::Parser>::parse_from(["leep-soak"]);
+        let gate = |name, p99, over_restart| LandGate {
+            name,
+            p99,
+            over_restart,
+            expected: true,
+        };
+        let stats = crate::shared::Stats::default();
+        stats.record("land", 200, 1_000, 1);
+        stats.land_span("land", 1.0, 1.0, 1_000);
+        stats.record("land", 409, 9_000_000, 11);
+        stats.land_span("land", 2.0, 11.0, 9_000_000);
+        let st = stats.0.lock().unwrap();
+        assert_eq!(st.land_samples.len(), 1, "throughput counts lands only");
+        assert_eq!(
+            land_gates(&st, &[], &args),
+            [
+                gate("land p99 (client, ms)", Some(9000.0), 0),
+                gate("leep land p99 (ms)", None, 0)
+            ]
+        );
+        // A restart from 5 s to 6 s: the slow land spanned it.
+        let restart = ChaosEvent {
+            start: 5.0,
+            end: Some(6.0),
+            kind: "SIGTERM".into(),
+        };
+        assert_eq!(
+            land_gates(&st, std::slice::from_ref(&restart), &args)[0],
+            gate("land p99 (client, ms)", Some(1.0), 1)
+        );
+        drop(st);
+        let cli = crate::shared::Stats::default();
+        cli.land_span("cli.land", 3.0, 10.0, 7_000_000);
+        let st = cli.0.lock().unwrap();
+        assert_eq!(
+            land_gates(&st, &[], &args)[1],
+            gate("leep land p99 (ms)", Some(7000.0), 0)
+        );
+        assert_eq!(
+            land_gates(&st, &[restart], &args)[1],
+            gate("leep land p99 (ms)", None, 1)
+        );
+    }
+
+    /// A gate with nothing to judge is a "not judged" row where its agents
+    /// ran, and no row where none did.
+    #[test]
+    fn a_land_gate_without_lands_is_not_judged() {
+        let g = |p99, over_restart, expected| LandGate {
+            name: "leep land p99 (ms)",
+            p99,
+            over_restart,
+            expected,
+        };
+        let (row, pass) = land_gate_row(&g(None, 0, true), 5000.0).unwrap();
+        assert_eq!(
+            (row["pass"].clone(), row["note"].clone(), pass),
+            (Value::Null, json!("none ran"), None)
+        );
+        let (row, _) = land_gate_row(&g(None, 2, true), 5000.0).unwrap();
+        assert_eq!(row["note"], json!("2 over a restart not judged"));
+        assert!(land_gate_row(&g(None, 0, false), 5000.0).is_none());
+        let (row, pass) = land_gate_row(&g(Some(6000.0), 1, true), 5000.0).unwrap();
+        assert_eq!((row["pass"].clone(), pass), (json!(false), Some(false)));
+        assert_eq!(row["note"], json!("1 over a restart not judged"));
+        let (row, pass) = land_gate_row(&g(Some(10.0), 0, true), 5000.0).unwrap();
+        assert_eq!((row["note"].clone(), pass), (Value::Null, Some(true)));
     }
 
     /// A slot per incarnation, whatever the counters: a new process whose

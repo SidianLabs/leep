@@ -135,6 +135,10 @@ annotation naming the check: several of those in a row on one check are
 worth a look. A value missing from the third pair fails, and the script
 runs at most one extra pair (ADR 0081, amendment of 2026-12-27). A value that no A run reports (statements, before ADR 0081)
 is skipped, and the totals name it and leave it out of the judged checks.
+A swarm or land-bench run whose `--metrics` pages could not be read
+writes `metrics_unread: true` and null counts; such a run, A or B, fails
+the comparison at once with a line naming it, before any check is judged,
+so a failed scrape is never taken for a server without the metric.
 A value that some runs of one side report and others do not, or that A
 reports and B does not, fails, as does a results file with no rows and
 lands/s of zero on the B side. `scripts/perf-ratio.sh` stops with an error

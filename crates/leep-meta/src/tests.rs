@@ -157,8 +157,8 @@ async fn sqlite_detects_corruption() {
     ));
 }
 
-/// A damaged row fails `get_parents` with the same kind of error as
-/// `get_changesets`. The damage: another changeset's bytes, bytes that do
+/// A damaged row fails `get_parents` and `get_changesets_within` with the
+/// same kind of error as `get_changesets`. The damage: another changeset's bytes, bytes that do
 /// not decode, both again large enough to decode off the worker, and a
 /// frame naming a dictionary the store lacks. A good row asked for in the
 /// same call does not hide the error, and still reads on its own after.
@@ -194,7 +194,8 @@ async fn check_damaged_rows_fail_parents_reads(
         damage(id, bytes).await;
         let whole = s.get_changesets(&[good, id]).await;
         let parents = s.get_parents(&[good, id]).await;
-        let (Err(whole), Err(parents)) = (whole, parents) else {
+        let within = s.get_changesets_within(&[good, id], usize::MAX).await;
+        let (Err(whole), Err(parents), Err(within)) = (whole, parents, within) else {
             panic!("row {n} read");
         };
         assert_eq!(
@@ -202,7 +203,215 @@ async fn check_damaged_rows_fail_parents_reads(
             std::mem::discriminant(&parents),
             "row {n}: {whole:?} against {parents:?}"
         );
+        assert_eq!(
+            std::mem::discriminant(&whole),
+            std::mem::discriminant(&within),
+            "row {n}: {whole:?} against {within:?}"
+        );
         assert_eq!(s.get_parents(&[good]).await.unwrap(), vec![Some(vec![])]);
+    }
+}
+
+/// Reads within a budget answer what `get_changesets` does, whether the
+/// store's cut is looser than the budget (the client stops), as close as
+/// it gets, or tighter (the server stops first and its answer says where):
+/// the contract check at each, then a request of 300 ids, longer than one
+/// SQLite query and large enough to decode in parts side by side, asked
+/// again from each stop.
+async fn check_reads_within_any_cut(s: &dyn MetaStore, ratio: &HeldPerSent) {
+    let mut ids = Vec::new();
+    for n in 0..40 {
+        let c = Changeset {
+            message: "r".repeat((n as usize * 40_009) % 120_000),
+            ..cs(5000 + n)
+        };
+        ids.push(s.put_changeset(&c).await.unwrap());
+    }
+    let ask: Vec<ChangesetId> = (0..300u32)
+        .map(|i| match i % 7 {
+            3 => ChangesetId(Hash::of_blob(&i.to_le_bytes())),
+            5 => ids[(i as usize / 3) % ids.len()],
+            _ => ids[i as usize % ids.len()],
+        })
+        .collect();
+    let whole = s.get_changesets(&ask).await.unwrap();
+    for r in [RATIO_ONE, RATIO_FIRST, RATIO_MAX] {
+        ratio.set(r);
+        leep_core::memory::check_reads_within(s).await;
+        for budget in [0, 300_000, 3_000_000, usize::MAX] {
+            ratio.set(r);
+            let (mut at, mut reads) = (0, 0);
+            while at < ask.len() {
+                let got = s.get_changesets_within(&ask[at..], budget).await.unwrap();
+                assert!(!got.is_empty(), "ratio {r} budget {budget} at {at}");
+                assert_eq!(
+                    got[..],
+                    whole[at..at + got.len()],
+                    "ratio {r} budget {budget} at {at}"
+                );
+                at += got.len();
+                reads += 1;
+            }
+            if budget == usize::MAX {
+                assert_eq!(reads, 1, "ratio {r}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqlite_reads_within_hold_with_any_cut() {
+    let s = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
+    check_reads_within_any_cut(&s, &s.held_per_sent).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_reads_within_hold_with_any_cut() {
+    let Some((s, _schema)) = pg_store("withincut").await else {
+        return;
+    };
+    check_reads_within_any_cut(&s, &s.held_per_sent).await;
+}
+
+/// Answer `css` as a cut read would: the server sends rows while the stored
+/// bytes before each are under the cut, then the store decodes. Gives the
+/// answer, the held bytes decoded and the rows sent.
+async fn cut_read(
+    codec: &Arc<codec::Codec>,
+    ratio: &HeldPerSent,
+    css: &[Changeset],
+    packed: bool,
+    budget: usize,
+) -> (Vec<Option<Changeset>>, usize, usize) {
+    let ids: Vec<ChangesetId> = css.iter().map(Changeset::id).collect();
+    let cut = ratio.cut(budget);
+    let (mut before, mut rows) = (0i64, Vec::new());
+    for (i, c) in css.iter().enumerate() {
+        if i > 0 && before >= cut {
+            break;
+        }
+        let plain = c.encode();
+        let data = if packed {
+            zstd::bulk::compress(&plain, 3).unwrap()
+        } else {
+            plain
+        };
+        before += data.len() as i64;
+        rows.push((i, Some(data)));
+    }
+    let sent = rows.len();
+    let (got, held) = within_decoding(codec, ratio, &ids, rows, budget)
+        .await
+        .unwrap();
+    (got, held, sent)
+}
+
+/// A cut read decodes on the free CPU step permits but one, in parts of no
+/// more than about `DECODE_PART`, so a read of the read-ahead's allowance
+/// on a server with few permits runs as several parts in turn, not one long
+/// step; a small read stays in parts of at least `WITHIN_PART`.
+#[test]
+fn a_cut_read_decodes_in_bounded_parts_on_all_permits_but_one() {
+    let mib = 1usize << 20;
+    assert_eq!(within_parts(22 * mib, 8), (7, 7));
+    assert_eq!(within_parts(22 * mib, 1), (6, 1));
+    assert_eq!(within_parts(22 * mib, 0), (6, 1));
+    assert_eq!(within_parts(40 * mib, 4), (10, 3));
+    assert_eq!(within_parts(mib, 8), (4, 7));
+    assert_eq!(within_parts(mib, 2), (1, 1));
+    for total in [mib, 5 * mib, 22 * mib, 90 * mib] {
+        for free in 0..=16 {
+            let (n, side) = within_parts(total, free);
+            assert!(total.div_ceil(n) <= DECODE_PART, "{total} {free}");
+            assert!((1..=free.max(1)).contains(&side));
+            assert!(n == 1 || total / n >= WITHIN_PART.min(DECODE_PART / 2));
+        }
+    }
+}
+
+/// The bytes sent for a budget are the budget over the ratio, scaled
+/// before dividing: at the largest ratio a small budget still sends
+/// something, and none is off by a sixteenth's rounding.
+#[test]
+fn a_cut_is_scaled_before_it_is_divided() {
+    let ratio = HeldPerSent::default();
+    for r in [RATIO_ONE, RATIO_FIRST, 3 * RATIO_ONE + 5, RATIO_MAX] {
+        ratio.set(r);
+        for budget in [1usize, 100, 4095, 1 << 20, (1 << 20) + 7] {
+            let want = (budget as u128 * RATIO_ONE as u128 / r as u128) as i64;
+            assert_eq!(ratio.cut(budget), want, "ratio {r}, budget {budget}");
+        }
+    }
+    ratio.set(RATIO_MAX);
+    assert!(ratio.cut(4096) > 0);
+}
+
+/// Rows that hold far more per stored byte than the store has seen make
+/// the cut send many budgets' worth; decoding stops at the budget, so one
+/// read holds what was sent, twice the budget and at most one changeset
+/// per part. The reverse sends too little, and the ratio comes back in a few
+/// short reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_read_decodes_only_up_to_its_budget() {
+    let codec = Arc::new(codec::Codec::default());
+    let ratio = HeldPerSent::default();
+    let budget = 1 << 20;
+    let make = |n: i64, len: usize| Changeset {
+        message: format!("{n:08}{}", "ab".repeat(len / 2)),
+        ..cs(9000 + n)
+    };
+    let plain: Vec<Changeset> = (0..1000).map(|n| make(n, 2_000)).collect();
+    let wide: Vec<Changeset> = (1000..1200).map(|n| make(n, 200_000)).collect();
+    let one = leep_core::heap_size::changeset_held(&wide[0]);
+    let check = |css: &[Changeset], got: &[Option<Changeset>]| {
+        assert!(!got.is_empty());
+        for (c, g) in css.iter().zip(got) {
+            assert_eq!(g.as_ref(), Some(c));
+        }
+        let before: usize = css[..got.len() - 1]
+            .iter()
+            .map(leep_core::heap_size::changeset_held)
+            .sum();
+        assert!(before < budget);
+    };
+
+    let (got, _, _) = cut_read(&codec, &ratio, &plain, false, budget).await;
+    check(&plain, &got);
+    let ordinary = ratio.cut(budget);
+
+    let (got, held, sent) = cut_read(&codec, &ratio, &wide, true, budget).await;
+    check(&wide, &got);
+    let stored: usize = wide[..sent]
+        .iter()
+        .map(|c| zstd::bulk::compress(&c.encode(), 3).unwrap().len())
+        .sum();
+    let decoded: usize = wide[..sent]
+        .iter()
+        .map(leep_core::heap_size::changeset_held)
+        .sum();
+    assert!(
+        decoded / stored >= 50,
+        "{decoded} held from {stored} stored"
+    );
+    assert!(decoded > 10 * budget, "sent {sent} rows holding {decoded}");
+    let parts = std::thread::available_parallelism().map_or(8, |n| n.get());
+    assert!(
+        held <= 2 * budget + parts * one,
+        "decoded {held} for a budget of {budget}"
+    );
+    assert!(ratio.cut(budget) < ordinary / 10);
+
+    let mut at = 0;
+    for reads in 1.. {
+        let (got, _, sent) = cut_read(&codec, &ratio, &plain[at..], false, budget).await;
+        assert!(sent >= 1);
+        check(&plain[at..], &got);
+        at += got.len();
+        if ratio.cut(budget) >= ordinary / 2 {
+            assert!(reads <= 10, "{reads} reads to come back");
+            break;
+        }
+        assert!(at < plain.len(), "the ratio did not come back");
     }
 }
 

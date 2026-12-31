@@ -5,7 +5,8 @@ One runbook for every alert in
 (see [OPERATIONS.md](OPERATIONS.md#suggested-alerts)).
 Each alert's `runbook_url` annotation points at its section here; the anchor is
 the alert name in lower case (`#leeplandexhausted`). `scripts/check-runbooks.sh`
-fails CI when an alert has no section or a section has no alert, so the two
+fails CI when an alert has no section or a section has no alert, or when the
+[alert index](#alert-index) misses an alert or disagrees with its rule, so they
 cannot drift apart.
 
 Every runbook has the same parts:
@@ -54,13 +55,14 @@ every runbook.
 | [LeepMirrorDown](#leepmirrordown) | page | a git mirror's metrics endpoint has not been scrapable for 5 minutes |
 | [LeepMirrorLagging](#leepmirrorlagging) | page | a mirrored ref has differed between Leep and git for 10 minutes while the mirror retries |
 | [LeepMirrorStuck](#leepmirrorstuck) | ticket | a mirrored ref is diverged, rewound, refused, remote-ahead or deleted in Leep for 15 minutes |
+| [LeepMirrorLandBranchFailing](#leepmirrorlandbranchfailing) | ticket | a land branch has stayed on the remote for an hour because it conflicts or was refused |
 | [LeepBackupStale](#leepbackupstale) | ticket | no backup has passed its check for 2 days (or ever) |
 | [LeepBackupCheckFailed](#leepbackupcheckfailed) | ticket | the newest backup is sealed but did not pass its check |
 | [LeepBackupSlow](#leepbackupslow) | ticket | backup duration is growing week on week |
 | [LeepBackupVerifyFailed](#leepbackupverifyfailed) | ticket | the weekly `backup-verify` failed or has not passed in 9 days |
 | [LeepRestoreDrillOverdue](#leeprestoredrilloverdue) | ticket | no passing restore drill in 35 days |
 | [LeepGcStale](#leepgcstale) | ticket | `leep-server gc` has not succeeded in 3 days |
-| [LeepUnreachableGcStale](#leepunreachablegcstale) | ticket | the changeset sweep has not succeeded in 3 days (once it has run) |
+| [LeepUnreachableGcStale](#leepunreachablegcstale) | ticket | the changeset sweep's condemn or collect has not succeeded in 3 days (once it has run) |
 | [LeepChangesetRescueBurst](#leepchangesetrescueburst) | ticket | writers rescue more than one condemned changeset a second for 15 minutes |
 | [LeepChangesetDoomStuck](#leepchangesetdoomstuck) | ticket | writers get 409 on a changeset delete announced and never settled |
 | [LeepGcFenceFlagStuck](#leepgcfenceflagstuck) | ticket | the changeset fence flag has been up for a day |
@@ -2059,8 +2061,10 @@ grows by the hour; a disaster now loses everything since.
      the metadata);
    - blob copy errors (S3 credentials, permissions on `--out`, a full disk).
 4. Free space and permissions where `--out` lives: `df -h /backups`.
-5. The newest sealed snapshot: `ls /backups/leep/snapshots | tail -3` and `jq
-   '{name, created_at, snapshot_taken_at, check, elapsed_secs}'
+5. The newest sealed snapshots, by the time their manifests record (names
+   given with `--name` need not sort by time): `jq -r '"\(.snapshot_taken_at)
+   \(.name)"' /backups/leep/snapshots/*/manifest.json | sort -n | tail -3`, and
+   `jq '{name, created_at, snapshot_taken_at, check, elapsed_secs}'
    /backups/leep/snapshots/NAME/manifest.json`. A snapshot directory without a
    `manifest.json` is an interrupted run; ignore or delete it.
 
@@ -2365,9 +2369,19 @@ the job's flags and the servers' `--request-timeout`, and the store sizes.
 
 ## LeepUnreachableGcStale
 
-**Meaning.** `leep-server gc --unreachable` (the changeset sweep, ADR 0059)
-has not exited successfully in 3 days, by the [wrapper](#cron-wrappers)'s
-`leep_gc_unreachable_last_success_timestamp_seconds`. **Ticket.**
+**Meaning.** The collect of `leep-server gc --unreachable` (the changeset
+sweep, ADR 0059) has not exited successfully in 3 days, by the
+[wrapper](#cron-wrappers)'s
+`leep_gc_unreachable_collect_last_success_timestamp_seconds`; on a crontab
+not yet changed to [the two job names](OPERATIONS.md#changeset-garbage-collection),
+by `leep_gc_unreachable_last_success_timestamp_seconds`, which a condemn
+that succeeds keeps fresh, so change it. It also fires when the condemn
+has not succeeded in 3 days, by
+`leep_gc_unreachable_condemn_last_success_timestamp_seconds`: a collect
+with nothing condemned succeeds and deletes nothing. And it fires for a job
+that has run (`..._last_run_timestamp_seconds`) and never succeeded, which
+has no success line to be old. A sweep that has never run raises
+nothing, since it is off by default. **Ticket.**
 
 **Impact.** Unreachable changesets accumulate as before the sweep existed.
 If a condemn ran and no collect finished since, the fence flag stays up
@@ -2376,7 +2390,8 @@ and every server reads fence rows for what it names
 
 **Diagnose.**
 
-1. The cron log and `leep_gc_unreachable_last_exit_code`. Common errors:
+1. The cron log, `leep_gc_unreachable_collect_last_exit_code` and
+   `leep_gc_unreachable_condemn_last_exit_code`. Common errors:
    - `another garbage collection is running (job, holder, Ns left)`: blob
      GC or the other sweep phase overlaps; or a killed run's lease, which
      lapses in 60 s.

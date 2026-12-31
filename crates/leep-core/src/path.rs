@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -45,6 +46,23 @@ impl RepoPath {
             || self.0 == dir
             || (self.0.starts_with(dir) && self.0.as_bytes().get(dir.len()) == Some(&b'/'))
     }
+}
+
+/// A path or prefix as a request gives it, as the repository path it names:
+/// empty and `.` components are dropped, so `src//lib`, `./src/lib`,
+/// `/src/lib/` and `src/./lib` all name `src/lib`, and `.` or `./` name the
+/// root (`""`). `..` is kept: no tree holds an entry of that name, and
+/// [`RepoPath::new`] refuses it. A path that needs no more than its outer
+/// slashes trimmed comes back borrowed, as that trim, so cursors made from
+/// it are what they were before this existed.
+pub fn normalize(path: &str) -> Cow<'_, str> {
+    let trimmed = path.trim_matches('/');
+    let dropped = |c: &str| c.is_empty() || c == ".";
+    if trimmed.is_empty() || !trimmed.split('/').any(dropped) {
+        return Cow::Borrowed(trimmed);
+    }
+    let kept: Vec<&str> = trimmed.split('/').filter(|c| !dropped(c)).collect();
+    Cow::Owned(kept.join("/"))
 }
 
 fn validate(s: &str) -> Result<(), Error> {
@@ -102,6 +120,31 @@ mod tests {
         for bad in ["", "/a", "a/", "a//b", "./a", "a/../b", "a\0b"] {
             assert!(RepoPath::new(bad).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn normalize_drops_empty_and_dot_components() {
+        for (given, want) in [
+            ("", ""),
+            ("/", ""),
+            (".", ""),
+            ("./", ""),
+            ("/././/", ""),
+            ("src", "src"),
+            ("/src/lib/", "src/lib"),
+            ("./src/lib", "src/lib"),
+            ("src//lib", "src/lib"),
+            ("src/./lib", "src/lib"),
+            ("./src//lib/./", "src/lib"),
+            ("src/.lib/..x", "src/.lib/..x"),
+            ("..", ".."),
+            ("src/../lib", "src/../lib"),
+        ] {
+            assert_eq!(normalize(given), want, "{given:?}");
+        }
+        // Nothing to drop: the outer trim itself, not a copy.
+        assert!(matches!(normalize("/src/lib/"), Cow::Borrowed("src/lib")));
+        assert!(matches!(normalize("./src"), Cow::Owned(_)));
     }
 
     #[test]

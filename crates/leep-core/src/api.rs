@@ -137,6 +137,16 @@
 //! protects is 400.
 //! `{rev}` tries a ref, then a full id, then `tags/{rev}`.
 //!
+//! A path in a query names a repository path once its empty and `.`
+//! components are dropped: `src//lib`, `./src/lib` and `/src/./lib/` all name
+//! `src/lib`, and `.` names the root. This holds for the `path` of `tree`,
+//! `log`, `provenance`, `last-change`, `review-refs`, `file`, `blame`, the
+//! line log and `search`, and the `prefix` of `files` and `diff`; a
+//! `last-change`, `review-refs`, `file`, `blame` or line log path that
+//! names the root is 400. `..` is not resolved: it names nothing, or is
+//! 400 where the path is checked (a followed log, `last-change`,
+//! `review-refs`, `file`, `blame`, the line log).
+//!
 //! A `POST` body is sent with `Content-Type: application/json` and a `PUT`
 //! body with `application/octet-stream`; another type is 415 `invalid`. A
 //! request with no `Content-Type` is accepted only when it carries an

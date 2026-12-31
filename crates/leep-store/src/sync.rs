@@ -70,9 +70,11 @@ pub struct SyncReport {
     pub completed: u64,
 }
 
-/// Do `data` hash to `hash`, as a file blob or as a tree node?
+/// Do `data` hash to `hash`, as a file blob or as a tree node? The bytes
+/// themselves, as `Repo::read_tree` checks them: a node that decodes to the
+/// right one but carries more bytes is not intact.
 pub fn blob_intact(hash: &Hash, data: &[u8]) -> bool {
-    Hash::of_blob(data) == *hash || TreeNode::decode(data).is_ok_and(|n| n.hash() == *hash)
+    pack::object_intact(hash, data)
 }
 
 /// A listing read a page at a time.
@@ -145,7 +147,10 @@ enum Outcome {
 /// The directories `data` names if it is the tree node `hash`, `None` if it
 /// is not a tree node.
 fn tree_dirs(hash: &Hash, data: &[u8]) -> Option<Vec<Hash>> {
-    let node = TreeNode::decode(data).ok().filter(|n| n.hash() == *hash)?;
+    if Hash::of_object(TreeNode::KIND, data) != *hash {
+        return None;
+    }
+    let node = TreeNode::decode(data).ok()?;
     Some(
         node.entries
             .values()
@@ -989,6 +994,37 @@ mod tests {
         let r = sync_blobs(&src, &dst, &opts()).await.unwrap();
         assert_eq!((r.copied, r.corrupt.len()), (1, 0));
         assert!(dst.contains(&node.hash()).await.unwrap());
+    }
+
+    /// A tree node with bytes after its encoding decodes to the right node,
+    /// but its bytes do not hash to its name, which `Repo::read_tree`
+    /// checks: it is corrupt here too, and not copied.
+    #[tokio::test]
+    async fn a_tree_node_with_trailing_bytes_is_corrupt() {
+        let (src, dst) = (MemoryBlobStore::new(), MemoryBlobStore::new());
+        let mut node = TreeNode::default();
+        node.entries.insert(
+            "d".into(),
+            TreeEntry::Dir {
+                tree: TreeNode::empty_hash(),
+            },
+        );
+        let mut bytes = node.encode();
+        assert!(blob_intact(&node.hash(), &bytes));
+        assert_eq!(
+            tree_dirs(&node.hash(), &bytes),
+            Some(vec![TreeNode::empty_hash()])
+        );
+        bytes.push(0);
+        assert_eq!(TreeNode::decode(&bytes).unwrap(), node, "still decodes");
+        assert!(!blob_intact(&node.hash(), &bytes));
+        assert_eq!(tree_dirs(&node.hash(), &bytes), None);
+        src.put_with_hash(node.hash(), Bytes::from(bytes))
+            .await
+            .unwrap();
+        let r = sync_blobs(&src, &dst, &opts()).await.unwrap();
+        assert_eq!((r.copied, r.corrupt.clone()), (0, vec![node.hash()]));
+        assert!(!dst.contains(&node.hash()).await.unwrap());
     }
 
     #[tokio::test]

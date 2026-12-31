@@ -4,7 +4,8 @@ use std::io::IsTerminal;
 
 use clap::Args;
 use leep_core::api::SearchResponse;
-use leep_core::outln;
+use leep_core::{outln, ChangesetId};
+use serde::Serialize;
 
 use super::{print_json, Remote};
 use crate::client::{SearchQuery, SEARCH_PAGE};
@@ -58,6 +59,16 @@ impl SearchArgs {
     }
 }
 
+/// `--json`: the server's answer and the full id searched, which a ref
+/// named on the first page may have moved from by the next
+/// (`--rev ID --after NEXT`).
+#[derive(Serialize)]
+struct Out<'a> {
+    rev: ChangesetId,
+    #[serde(flatten)]
+    resp: &'a SearchResponse,
+}
+
 /// `path:line:text`, one row per matching line.
 pub fn search_lines(resp: &SearchResponse) -> Vec<String> {
     resp.matches
@@ -99,7 +110,10 @@ pub fn run(r: &Remote, args: &SearchArgs) -> Result<i32> {
     };
     super::history::note_stale(resp.answered_at, resp.behind);
     if r.json {
-        print_json(&resp)?;
+        print_json(&Out {
+            rev: id,
+            resp: &resp,
+        })?;
         return Ok(0);
     }
     for line in search_lines(&resp) {

@@ -5,10 +5,16 @@
 # RUNBOOKS.md (or out of it, into the other docs) names a heading that does not
 # exist, if a doc carries its own copy of the rules (they live only in the
 # file), or if a doc sends lands to one instance without the submits, which land
-# too (ADR 0150). When python3 with PyYAML is available it also checks that the rules
-# parse and every rule has a severity, a summary and a runbook_url; when
-# promtool is on the PATH, it runs `promtool check rules` on the file and
-# `promtool test rules` on the tests beside it.
+# too (ADR 0150). It also fails if it finds no alerts or no sections at all (a
+# changed layout would otherwise pass with nothing checked), and if the
+# "## Alert index" table in RUNBOOKS.md does not have exactly one row per
+# alert, linking to its section, with the rule's severity. That severity is
+# read from the `severity:` line in each rule's block, without PyYAML, so the
+# index is checked the same way everywhere. When python3 with PyYAML is
+# available it also checks that the rules parse and every rule has a severity,
+# a summary and a runbook_url; when promtool is on the PATH, it runs
+# `promtool check rules` on the file and `promtool test rules` on the tests
+# beside it.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -43,8 +49,18 @@ for f in docs/*.md; do
     fail "$f sends POST /v1/land to one instance but not POST /v1/submit"
 done
 
-alerts=$(printf '%s\n' "$rules" | sed -nE 's/^[[:space:]]*-[[:space:]]+alert:[[:space:]]*([A-Za-z0-9_]+).*/\1/p')
+alerts=$(printf '%s\n' "$rules" | sed -nE 's/^[[:space:]]*-[[:space:]]+alert:[[:space:]]*([A-Za-z0-9_]+)[[:space:]]*(#.*)?$/\1/p')
 sections=$(sed -nE 's/^## (Leep[A-Za-z0-9]*)[[:space:]]*$/\1/p' "$RB")
+# Every uncommented `alert:` key must be in the one shape read above, so a
+# rule written another way (quoted, in braces) fails rather than going unchecked.
+while IFS= read -r line; do
+  text=${line#*:}
+  fail "$RULES line ${line%%:*} has an alert the check cannot read (write it '- alert: Name'): ${text#"${text%%[![:space:]]*}"}"
+done < <(printf '%s\n' "$rules" | grep -nE '(^[[:space:]]*(-[[:space:]]+)?|[{,][[:space:]]*)alert:' |
+  grep -vE '^[0-9]+:[[:space:]]*#' |
+  grep -vE '^[0-9]+:[[:space:]]*-[[:space:]]+alert:[[:space:]]*[A-Za-z0-9_]+[[:space:]]*(#.*)?$' || true)
+[ -n "$alerts" ] || fail "found no '- alert: <Name>' lines in $RULES"
+[ -n "$sections" ] || fail "found no '## Leep<Name>' sections in $RB"
 urls=$(printf '%s\n' "$rules" | grep -E '^[[:space:]]*runbook_url:' | grep -oE 'RUNBOOKS\.md#[A-Za-z0-9_-]+' | sed 's/^RUNBOOKS\.md#//' || true)
 
 # grep -q exits at its first match; fed by a pipe, that can kill the writer
@@ -69,6 +85,62 @@ while read -r name; do
   grep -qx "$name" <<<"$alerts" ||
     fail "$RB has a '## $name' section but $RULES has no such alert"
 done <<<"$sections"
+
+# The alert index: one row per alert, `| [Name](#name) | page or ticket | ... |`.
+# "name severity" per rule, from the first uncommented `severity:` key in its
+# block (at the start of a line or after `{` or `,`, so not inside a summary),
+# its value optionally quoted.
+severities=$(printf '%s\n' "$rules" | awk -v q="\"'" '
+  BEGIN { key = "(^|[{,])[ \t]*severity:[ \t]*[" q "]?[A-Za-z]+" }
+  /^[[:space:]]*-[[:space:]]+alert:/ { name = $0; sub(/.*alert:[[:space:]]*/, "", name); sub(/[^A-Za-z0-9_].*/, "", name); next }
+  name != "" && !/^[[:space:]]*#/ && match($0, key) {
+    sev = substr($0, RSTART, RLENGTH); sub(/.*severity:[ \t]*/, "", sev); gsub("[" q "]", "", sev)
+    print name, sev; name = "" }')
+index_rows=$(awk '
+  /^## / { inside = ($0 ~ /^## Alert index[[:space:]]*$/); if (inside) found = 1; next }
+  inside && /^\|/ && !/^\|[[:space:]]*Alert[[:space:]]*\|/ && !/^\|[-:| ]+$/ {
+    n = split($0, c, "|"); a = c[2]; s = c[3]
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", a); gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+    print a "\t" s }
+  END { if (!found) print "NO-INDEX" }' "$RB")
+if [ "$index_rows" = NO-INDEX ]; then
+  fail "$RB has no '## Alert index' section"
+  index_rows=
+elif [ -z "$index_rows" ]; then
+  fail "the alert index in $RB has no rows"
+fi
+row_names=
+while IFS=$'\t' read -r cell sev; do
+  [ -n "$cell" ] || continue
+  if ! [[ "$cell" =~ ^\[([A-Za-z0-9_]+)\]\(#([A-Za-z0-9_-]+)\)$ ]]; then
+    fail "alert index row '$cell' in $RB is not '[AlertName](#alertname)'"
+    continue
+  fi
+  name=${BASH_REMATCH[1]} anchor=${BASH_REMATCH[2]}
+  row_names+="$name"$'\n'
+  if ! grep -qx "$name" <<<"$alerts"; then
+    fail "alert index row $name in $RB names no alert in $RULES"
+    continue
+  fi
+  lower=$(printf '%s' "$name" | tr 'A-Z' 'a-z')
+  [ "$anchor" = "$lower" ] ||
+    fail "alert index row $name in $RB links to #$anchor, not #$lower"
+  want=$(awk -v n="$name" '$1 == n { print $2; exit }' <<<"$severities")
+  if [ -z "$want" ]; then
+    fail "alert $name in $RULES has no severity label"
+  elif [ "$sev" != "$want" ]; then
+    fail "alert index row $name in $RB says '$sev', but its rule's severity is '$want'"
+  fi
+done <<<"$index_rows"
+while read -r name; do
+  [ -n "$name" ] || continue
+  n=$(grep -cx "$name" <<<"$row_names" || true)
+  if [ "$n" -eq 0 ]; then
+    [ -z "$index_rows" ] || fail "alert $name in $RULES has no row in the alert index in $RB"
+  elif [ "$n" -gt 1 ]; then
+    fail "alert $name has $n rows in the alert index in $RB"
+  fi
+done <<<"$alerts"
 
 alert_slugs=$(printf '%s\n' "$alerts" | tr 'A-Z' 'a-z')
 while read -r u; do
@@ -104,7 +176,7 @@ while read -r doc a; do
   check_link "$RB" "docs/$doc" "$a"
 done < <(grep -oE '\]\([A-Z]+\.md#[A-Za-z0-9_-]+\)' "$RB" | sed -E 's/^\]\(//; s/\)$//; s/#/ /' | sort -u)
 
-if python3 -c 'import yaml' 2>/dev/null; then
+if python3 -I -c 'import yaml' 2>/dev/null; then
   printf '%s\n' "$rules" | python3 -I -c '
 import sys, yaml
 try:
@@ -150,6 +222,6 @@ if command -v promtool >/dev/null 2>&1; then
 fi
 
 if [ "$status" -eq 0 ]; then
-  echo "ok: $(printf '%s\n' "$alerts" | grep -c .) alerts, each with a runbook, runbook_url and valid links; $yaml_note"
+  echo "ok: $(printf '%s\n' "$alerts" | grep -c .) alerts, each with a runbook, runbook_url, index row and valid links; $yaml_note"
 fi
 exit "$status"

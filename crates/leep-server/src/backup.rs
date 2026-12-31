@@ -717,6 +717,12 @@ pub async fn backup(
 
 /// Find a sealed snapshot. `from` is a backup directory (the newest sealed
 /// snapshot, or `name`) or one snapshot directory.
+///
+/// The newest is the one whose manifest records the latest snapshot time,
+/// the name breaking ties: `--name` takes any name, so the names need not
+/// sort by time (`pre-upgrade` sorts after every stamp). A manifest that
+/// cannot be read leaves the order unknown, so it is named and only an
+/// explicit `name` goes on.
 pub fn find_snapshot(from: &Path, name: Option<&str>) -> Result<(PathBuf, Manifest)> {
     let direct = from.join(MANIFEST_FILE);
     let dir = if direct.is_file() {
@@ -730,33 +736,40 @@ pub fn find_snapshot(from: &Path, name: Option<&str>) -> Result<(PathBuf, Manife
     } else {
         let snaps = from.join(SNAPSHOTS_DIR);
         let rd = std::fs::read_dir(&snaps).map_err(|e| not_a_backup_dir(from, &snaps, &e))?;
-        let mut sealed: Vec<String> = rd
-            .flatten()
-            .filter(|e| e.path().join(MANIFEST_FILE).is_file())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        sealed.sort();
+        let sealed = sealed_snapshots(&snaps, rd);
         match name {
-            Some(n) if sealed.iter().any(|s| s == n) => snaps.join(n),
+            Some(n) if sealed.iter().any(|s| s.name == n) => snaps.join(n),
             Some(n) => {
+                let mut names: Vec<&str> = sealed.iter().map(|s| s.name.as_str()).collect();
+                names.sort_unstable();
                 return Err(Error::NotFound(format!(
                     "no sealed snapshot {n:?} in {}; sealed: {}",
                     snaps.display(),
-                    if sealed.is_empty() {
+                    if names.is_empty() {
                         "none".to_string()
                     } else {
-                        sealed.join(", ")
+                        names.join(", ")
                     }
-                )))
+                )));
             }
-            None => snaps.join(sealed.last().ok_or_else(|| {
-                Error::NotFound(format!("no sealed snapshot in {}", snaps.display()))
-            })?),
+            None => {
+                let (good, damaged) = newest_first(sealed);
+                if !damaged.is_empty() {
+                    return Err(Error::Invalid(unreadable_manifests(
+                        &snaps, &good, &damaged,
+                    )));
+                }
+                let Some((newest, _)) = good.into_iter().next() else {
+                    return Err(Error::NotFound(format!(
+                        "no sealed snapshot in {}",
+                        snaps.display()
+                    )));
+                };
+                snaps.join(newest)
+            }
         }
     };
-    let text = std::fs::read_to_string(dir.join(MANIFEST_FILE)).map_err(storage)?;
-    let manifest: Manifest = serde_json::from_str(&text)
-        .map_err(|e| Error::Invalid(format!("bad manifest in {}: {e}", dir.display())))?;
+    let manifest = read_manifest(&dir).map_err(Error::Invalid)?;
     if manifest.format > MANIFEST_FORMAT {
         return Err(Error::Invalid(format!(
             "{} has manifest format {}, newer than this server understands ({MANIFEST_FORMAT}); \
@@ -766,6 +779,91 @@ pub fn find_snapshot(from: &Path, name: Option<&str>) -> Result<(PathBuf, Manife
         )));
     }
     Ok((dir, manifest))
+}
+
+/// Which snapshot `find_snapshot` gave and when it was taken, for the log:
+/// a restore of the wrong recovery point must be visible before it runs.
+fn chosen(dir: &Path, m: &Manifest, named: bool) -> String {
+    let name = dir
+        .file_name()
+        .map_or_else(|| m.name.clone(), |n| n.to_string_lossy().into_owned());
+    let taken = utc_stamp(m.snapshot_taken_at);
+    if named {
+        format!("snapshot {name} (taken {taken})")
+    } else {
+        format!("snapshot {name}, the newest by the time its manifest records (taken {taken})")
+    }
+}
+
+/// A snapshot directory with a manifest, and what reading the manifest gave.
+struct Sealed {
+    name: String,
+    manifest: std::result::Result<Manifest, String>,
+}
+
+/// The sealed snapshots among the entries of `snaps`: those with a manifest
+/// file. A directory without one is an interrupted run.
+fn sealed_snapshots(snaps: &Path, rd: std::fs::ReadDir) -> Vec<Sealed> {
+    rd.flatten()
+        .filter(|e| e.path().join(MANIFEST_FILE).is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .map(|name| {
+            let manifest = read_manifest(&snaps.join(&name));
+            Sealed { name, manifest }
+        })
+        .collect()
+}
+
+fn read_manifest(dir: &Path) -> std::result::Result<Manifest, String> {
+    let path = dir.join(MANIFEST_FILE);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("bad manifest in {}: {e}", dir.display()))
+}
+
+/// Snapshot names with their manifests.
+type Readable = Vec<(String, Manifest)>;
+/// Snapshot names with why their manifests cannot be read.
+type Unreadable = Vec<(String, String)>;
+
+/// The readable snapshots newest first (by recorded snapshot time, then
+/// name), and the unreadable ones with why, by name.
+fn newest_first(sealed: Vec<Sealed>) -> (Readable, Unreadable) {
+    let (mut good, mut damaged) = (Vec::new(), Vec::new());
+    for s in sealed {
+        match s.manifest {
+            Ok(m) => good.push((s.name, m)),
+            Err(why) => damaged.push((s.name, why)),
+        }
+    }
+    good.sort_by(|a, b| (b.1.snapshot_taken_at, &b.0).cmp(&(a.1.snapshot_taken_at, &a.0)));
+    damaged.sort();
+    (good, damaged)
+}
+
+fn unreadable_manifests(
+    snaps: &Path,
+    good: &[(String, Manifest)],
+    damaged: &[(String, String)],
+) -> String {
+    let bad: Vec<String> = damaged
+        .iter()
+        .map(|(n, why)| format!("{n} ({why})"))
+        .collect();
+    let readable = match good.first() {
+        Some((n, m)) => format!(
+            "; the newest readable one is {n}, taken {}",
+            utc_stamp(m.snapshot_taken_at)
+        ),
+        None => String::new(),
+    };
+    format!(
+        "{} holds snapshot manifest{} that cannot be read, so which snapshot is newest is not \
+         known: {}{readable}. Pass --snapshot with the one to use",
+        snaps.display(),
+        if damaged.len() == 1 { "" } else { "s" },
+        bad.join(", "),
+    )
 }
 
 /// How many backup runs the "not a backup directory" error names.
@@ -778,7 +876,7 @@ const RUNS_LISTED: usize = 5;
 /// restore is the operator's call.
 fn not_a_backup_dir(from: &Path, snaps: &Path, e: &std::io::Error) -> Error {
     let runs = backup_runs_under(from);
-    let Some((newest, newest_sealed)) = runs.first() else {
+    let Some(first) = runs.first() else {
         return Error::Invalid(format!(
             "{} is not a backup directory (no {}): {e}",
             from.display(),
@@ -790,20 +888,30 @@ fn not_a_backup_dir(from: &Path, snaps: &Path, e: &std::io::Error) -> Error {
     let shown: Vec<String> = runs
         .iter()
         .take(RUNS_LISTED)
-        .map(|(dir, sealed)| match sealed {
-            Some(s) if s == dir => dir.clone(),
-            Some(s) => format!("{dir} (newest snapshot {s})"),
-            None => format!("{dir} (no sealed snapshot)"),
+        .map(|r| {
+            let dir = &r.dir;
+            let unreadable = match r.unreadable {
+                0 => String::new(),
+                1 => "1 unreadable manifest".into(),
+                n => format!("{n} unreadable manifests"),
+            };
+            match (&r.newest, unreadable.is_empty()) {
+                (Some((_, s)), true) if s == dir => dir.clone(),
+                (Some((_, s)), true) => format!("{dir} (newest snapshot {s})"),
+                (Some((_, s)), false) => format!("{dir} (newest snapshot {s}, {unreadable})"),
+                (None, true) => format!("{dir} (no sealed snapshot)"),
+                (None, false) => format!("{dir} ({unreadable})"),
+            }
         })
         .collect();
     let more = match runs.len().saturating_sub(RUNS_LISTED) {
         0 => String::new(),
         n => format!(" and {n} more"),
     };
-    let hint = match newest_sealed {
+    let hint = match first.newest {
         Some(_) => format!(
             "; pass --from {} for the newest",
-            from.join(newest).display()
+            from.join(&first.dir).display()
         ),
         None => String::new(),
     };
@@ -817,30 +925,44 @@ fn not_a_backup_dir(from: &Path, snaps: &Path, e: &std::io::Error) -> Error {
     ))
 }
 
+/// A backup run under a root of runs: its folder name, its newest readable
+/// snapshot with that snapshot's recorded time, and how many of its
+/// manifests cannot be read.
+struct Run {
+    dir: String,
+    newest: Option<(i64, String)>,
+    unreadable: usize,
+}
+
 /// Child directories of `from` that are backup directories (hold
-/// `snapshots/`), newest first, with each one's newest sealed snapshot.
-/// Ordered by that snapshot's name (a UTC stamp, so it sorts by time) and
-/// not by the run folder's name, which the operator chose; runs with no
-/// sealed snapshot (failed or interrupted) go last.
-fn backup_runs_under(from: &Path) -> Vec<(String, Option<String>)> {
+/// `snapshots/`), newest first, in the order `find_snapshot` picks the
+/// newest snapshot by: each run's newest readable snapshot's recorded time,
+/// then that snapshot's name, then the run folder's name, which the operator
+/// chose. Runs with no readable sealed snapshot go last.
+fn backup_runs_under(from: &Path) -> Vec<Run> {
     let Ok(rd) = std::fs::read_dir(from) else {
         return Vec::new();
     };
-    let mut runs: Vec<(String, Option<String>)> = rd
+    let mut runs: Vec<Run> = rd
         .flatten()
         .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            let snaps = std::fs::read_dir(e.path().join(SNAPSHOTS_DIR)).ok()?;
-            let newest = snaps
-                .flatten()
-                .filter(|s| s.path().join(MANIFEST_FILE).is_file())
-                .filter_map(|s| s.file_name().into_string().ok())
-                .max();
-            Some((name, newest))
+            let dir = e.file_name().into_string().ok()?;
+            let snaps = e.path().join(SNAPSHOTS_DIR);
+            let rd = std::fs::read_dir(&snaps).ok()?;
+            let (good, damaged) = newest_first(sealed_snapshots(&snaps, rd));
+            let newest = good
+                .into_iter()
+                .next()
+                .map(|(n, m)| (m.snapshot_taken_at, n));
+            Some(Run {
+                dir,
+                newest,
+                unreadable: damaged.len(),
+            })
         })
         .collect();
     // `None` sorts below any `Some`, so reversing puts sealed runs first.
-    runs.sort_by(|a, b| (&b.1, &b.0).cmp(&(&a.1, &a.0)));
+    runs.sort_by(|a, b| (&b.newest, &b.dir).cmp(&(&a.newest, &a.dir)));
     runs
 }
 
@@ -985,6 +1107,10 @@ pub async fn verify_backup(
     progress: &dyn Progress,
 ) -> Result<VerifyBackupOutcome> {
     let (dir, manifest) = find_snapshot(&opts.from, opts.snapshot.as_deref())?;
+    progress.info(&format!(
+        "backup-verify: {}",
+        chosen(&dir, &manifest, opts.snapshot.is_some())
+    ));
     let file = check_snapshot_file(&dir, &manifest).await?;
     withdraw_verified(&dir)?;
     let report = closure_check(&file, opts.blobs, opts.rehash, opts.max_problems, progress).await?;
@@ -1034,7 +1160,8 @@ pub struct RestoreOptions {
     /// continue a restore that was interrupted.
     pub resume: bool,
     /// Restore a snapshot whose closure check failed or was skipped, and
-    /// that no `backup-verify` passed since.
+    /// that no `backup-verify` passed since, or from a pool that holds fewer
+    /// objects than the snapshot found in it.
     pub accept_failed_check: bool,
     /// Run the closure check on the restored stores.
     pub check: bool,
@@ -1094,9 +1221,8 @@ pub async fn restore(opts: RestoreOptions, progress: Arc<dyn Progress>) -> Resul
     let started = Instant::now();
     let (dir, manifest) = find_snapshot(&opts.from, opts.snapshot.as_deref())?;
     progress.info(&format!(
-        "restore: snapshot {} (taken {}, schema v{}, {} changesets, {} refs)",
-        manifest.name,
-        utc_stamp(manifest.snapshot_taken_at),
+        "restore: {}, schema v{}, {} changesets, {} refs",
+        chosen(&dir, &manifest, opts.snapshot.is_some()),
         manifest.schema_version,
         manifest.counts.changesets,
         manifest.counts.refs
@@ -1167,6 +1293,15 @@ pub async fn restore(opts: RestoreOptions, progress: Arc<dyn Progress>) -> Resul
             ))
         }
     };
+    let recorded = manifest.blobs.listed.max(manifest.blobs.packs_listed);
+    if recorded > 0 && src.list_page(None, 1).await?.is_empty() {
+        return Err(Error::Invalid(format!(
+            "the blob source {} holds no blobs (it is empty or does not exist), but the backup \
+             listed {recorded} when this snapshot was taken; nothing was restored. Pass \
+             --blobs-from with the store that holds them",
+            opts.source_location
+        )));
+    }
     let pack_report = copy_packs(
         opts.source_packs.as_deref(),
         opts.target_packs.as_deref(),
@@ -1200,6 +1335,22 @@ pub async fn restore(opts: RestoreOptions, progress: Arc<dyn Progress>) -> Resul
                 "{} blob(s) in the backup do not hash to their names (first: {}); the backup is damaged",
                 r.corrupt.len(),
                 r.corrupt[0]
+            )));
+        }
+        // The pool keeps every object it was given (#155; a pruned pack's
+        // objects are in other packs), so it still holds every object this
+        // snapshot found in it or copied to it.
+        let held = manifest
+            .blobs
+            .already_present
+            .saturating_add(manifest.blobs.copied);
+        if opts.source_location == POOL_LOCATION && r.listed < held && !opts.accept_failed_check {
+            return Err(Error::Storage(format!(
+                "the backup's pool lists {} blobs, fewer than the {held} it held when this \
+                 snapshot was taken, so objects were lost from it; the metadata was not loaded. \
+                 Pass --blobs-from with another copy of the blobs, or --accept-failed-check to \
+                 load the metadata anyway",
+                r.listed
             )));
         }
     }
@@ -1366,14 +1517,183 @@ mod tests {
         assert_eq!(percent_decode("%zz"), "%zz");
     }
 
+    /// A manifest for `name` taken at `taken` (Unix seconds), as `backup`
+    /// seals one.
+    fn manifest_at(name: &str, taken: i64) -> Vec<u8> {
+        let m = Manifest {
+            format: MANIFEST_FORMAT,
+            leep_version: "0.0.0".into(),
+            name: name.into(),
+            created_at: taken + 1,
+            snapshot_taken_at: taken,
+            source_backend: "sqlite".into(),
+            schema_version: 1,
+            meta_file: META_FILE.into(),
+            meta_blake3: String::new(),
+            meta_bytes: 0,
+            counts: Counts {
+                changesets: 0,
+                refs: 0,
+                derived: 0,
+                ref_log: 0,
+            },
+            ref_log_last_seq: 0,
+            refs: BTreeMap::new(),
+            blobs: BlobSection::default(),
+            check: CheckSection::default(),
+            elapsed_secs: 0.0,
+        };
+        serde_json::to_vec(&m).unwrap()
+    }
+
+    /// Unix seconds of a `YYYYMMDDTHHMMSSZ` stamp, for manifests whose time
+    /// matches their name.
+    fn stamp_secs(stamp: &str) -> i64 {
+        let n = |r: std::ops::Range<usize>| stamp[r].parse::<i64>().unwrap();
+        let (y, mo, d) = (n(0..4), n(4..6), n(6..8));
+        let (h, mi, sec) = (n(9..11), n(11..13), n(13..15));
+        // Days from civil (Howard Hinnant), the inverse of `utc_stamp`.
+        let y = if mo <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        days * 86_400 + h * 3600 + mi * 60 + sec
+    }
+
+    #[test]
+    fn stamp_secs_inverts_utc_stamp() {
+        for t in [0, 1_700_000_000, 1_798_000_000, 951_782_400] {
+            assert_eq!(stamp_secs(&utc_stamp(t)), t);
+        }
+    }
+
+    fn seal_in(snaps: &Path, name: &str, taken: i64) {
+        let d = snaps.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(MANIFEST_FILE), manifest_at(name, taken)).unwrap();
+    }
+
+    /// `--name` takes any name, so the names need not sort by time: the
+    /// newest is the latest recorded snapshot time, the name only breaking
+    /// a tie, and the choice is said.
+    #[test]
+    fn the_newest_snapshot_is_the_latest_taken_not_the_last_name() {
+        let out = tempfile::tempdir().unwrap();
+        let snaps = out.path().join(SNAPSHOTS_DIR);
+        let day = stamp_secs("20261212T020000Z");
+        seal_in(&snaps, "20261211T020000Z", day - 86_400);
+        seal_in(&snaps, "pre-upgrade", day - 3600);
+        seal_in(&snaps, "20261212T020000Z", day);
+        let (dir, m) = find_snapshot(out.path(), None).unwrap();
+        assert_eq!(m.name, "20261212T020000Z");
+        assert_eq!(
+            chosen(&dir, &m, false),
+            "snapshot 20261212T020000Z, the newest by the time its manifest records \
+             (taken 20261212T020000Z)"
+        );
+        // Named, it is used whatever its time.
+        let (dir, m) = find_snapshot(out.path(), Some("pre-upgrade")).unwrap();
+        assert_eq!(
+            chosen(&dir, &m, true),
+            "snapshot pre-upgrade (taken 20261212T010000Z)"
+        );
+
+        // Taken later than every stamp, a named one is the newest.
+        seal_in(&snaps, "after-fix", day + 60);
+        assert_eq!(find_snapshot(out.path(), None).unwrap().1.name, "after-fix");
+        // The same time: the name breaks the tie.
+        seal_in(&snaps, "b-same", day + 60);
+        assert_eq!(find_snapshot(out.path(), None).unwrap().1.name, "b-same");
+    }
+
+    /// A manifest that cannot be read leaves the newest unknown: it is named,
+    /// and only an explicit --snapshot goes on.
+    #[test]
+    fn an_unreadable_manifest_beside_good_ones_is_named_not_skipped() {
+        let out = tempfile::tempdir().unwrap();
+        let snaps = out.path().join(SNAPSHOTS_DIR);
+        let day = stamp_secs("20261212T020000Z");
+        seal_in(&snaps, "20261211T020000Z", day - 86_400);
+        seal_in(&snaps, "20261212T020000Z", day);
+        let torn = snaps.join("20261213T020000Z");
+        std::fs::create_dir_all(&torn).unwrap();
+        std::fs::write(torn.join(MANIFEST_FILE), b"{\"format\": 1, \"na").unwrap();
+
+        let Err(Error::Invalid(msg)) = find_snapshot(out.path(), None) else {
+            panic!("an unreadable manifest must stop the default choice");
+        };
+        assert!(msg.contains("20261213T020000Z (bad manifest in "), "{msg}");
+        assert!(
+            msg.contains("the newest readable one is 20261212T020000Z, taken 20261212T020000Z"),
+            "{msg}"
+        );
+        assert!(msg.contains("Pass --snapshot"), "{msg}");
+
+        let (_, m) = find_snapshot(out.path(), Some("20261212T020000Z")).unwrap();
+        assert_eq!(m.name, "20261212T020000Z");
+        let e = find_snapshot(out.path(), Some("20261213T020000Z"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("bad manifest"), "{e}");
+
+        // Only unreadable ones: still named, not "no sealed snapshot".
+        let lone = tempfile::tempdir().unwrap();
+        let d = lone.path().join(SNAPSHOTS_DIR).join("x");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(MANIFEST_FILE), b"{}").unwrap();
+        let Err(Error::Invalid(msg)) = find_snapshot(lone.path(), None) else {
+            panic!("refused");
+        };
+        assert!(
+            msg.contains("x (bad manifest in ") && !msg.contains("newest readable"),
+            "{msg}"
+        );
+    }
+
+    /// The run hint orders runs as `find_snapshot` picks a run's newest
+    /// snapshot: by recorded time, not by name.
+    #[test]
+    fn backup_runs_are_ordered_by_their_newest_snapshot_time() {
+        let root = tempfile::tempdir().unwrap();
+        let day = stamp_secs("20261212T020000Z");
+        let snaps = |run: &str| root.path().join(run).join(SNAPSHOTS_DIR);
+        seal_in(&snaps("a-run"), "pre-upgrade", day - 3600);
+        seal_in(&snaps("b-run"), "20261212T020000Z", day);
+        seal_in(&snaps("c-run"), "20261211T020000Z", day - 86_400);
+        let torn = snaps("c-run").join("20261213T020000Z");
+        std::fs::create_dir_all(&torn).unwrap();
+        std::fs::write(torn.join(MANIFEST_FILE), b"not json").unwrap();
+
+        let Err(Error::Invalid(msg)) = find_snapshot(root.path(), None) else {
+            panic!("refused");
+        };
+        assert!(
+            msg.contains(
+                "newest first: b-run (newest snapshot 20261212T020000Z), \
+                 a-run (newest snapshot pre-upgrade), \
+                 c-run (newest snapshot 20261211T020000Z, 1 unreadable manifest)"
+            ),
+            "{msg}"
+        );
+        let want = format!(
+            "; pass --from {} for the newest",
+            root.path().join("b-run").display()
+        );
+        assert!(msg.ends_with(&want), "{msg}");
+    }
+
     /// `--from` given the folder that holds one backup directory per run.
     #[test]
     fn a_root_of_backup_runs_is_refused_naming_the_newest_runs() {
         let root = tempfile::tempdir().unwrap();
         let seal = |run: &str, snap: &str| {
-            let d = root.path().join(run).join(SNAPSHOTS_DIR).join(snap);
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join(MANIFEST_FILE), b"{}").unwrap();
+            seal_in(
+                &root.path().join(run).join(SNAPSHOTS_DIR),
+                snap,
+                stamp_secs(snap),
+            );
         };
         // Run folder names that sort differently from their snapshots: the
         // snapshot stamp decides which run is newest.
@@ -1412,15 +1732,9 @@ mod tests {
             find_snapshot(root.path(), Some("20261212T020000Z")),
             Err(Error::Invalid(m)) if m.contains("e-sat")
         ));
-        // The suggested folder resolves to its newest snapshot (whose
-        // placeholder manifest is then rejected as unreadable).
-        let e = find_snapshot(&root.path().join("e-sat"), None)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("bad manifest") && e.contains("20261212T020000Z"),
-            "{e}"
-        );
+        // The suggested folder resolves to its newest snapshot.
+        let (_, m) = find_snapshot(&root.path().join("e-sat"), None).unwrap();
+        assert_eq!(m.name, "20261212T020000Z");
 
         // A run with only failed snapshots is listed, last, never suggested.
         let lone = tempfile::tempdir().unwrap();
@@ -1436,9 +1750,7 @@ mod tests {
 
         // `backup --out /backup/<stamp> --name <stamp>`: the stamp once.
         let s = "20261214T020000Z";
-        let d = lone.path().join(s).join(SNAPSHOTS_DIR).join(s);
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join(MANIFEST_FILE), b"{}").unwrap();
+        seal_in(&lone.path().join(s).join(SNAPSHOTS_DIR), s, stamp_secs(s));
         let Err(Error::Invalid(msg)) = find_snapshot(lone.path(), None) else {
             panic!("refused");
         };

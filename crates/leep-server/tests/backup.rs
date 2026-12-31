@@ -584,17 +584,44 @@ async fn a_recorded_pass_does_not_hide_a_blob_lost_since() {
             .to_string();
         assert!(err.contains("without --no-check"), "{name}: {err}");
         assert!(dest.repo.meta().list_refs().await.unwrap().is_empty());
-        // Said out loud, it is the operator's.
-        let mut o = restore_opts(from, &dest);
-        o.check = false;
-        o.accept_failed_check = true;
-        assert!(backup::restore(o, quiet()).await.unwrap().report.is_none());
-
-        let dest = Site::new(root.path(), &format!("{name}-checked")).await;
-        let r = backup::restore(restore_opts(from, &dest), quiet())
+        // The pool short of what the snapshot found in it is refused before
+        // the metadata is loaded, with the check run or not; an empty one
+        // even when accepted, as nothing in it can be what was backed up.
+        let checked = Site::new(root.path(), &format!("{name}-checked")).await;
+        let mut accepted = restore_opts(from, &dest);
+        accepted.check = false;
+        accepted.accept_failed_check = true;
+        let (why, outcome) = if name == "empty" {
+            (
+                "holds no blobs",
+                backup::restore(accepted, quiet()).await.err(),
+            )
+        } else {
+            // Said out loud, it is the operator's.
+            assert!(backup::restore(accepted, quiet())
+                .await
+                .unwrap()
+                .report
+                .is_none());
+            ("fewer than the", None)
+        };
+        if let Some(e) = outcome {
+            assert!(e.to_string().contains(why), "{name}: {e}");
+        }
+        let err = backup::restore(restore_opts(from, &checked), quiet())
             .await
-            .unwrap();
-        assert!(!r.report.unwrap().ok(), "{name}: the check finds it");
+            .err()
+            .expect("restore must refuse")
+            .to_string();
+        assert!(err.contains(why), "{name}: {err}");
+        assert!(checked.repo.meta().list_refs().await.unwrap().is_empty());
+        if name == "lost" {
+            let mut o = restore_opts(from, &checked);
+            o.accept_failed_check = true;
+            o.resume = true;
+            let r = backup::restore(o, quiet()).await.unwrap();
+            assert!(!r.report.unwrap().ok(), "{name}: the check finds it");
+        }
     }
 }
 
@@ -881,6 +908,243 @@ async fn restore_refuses_what_it_should() {
     backup::restore(restore_opts(&out, &d3), quiet())
         .await
         .unwrap();
+}
+
+/// No metadata of `site` yet: what a refused restore must leave.
+async fn no_metadata(site: &Site) -> bool {
+    site.repo.meta().list_refs().await.unwrap().is_empty()
+        && site
+            .repo
+            .meta()
+            .list_changesets(None, 1)
+            .await
+            .unwrap()
+            .is_empty()
+}
+
+/// A blob source that lost the backup's blobs is refused before the
+/// metadata is loaded, with the check skipped too: missing, empty, or (the
+/// pool, which keeps every object it was given) holding fewer objects than
+/// the snapshot found in it.
+#[tokio::test]
+async fn restore_refuses_a_blob_source_that_lost_the_blobs() {
+    let root = tempfile::tempdir().unwrap();
+    let site = Site::new(root.path(), "src").await;
+    site.populate().await;
+    let out = root.path().join("backup");
+    let b = backup::backup(opts(&site, &out), &NoHooks, quiet())
+        .await
+        .unwrap();
+    assert!(b.ok());
+    assert!(b.manifest.blobs.listed > 0);
+    let unchecked = |dest: &Site| {
+        let mut o = restore_opts(&out, dest);
+        o.check = false;
+        o
+    };
+
+    // --blobs-from naming a directory that does not exist.
+    let dest = Site::new(root.path(), "d1").await;
+    let nowhere = format!("file://{}", root.path().join("nowhere").display());
+    let mut o = unchecked(&dest);
+    o.source_blobs = Some(leep_store::open_blob_store(&nowhere).unwrap());
+    o.source_packs = leep_store::open_pack_files(&nowhere).unwrap();
+    o.source_location = nowhere.clone();
+    let err = backup::restore(o, quiet()).await.err().unwrap().to_string();
+    assert!(err.contains("holds no blobs"), "{err}");
+    assert!(err.contains("nowhere"), "{err}");
+    assert!(no_metadata(&dest).await);
+
+    // The pool moved away: the default source is missing.
+    let pool = out.join("blobs");
+    let aside = out.join("blobs-aside");
+    std::fs::rename(&pool, &aside).unwrap();
+    let err = backup::restore(unchecked(&dest), quiet())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("holds no blobs"), "{err}");
+    assert!(no_metadata(&dest).await);
+    // ...or there and empty.
+    std::fs::create_dir_all(&pool).unwrap();
+    let err = backup::restore(unchecked(&dest), quiet())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("holds no blobs"), "{err}");
+    assert!(no_metadata(&dest).await);
+    std::fs::remove_dir_all(&pool).unwrap();
+    std::fs::rename(&aside, &pool).unwrap();
+
+    // The pool lost one object: refused with the check run too, unless the
+    // operator accepts it.
+    let pool_store = leep_store::open_blob_store(&format!("file://{}", pool.display())).unwrap();
+    let lost = Bytes::from_static(b"fn b() {}\n");
+    pool_store.delete(&Hash::of_blob(&lost)).await.unwrap();
+    for check in [false, true] {
+        let mut o = restore_opts(&out, &dest);
+        o.check = check;
+        o.resume = true;
+        let err = backup::restore(o, quiet()).await.err().unwrap().to_string();
+        assert!(err.contains("fewer than the"), "{err}");
+        assert!(err.contains("--accept-failed-check"), "{err}");
+        assert!(no_metadata(&dest).await);
+    }
+
+    // Whole again, the same destination restores (the blobs copied by the
+    // refused tries are taken as there).
+    pool_store.put(lost).await.unwrap();
+    let mut o = restore_opts(&out, &dest);
+    o.resume = true;
+    let r = backup::restore(o, quiet()).await.unwrap();
+    assert!(r.report.unwrap().ok());
+    assert!(dest.repo.meta().get_ref("main").await.unwrap().is_some());
+}
+
+/// A restore into stores at `dir` that nothing has opened: metadata
+/// `meta.db` (not created) and blobs `blobs/`, with `mode`.
+fn restore_into(from: &Path, dir: &Path, mode: SchemaMode) -> RestoreOptions {
+    std::fs::create_dir_all(dir.join("blobs")).unwrap();
+    let blobs = format!("file://{}", dir.join("blobs").display());
+    RestoreOptions {
+        meta_url: leep_meta::snapshot::sqlite_file_url(&dir.join("meta.db"), true),
+        meta_mode: mode,
+        target_blobs: leep_store::open_blob_store(&blobs).unwrap(),
+        target_packs: leep_store::open_pack_files(&blobs).unwrap(),
+        ..restore_opts_from(from)
+    }
+}
+
+/// [`restore_opts`] without a destination site: the backup's side only.
+fn restore_opts_from(from: &Path) -> RestoreOptions {
+    let blobs = format!("file://{}", from.join("blobs").display());
+    RestoreOptions {
+        from: from.to_path_buf(),
+        snapshot: None,
+        meta_url: String::new(),
+        meta_mode: SchemaMode::Migrate,
+        target_blobs: leep_store::open_blob_store("mem://").unwrap(),
+        target_packs: None,
+        source_blobs: Some(leep_store::open_blob_store(&blobs).unwrap()),
+        source_packs: leep_store::open_pack_files(&blobs).unwrap(),
+        source_location: backup::POOL_LOCATION.into(),
+        force: false,
+        resume: false,
+        accept_failed_check: false,
+        check: true,
+        rehash: true,
+        concurrency: 4,
+        max_problems: 100,
+    }
+}
+
+/// Nothing copied into the target stores at `dir` by a refused restore.
+async fn target_untouched(dir: &Path) -> bool {
+    let blobs = format!("file://{}", dir.join("blobs").display());
+    let loose = leep_store::open_blob_store(&blobs)
+        .unwrap()
+        .list_page(None, 1)
+        .await
+        .unwrap();
+    let packs = match leep_store::open_pack_files(&blobs).unwrap() {
+        Some(p) => p.pack_ids().await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    loose.is_empty() && packs.is_empty()
+}
+
+/// A destination schema that opening the store would refuse is refused
+/// before anything is copied, with the error opening it gives, and is not
+/// migrated: under --no-migrate one without a schema or with an older one,
+/// and in every mode one newer than this binary.
+#[tokio::test]
+async fn restore_refuses_a_destination_schema_before_copying() {
+    use leep_meta::{SqliteMetaStore, SQLITE_MIGRATIONS};
+    let root = tempfile::tempdir().unwrap();
+    let site = Site::new(root.path(), "src").await;
+    site.populate().await;
+    let out = root.path().join("backup");
+    // Packed and loose objects, so both target stores would be written.
+    repack_site(&site, leep_store::RepackMode::Full).await;
+    site.commit(&[], &[("loose.txt", "loose\n")], "loose").await;
+    let b = backup::backup(opts(&site, &out), &NoHooks, quiet())
+        .await
+        .unwrap();
+    assert!(b.ok());
+    assert!(b.manifest.blobs.packs_listed > 0, "{:?}", b.manifest.blobs);
+    let version = |dir: &Path| {
+        let file = dir.join("meta.db");
+        async move {
+            leep_meta::snapshot::snapshot_schema_version(&file)
+                .await
+                .ok()
+        }
+    };
+
+    // --no-migrate into a store with no schema, and one with an older one.
+    let fresh = root.path().join("fresh");
+    let err = backup::restore(
+        restore_into(&out, &fresh, SchemaMode::RequireCurrent),
+        quiet(),
+    )
+    .await
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("schema migration(s) pending"), "{err}");
+    assert!(target_untouched(&fresh).await);
+
+    let older = root.path().join("older");
+    std::fs::create_dir_all(&older).unwrap();
+    let older_url = leep_meta::snapshot::sqlite_file_url(&older.join("meta.db"), true);
+    SqliteMetaStore::migrate_with(&older_url, &SQLITE_MIGRATIONS[..2], false)
+        .await
+        .unwrap();
+    for force in [false, true] {
+        let mut o = restore_into(&out, &older, SchemaMode::RequireCurrent);
+        o.force = force;
+        let err = backup::restore(o, quiet()).await.err().unwrap().to_string();
+        assert!(err.contains("database is at v2"), "{err}");
+        assert!(target_untouched(&older).await);
+        assert_eq!(version(&older).await, Some(2), "not migrated");
+    }
+
+    // Newer than this binary, in every mode.
+    let newer = root.path().join("newer");
+    std::fs::create_dir_all(&newer).unwrap();
+    let newer_url = leep_meta::snapshot::sqlite_file_url(&newer.join("meta.db"), true);
+    let mut future: Vec<leep_meta::Migration> = SQLITE_MIGRATIONS.to_vec();
+    let next = future.len() as i64 + 1;
+    future.push(leep_meta::Migration {
+        version: next,
+        name: "from_a_newer_server",
+        sql: "CREATE TABLE from_a_newer_server (x INTEGER)",
+        satisfied_by: &[],
+    });
+    SqliteMetaStore::migrate_with(&newer_url, &future, false)
+        .await
+        .unwrap();
+    for (mode, force) in [
+        (SchemaMode::Migrate, false),
+        (SchemaMode::Migrate, true),
+        (SchemaMode::RequireCurrent, false),
+    ] {
+        let mut o = restore_into(&out, &newer, mode);
+        o.force = force;
+        let err = backup::restore(o, quiet()).await.err().unwrap().to_string();
+        assert!(err.contains("is newer than this server"), "{err}");
+        assert!(target_untouched(&newer).await);
+        assert_eq!(version(&newer).await, Some(next as u64));
+    }
+
+    // A store that fits restores, as before.
+    let fits = root.path().join("fits");
+    let r = backup::restore(restore_into(&out, &fits, SchemaMode::Migrate), quiet())
+        .await
+        .unwrap();
+    assert!(r.report.unwrap().ok());
 }
 
 async fn site_commit_stray(s: &Site) {

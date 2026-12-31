@@ -40,6 +40,10 @@ pub struct StatsInner {
     pub land_samples: Vec<(u32, u32)>,
     /// First land request to acknowledgement, retries and conflict redo included.
     pub land_e2e: Vec<u32>,
+    /// Every land request answered and every `leep land` run, by route:
+    /// when it started and ended (seconds since start) and how long it took.
+    /// The land gate leaves out those that overlapped a restart.
+    pub land_spans: BTreeMap<&'static str, Vec<(f64, f64, u32)>>,
     pub counters: BTreeMap<&'static str, u64>,
 }
 
@@ -77,6 +81,15 @@ impl Stats {
         if route == "land" && status == 200 {
             s.land_samples.push((at_secs, micros));
         }
+    }
+
+    /// A land request or `leep land` run from `from` to `to`, for the gate.
+    pub fn land_span(&self, route: &'static str, from: f64, to: f64, micros: u32) {
+        let mut s = self.0.lock().unwrap();
+        s.land_spans
+            .entry(route)
+            .or_default()
+            .push((from, to, micros));
     }
 }
 
@@ -196,6 +209,14 @@ pub struct ChaosEvent {
     pub start: f64,
     pub end: Option<f64>,
     pub kind: String,
+}
+
+impl ChaosEvent {
+    /// Whether anything from `from` to `to` (seconds since start) falls
+    /// inside this restart, or just after it.
+    pub fn overlaps(&self, from: f64, to: f64) -> bool {
+        to >= self.start - 0.5 && self.end.is_none_or(|end| from <= end + CHAOS_MARGIN_SECS)
+    }
 }
 
 pub struct Shared {
@@ -504,11 +525,7 @@ impl Shared {
 
     /// Is `t` (seconds since start) inside a restart, or just after one?
     pub fn in_chaos(&self, t: f64) -> bool {
-        self.chaos
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| t >= e.start - 0.5 && e.end.is_none_or(|end| t <= end + CHAOS_MARGIN_SECS))
+        self.chaos.lock().unwrap().iter().any(|e| e.overlaps(t, t))
     }
 }
 
@@ -642,5 +659,21 @@ mod tests {
             "stragglers just after the restart"
         );
         assert!(!sh.in_chaos(sh.now_secs() + 10.0));
+    }
+
+    /// A span overlaps a restart if any part of it does, even when both of
+    /// its ends are outside.
+    #[test]
+    fn a_span_across_a_restart_overlaps_it() {
+        let e = ChaosEvent {
+            start: 10.0,
+            end: Some(20.0),
+            kind: "SIGTERM".into(),
+        };
+        assert!(e.overlaps(5.0, 30.0));
+        assert!(e.overlaps(5.0, 10.0) && e.overlaps(22.0, 30.0));
+        assert!(!e.overlaps(1.0, 9.0) && !e.overlaps(24.0, 30.0));
+        let open = ChaosEvent { end: None, ..e };
+        assert!(open.overlaps(100.0, 101.0) && !open.overlaps(1.0, 9.0));
     }
 }

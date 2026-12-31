@@ -161,6 +161,8 @@ pub struct PostgresMetaStore {
     /// Changeset dictionaries (ADR 0053).
     /// Shared with the blocking threads that decode large rows.
     pub(crate) codec: Arc<Codec>,
+    /// How much the changesets read within a budget hold per byte sent.
+    pub(crate) held_per_sent: Arc<crate::HeldPerSent>,
     /// Whether the schema has `changeset_dicts`: tests open stores with
     /// shorter migration lists.
     pub(crate) has_dicts: bool,
@@ -716,6 +718,13 @@ impl PostgresMetaStore {
     }
 }
 
+/// What the database `conn` is open on needs from the migrations, read
+/// without writing: the checks `connect_with` makes before it migrates, so
+/// a schema it would refuse is refused with the same error.
+pub(crate) async fn schema_report(conn: &mut PgConnection) -> Result<MigrationReport> {
+    migrate::drive(&mut PgSession(conn), MIGRATIONS, false).await
+}
+
 struct PgSession<'a>(&'a mut PgConnection);
 
 #[async_trait]
@@ -969,6 +978,7 @@ impl PostgresMetaStore {
             index_pool: None,
             lease_pool,
             codec: Arc::default(),
+            held_per_sent: Arc::default(),
             has_dicts: migrations
                 .iter()
                 .any(|m| m.version >= crate::compact::DICTS_SCHEMA_VERSION),
@@ -1084,6 +1094,19 @@ impl PostgresMetaStore {
         crate::decode_changesets(&self.codec, ids, rows).await
     }
 }
+
+/// [`PostgresMetaStore::get_changesets_within`]: positions `n` of `$1`
+/// (from 1) while the bytes sent before them are under `$2`, and always
+/// the first. `octet_length` gives a value's length as sent, with any
+/// compression of Postgres's own undone, without reading it.
+/// Each id is looked up by its own index probe: as a join, Postgres planned
+/// a scan of every changeset for a few hundred ids.
+const WITHIN: &str = "SELECT n, data FROM (\
+     SELECT r.n, c.data, sum(coalesce(octet_length(c.data), 0)) OVER (ORDER BY r.n) \
+     - coalesce(octet_length(c.data), 0) AS before \
+     FROM unnest($1::bytea[]) WITH ORDINALITY AS r(id, n) \
+     LEFT JOIN LATERAL (SELECT data FROM changesets WHERE id = r.id LIMIT 1) c ON true) w \
+     WHERE before < $2 OR n = 1 ORDER BY n";
 
 /// Run first in a walk step's transaction; see [`PostgresMetaStore::walk_step`].
 pub(crate) const NO_INDEX_PATHS: &str = "SELECT set_config('enable_indexscan', 'off', true), \
@@ -1366,6 +1389,44 @@ impl MetaStore for PostgresMetaStore {
             .map_err(storage)?;
         self.decode_rows(ids, rows.iter().map(|r| (r.get(0), r.get(1))).collect())
             .await
+    }
+
+    /// One query over the distinct ids, in the order they first appear. The
+    /// server sends every one up to where the bytes sent before it reach
+    /// the budget scaled by what rows have held per byte sent: absent ones
+    /// too, so the answer's length is where it stopped.
+    async fn get_changesets_within(
+        &self,
+        ids: &[ChangesetId],
+        budget: usize,
+    ) -> Result<Vec<Option<Changeset>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (keys, at) = crate::first_seen(ids);
+        let rows = sqlx::query(WITHIN)
+            .bind(keys)
+            .bind(self.held_per_sent.cut(budget))
+            .fetch_all(self.db_for("get_changesets_within"))
+            .await
+            .map_err(storage)?;
+        // Each row is dropped once copied, so the data is not held twice.
+        let got = rows
+            .into_iter()
+            .map(|r| {
+                let n: i64 = r.get(0);
+                (usize::try_from(n - 1).unwrap_or(usize::MAX), r.get(1))
+            })
+            .collect();
+        let rows = crate::rows_by_position(&at, got)?;
+        if self
+            .codec
+            .missing(rows.iter().filter_map(|r| r.1.as_deref()))
+            .is_some()
+        {
+            self.load_dicts().await?;
+        }
+        crate::within_from_rows(&self.codec, &self.held_per_sent, ids, rows, budget).await
     }
 
     /// The same query as [`get_changesets`](Self::get_changesets), read as a

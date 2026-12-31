@@ -211,7 +211,11 @@ that order and go to `put_derived_many` a window at a time, one write in
 flight while derivation goes on, so any prefix stored is whole changesets
 after their parents and a stopped run resumes cleanly. Changesets are read,
 and the kind's `prepare` runs, a window ahead of the work, at most
-`max(8, 4 x jobs)` windows past the oldest unfinished changeset. Tasks
+`max(8, 4 x jobs)` windows past the oldest unfinished changeset, and within
+an allowance of decoded bytes per window ahead (about 5.5 MiB, which 256
+ordinary changesets fit): each read asks `MetaStore::get_changesets_within`
+for what is left of it, never less than one window's allowance, and ends
+where the store stopped. Tasks
 inherit the derivation's held-lock list and skiplist reads. Rows are the
 same bytes for any number of jobs. `Repo::with_derive_jobs` sets the number
 (default: the cores, up to 8; `leep-server --derive-jobs`), and `repair
@@ -458,11 +462,63 @@ the bounded reachability walk. SQLite and Postgres stream the rows, decode
 and check each one whole, and keep only its parents, so a batch of wide
 changesets is not held at once. Other stores answer from `get_changesets`.
 
+**Reads within a budget.** `MetaStore::get_changesets_within(ids, budget)`
+answers a prefix of `ids` in the shape of `get_changesets`, ending after the
+changeset whose decoded size (`heap_size::changeset_held`) takes the total
+to `budget`, so a read-ahead is bounded by what it holds. Postgres cuts on
+the server by the bytes it sends, scaled by what rows have held per byte
+sent so far, and returns every position up to the cut, absent ids included: the
+answer's length says where the server stopped, so an id it did not reach is
+never answered `None`. It reads the distinct ids and looks each up with its
+own index probe (a `LATERAL` subquery; as a join it planned a scan of every
+changeset). SQLite runs in the process, so it reads the whole request with
+the queries of `get_changesets` and makes the same cut before decoding: a
+windowed query to cut in SQL was slower. The client decodes in order, in parts side by
+side when large, and stops decoding once the budget is held, so rows that
+hold far more than the ratio guessed cost at most twice the budget and one
+changeset per part, not the whole reply. The ratio is kept per store handle. The default
+reads `get_changesets` and answers the prefix.
+
 **Log without a path.** `log` with no path and `provenance` walk all ancestors on a heap ordered by
 generation and id. The walk reads ahead in batches (ADR 0030): when it needs a
 changeset it has not read, it reads up to 256 that it expects to reach next,
 with their generations, root trees and skiplists, through
-`MetaStore::get_changesets` and `get_derived_many`, issued together. Its
+`MetaStore::get_changesets_within` and `get_derived_many`, issued together.
+A batch's changesets are read within an allowance of decoded bytes, four
+derivation windows (about 22 MiB, which 256 changesets of 400 files fit),
+sized by the widths read so far; those past where the store stopped are
+guessed again, and once three allowances are held unvisited the walk adds no
+guesses and opens no second lane. A parent whose generation is known is not
+read when its child is visited, only with the guesses near the walk or when
+it pops; one whose generation is not known is read then, whatever is held.
+The read-ahead reaches no further below the walk than it can hold at those
+widths, less a batch's room: what it read beyond that (a second parent from
+an old branch, read with its merge) is let go, and once three allowances are
+held so is what lies furthest within reach, until a batch fits. A changeset
+let go is guessed again once the walk is within half the distance it was
+let go at and within the reach then, and is not let go again, so it is
+answered at most twice (one the walk pops before it is guessed again is
+read then). Many wide old branch tips merged one by one, each with a few
+small changesets above its merge, are a known cost of this: a tip read
+again halfway down is held until the walk gets to it, below every merge
+still to come, so near the last merges the tips read again fill the limit
+and the walk adds no guesses: most of its reads then answer one changeset,
+the parent it asks for, until it reaches them.
+Deferring those second reads made branches side by side let go and read
+again many more changesets. A walk that only
+goes down lets go of what it holds above where it is and drops guesses it
+has passed, a walk through the ancestry cache of what it no longer needs
+read, and a walk of parents guesses nothing whose parents and generation it
+has kept, following those to their kept parents, a bounded number a read.
+So one log holds
+read ahead about three allowances, plus the answers of the two reads out
+(each at most an allowance and one changeset), plus the parents it asked
+for itself whose generation it did not know. While a read decodes it may hold up to twice its
+allowance and one changeset per part decoded side by side, and its raw
+rows: on Postgres those the server sent before its cut, about the allowance
+over the store's ratio of held to sent bytes, and on SQLite every row the
+batch asked for, at most 256 and as many as fit the allowance at the widths
+read so far. Its
 guesses are the parents of what it has read and the skiplist entries within
 the batch size, so a long first-parent chain is read a window per round trip
 rather than one changeset. A walk that expects to visit more than one batch
@@ -567,8 +623,10 @@ merges not yet followed keep the lines they brought in and the answer is
 not cached. The complete blame at each walk's start is cached, and a walk
 whose start has one is not started, so a repeated request goes further. The graph is replayed oldest first by generation, a version kept
 only until the versions made from it are replayed. A version that is not
-UTF-8 fails the blame when it is on the blamed file's first-parent line, as
-before, and is not followed from a merge or rename otherwise. A blame
+UTF-8 fails the blame when it is the blamed version, and is otherwise not
+followed, by first parent, rename or merge: the version made from it is
+credited as if it had no such parent, and nothing below it makes the blame
+incomplete by itself (walks below it still count towards the walk limit). A blame
 compares versions of at most `--blame-max-bytes` and `--blame-max-lines`:
 a blamed file past them is refused unless its blame is cached, and a
 version past them further down is not compared, its lines left with the
@@ -898,9 +956,15 @@ a tree node it copied, which a listing running meanwhile can miss. The pool is s
 since the changeset sweep (ADR 0059) can delete changesets, the source may
 later delete objects an older snapshot names, so nothing deleted at the
 source is deleted or hidden in the pool (packed objects included; issue
-#155). `restore` loads blobs, then metadata in one transaction,
-into empty stores only, refusing a newer schema and a damaged file, and the
-restored stores pass `verify`. Compressed changeset rows and their
+#155). `restore` takes the snapshot whose manifest records the latest
+snapshot time (names are the operator's and need not sort by time), loads
+blobs, then metadata in one transaction, into empty stores only, refusing a
+newer schema, a damaged file, and a blob source that is empty, missing or (the
+pool) short of what the snapshot found in it. It finds out whether the
+destination is empty, and whether its schema fits, before it copies anything
+and without migrating it or creating a schema, so a refused one is not
+migrated.
+The restored stores pass `verify`. Compressed changeset rows and their
 dictionaries are copied byte for byte. `backup-verify` checks a backup without
 restoring it. The format is in FORMATS.md; the drill and the runbook are in
 OPERATIONS.md.
@@ -1362,6 +1426,13 @@ recorded server `LEEP_SERVER` does not name (`server_match.rs`), a command
 that writes refuses before its first request and a read warns once; only
 `leep config server URL` moves a working copy to a new address
 ([ADR 0136](adr/0136-leep-server-against-the-working-copy.md), Proposed).
+The commands that also work outside a working copy (`log`, `refs`, `undo`
+and the like) go to the server alone only where no `.leep` is found; in a
+working copy that cannot be read (or whose `.leep` is not a folder) they,
+and the commands that would take a default from it, fail with its error
+and send nothing, even with `--server` (`depends_on_working_copy` in
+`cli.rs`); the rest of the session group goes on without its extras,
+with one warning.
 Credentials go only to the server they belong to (`credentials.rs`):
 `LEEP_TOKEN` and `LEEP_EXTRA_HEADERS` to the one `LEEP_SERVER` names, else
 the working copy's; the working copy's token to its server; the agent
@@ -1965,7 +2036,12 @@ and of the retired record and the tombstones file, taken before its scan,
 and a miss `stat`s all three and rescans only if one changed, or if the view is unconfirmed (its
 directory time within 2 s of its scan, so a change in the same timestamp
 tick could hide; rescanned at most every 100 ms). Concurrent misses share
-a scan, and the tombstones file is read only when its stamp changed.
+a scan, and the tombstones file is read only when its stamp changed. On
+Unix a view keeps the file it read open, and while the file at the path is
+that one, no smaller than what was read, a scan reads only the lines added
+since (issue 162). A scan that lists a pack the view does not have reads
+it whole, since lines naming that pack id may come before. Views share the
+sets of deleted hashes, adding to them in layers rather than copying them.
 `BlobStore::get_exact`, which tree reads and a changeset's content checks
 use after a miss, scans once more before answering "absent"; existence
 checks before an upload trust the stamps. An index (ADR 0038) keeps

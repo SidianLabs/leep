@@ -95,11 +95,13 @@ impl CliAgent {
     }
 
     /// Run `leep` with `args`, waiting out restarts and throttling; anything
-    /// else that fails is returned to the caller.
+    /// else that fails is returned to the caller. Each run is timed from its
+    /// own start: the waits between runs are the harness's, not `leep`'s.
     async fn leep(&self, args: &[&str]) -> Out {
-        let t0 = Instant::now();
         let started = self.sh.now_secs();
         loop {
+            let t0 = Instant::now();
+            let from = self.sh.now_secs();
             let mut c = Command::new(self.env.bin_dir.join("leep"));
             c.current_dir(&self.wc)
                 .args(args)
@@ -161,12 +163,16 @@ impl CliAgent {
                 .find(|a| !a.starts_with('-'))
                 .copied()
                 .unwrap_or("?");
-            self.sh.stats.record(
-                cli_route(cmd),
-                if o.code == 0 { 200 } else { 599 },
-                t0.elapsed().as_micros() as u32,
-                0,
-            );
+            let micros = t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+            let route = cli_route(cmd);
+            self.sh
+                .stats
+                .record(route, if o.code == 0 { 200 } else { 599 }, micros, 0);
+            if route == "cli.land" {
+                self.sh
+                    .stats
+                    .land_span(route, from, self.sh.now_secs(), micros);
+            }
             if o.code == 0 {
                 return o;
             }

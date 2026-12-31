@@ -176,6 +176,8 @@ mod parent_scan_tests;
 #[cfg(test)]
 mod path_page_tests;
 #[cfg(test)]
+mod paths_tests;
+#[cfg(test)]
 mod reapplied_tests;
 #[cfg(test)]
 mod rebase_onto_tests;

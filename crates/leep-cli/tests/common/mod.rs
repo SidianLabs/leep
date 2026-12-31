@@ -215,6 +215,9 @@ pub struct Data {
     /// The lines `GET /v1/blame` answers, each from the asked changeset;
     /// `None` is one line, `hello`.
     pub blame_lines: Option<Vec<String>>,
+    /// Answer a blame of a path the changeset has no file at with 404,
+    /// worded as the server words it.
+    pub blame_checks_paths: bool,
     /// Every `POST /v1/notes` body, in order; `GET /v1/notes` lists them.
     pub notes: Vec<AddNoteRequest>,
     /// The query of every `GET /v1/notes`, in order.
@@ -2346,8 +2349,9 @@ fn pairs(raw: &Option<String>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for kv in raw.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-        // Enough decoding for the `:` the client escapes.
-        out.push((k.to_string(), v.replace("%3A", ":").replace("%3a", ":")));
+        // Enough decoding for the `:` and `/` the client escapes.
+        let v = v.replace("%3A", ":").replace("%3a", ":");
+        out.push((k.to_string(), v.replace("%2F", "/").replace("%2f", "/")));
     }
     out
 }
@@ -2610,6 +2614,17 @@ async fn last_change(
         .find(|(k, _)| k == "path")
         .map(|(_, v)| v.replace("%2F", "/"))
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "missing path"))?;
+    // As the server: a path with no file at or below it never existed.
+    let exists = d
+        .files
+        .get(&id)
+        .is_some_and(|all| all.values().any(|f| f.path.is_within(&path)));
+    if !exists {
+        return Err(err(
+            StatusCode::NOT_FOUND,
+            &format!("path {path:?} at {id}"),
+        ));
+    }
     Ok(Json(LastChangeResponse {
         path,
         changeset: ChangesetInfo {
@@ -2634,12 +2649,26 @@ async fn blame(
     State(s): State<Shared>,
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Resp<BlameResponse> {
     let mut d = s.lock().unwrap();
     record(&mut d, "blame", &raw);
     let id: ChangesetId = id
         .parse()
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
+    if d.blame_checks_paths {
+        let path = q.get("path").map(String::as_str).unwrap_or("");
+        let has = d
+            .files
+            .get(&id)
+            .is_some_and(|all| all.values().any(|f| f.path.as_str() == path));
+        if !has {
+            return Err(err(
+                StatusCode::NOT_FOUND,
+                &format!("not found: file {path} at {id}"),
+            ));
+        }
+    }
     let cs = d
         .changesets
         .get(&id)
@@ -2756,9 +2785,16 @@ async fn provenance(
     );
     let mut by_author: BTreeMap<String, u64> = BTreeMap::new();
     let mut scanned = 0;
+    let path = pairs(&raw).into_iter().find(|(k, _)| k == "path");
     while let Some(c) = cur {
         let cs = &d.changesets[&c];
-        *by_author.entry(cs.author.clone()).or_default() += 1;
+        // As the server: only the changesets that touch `path`.
+        if path
+            .as_ref()
+            .is_none_or(|(_, p)| cs.changes.keys().any(|k| k.is_within(p)))
+        {
+            *by_author.entry(cs.author.clone()).or_default() += 1;
+        }
         scanned += 1;
         cur = cs.parents.first().copied();
     }

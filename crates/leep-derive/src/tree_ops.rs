@@ -499,7 +499,8 @@ impl Repo {
     }
 
     async fn list_dir_in(&self, id: ChangesetId, dir: &str) -> Result<TreeResponse> {
-        let dir = dir.trim_matches('/');
+        let dir = leep_core::path::normalize(dir);
+        let dir = dir.as_ref();
         let root = self.root_tree(id).await?;
         match self.entry_at(root, dir).await? {
             Some(TreeEntry::Dir { tree }) => Ok(TreeResponse {
@@ -526,7 +527,7 @@ impl Repo {
         limit: Option<usize>,
         after: Option<&str>,
     ) -> Result<FilesResponse> {
-        let fp = Fingerprint::of(CursorKind::Files, &(id, prefix.trim_matches('/')));
+        let fp = Fingerprint::of(CursorKind::Files, &(id, leep_core::path::normalize(prefix)));
         let after = page_start(limit, after, CursorKind::Files, fp)?;
         // One more than the page, to tell a full last page from a middle one.
         let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
@@ -576,7 +577,8 @@ impl Repo {
         after: Option<&str>,
         want: usize,
     ) -> Result<Vec<FileInfo>> {
-        let prefix = prefix.trim_matches('/');
+        let prefix = leep_core::path::normalize(prefix);
+        let prefix = prefix.as_ref();
         let root = self.root_tree(id).await?;
         let mut q: PathQueue<FileInfo, Hash, Arc<TreeNode>> = PathQueue::new(after);
         let add = |q: &mut PathQueue<FileInfo, Hash, Arc<TreeNode>>,
@@ -729,7 +731,8 @@ impl Repo {
     ) -> Result<Vec<DiffEntry>> {
         type Pair = (Option<Hash>, Option<Hash>);
         type Nodes = (Arc<TreeNode>, Arc<TreeNode>);
-        let prefix = prefix.trim_matches('/');
+        let prefix = leep_core::path::normalize(prefix);
+        let prefix = prefix.as_ref();
         let mut q: PathQueue<DiffEntry, Pair, Nodes> = PathQueue::new(after);
         let is_file = |e: &Option<TreeEntry>| matches!(e, Some(TreeEntry::File { .. }));
         let add = |q: &mut PathQueue<DiffEntry, Pair, Nodes>,
@@ -885,7 +888,8 @@ impl Repo {
         limit: Option<usize>,
         after: Option<&str>,
     ) -> Result<DiffResponse> {
-        let prefix = prefix.trim_matches('/');
+        let prefix = leep_core::path::normalize(prefix);
+        let prefix = prefix.as_ref();
         let fp = Fingerprint::of(
             CursorKind::Diff,
             &(from, to, prefix, renames.map(|o| o.threshold)),

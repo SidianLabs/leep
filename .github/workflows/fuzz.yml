@@ -47,7 +47,12 @@ jobs:
         run: |
           set -u
           cd fuzz
-          [ -n "$TARGETS" ] || TARGETS="$(cargo +nightly fuzz list)"
+          # An input of only spaces is no input: every target.
+          [ -n "${TARGETS//[[:space:]]/}" ] || TARGETS="$(cargo +nightly fuzz list)"
+          if [ -z "${TARGETS//[[:space:]]/}" ]; then
+            echo "::error::no fuzz targets to run"
+            exit 1
+          fi
           failed=""
           for t in $TARGETS; do
             echo "::group::$t"

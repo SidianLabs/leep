@@ -539,6 +539,301 @@ fn parents_in_request_order(
     ids.iter().map(|id| found.get(id).cloned()).collect()
 }
 
+/// Held bytes ([`leep_core::heap_size::changeset_held`]) per byte sent of
+/// the changesets a store has read within a budget, in sixteenths. A cut
+/// read sends rows up to the budget divided by this, so on a store of
+/// compressed rows it does not send many times what the caller keeps.
+#[derive(Debug)]
+pub(crate) struct HeldPerSent(std::sync::atomic::AtomicU64);
+
+/// Sixteenths in one.
+const RATIO_ONE: u64 = 16;
+
+/// The first guess, before a store has read anything: plain rows of
+/// ordinary changesets hold about this many times their size.
+const RATIO_FIRST: u64 = 3 * RATIO_ONE;
+
+/// Largest ratio taken, so a cut never falls to nothing on a misread.
+const RATIO_MAX: u64 = 1024 * RATIO_ONE;
+
+impl Default for HeldPerSent {
+    fn default() -> Self {
+        HeldPerSent(std::sync::atomic::AtomicU64::new(RATIO_FIRST))
+    }
+}
+
+impl HeldPerSent {
+    /// Bytes the server may send for `budget` held bytes. Scaled before it
+    /// is divided, so only a budget below the ratio itself gives nothing,
+    /// not every one below sixteen times it.
+    pub(crate) fn cut(&self, budget: usize) -> i64 {
+        let r = self.0.load(std::sync::atomic::Ordering::Relaxed).max(1);
+        let sent = budget as u128 * RATIO_ONE as u128 / r as u128;
+        i64::try_from(sent).unwrap_or(i64::MAX)
+    }
+
+    /// Take a read's own ratio into the estimate, weighted as much as all
+    /// earlier ones: a walk's rows are much alike, so the second read of a
+    /// walk is already near.
+    fn observe(&self, held: usize, sent: usize) {
+        if sent == 0 {
+            return;
+        }
+        let seen = (held as u128 * RATIO_ONE as u128 / sent as u128)
+            .clamp(RATIO_ONE as u128, RATIO_MAX as u128) as u64;
+        let _ = self.0.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |old| Some((old + seen) / 2),
+        );
+    }
+
+    /// For tests: a cut `ratio` sixteenths tighter than the budget.
+    #[cfg(test)]
+    pub(crate) fn set(&self, ratio: u64) {
+        self.0.store(ratio, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A row of a cut read, at its position in the request (from 0): the
+/// stored data at the first position of a stored id, `None` at any other.
+type CutRow = (usize, Option<Vec<u8>>);
+
+/// The distinct ids of a cut read, in the order they first appear, and for
+/// each requested position the index of its id among them. The server reads
+/// each id once and cuts on these.
+fn first_seen(ids: &[leep_core::ChangesetId]) -> (Vec<&[u8]>, Vec<usize>) {
+    let mut index: std::collections::HashMap<&[u8], usize> =
+        std::collections::HashMap::with_capacity(ids.len());
+    let mut keys = Vec::new();
+    let at = ids
+        .iter()
+        .map(|id| {
+            let k = id.0.as_bytes().as_slice();
+            *index.entry(k).or_insert_with(|| {
+                keys.push(k);
+                keys.len() - 1
+            })
+        })
+        .collect();
+    (keys, at)
+}
+
+/// The rows of a cut read of distinct ids (`(i, data)`, every index from 0
+/// up to where the server stopped) as the [`CutRow`]s of the request:
+/// positions up to the first whose id the server did not reach, with the
+/// data at each id's first position.
+fn rows_by_position(at: &[usize], got: Vec<(usize, Option<Vec<u8>>)>) -> Result<Vec<CutRow>> {
+    if got.iter().enumerate().any(|(i, r)| r.0 != i) {
+        return Err(Error::Storage(
+            "a cut changeset read skipped a position".into(),
+        ));
+    }
+    let reached = got.len();
+    let mut data: Vec<Option<Vec<u8>>> = got.into_iter().map(|r| r.1).collect();
+    Ok(at
+        .iter()
+        .take_while(|&&u| u < reached)
+        .enumerate()
+        .map(|(pos, &u)| (pos, data[u].take()))
+        .collect())
+}
+
+/// Decoded bytes of the smallest part [`within_from_rows`] decodes on a
+/// thread of its own.
+const WITHIN_PART: usize = 256 << 10;
+
+/// Answer [`get_changesets_within`](leep_core::MetaStore::get_changesets_within)
+/// from the rows of a cut read. The rows are every position up to where
+/// the server cut, so their count says where it stopped, and an id it did
+/// not reach is never answered `None`. The answer ends after the changeset
+/// that takes the held total to `budget`.
+async fn within_from_rows(
+    codec: &Arc<codec::Codec>,
+    ratio: &HeldPerSent,
+    ids: &[leep_core::ChangesetId],
+    rows: Vec<CutRow>,
+    budget: usize,
+) -> Result<Vec<Option<leep_core::Changeset>>> {
+    Ok(within_decoding(codec, ratio, ids, rows, budget).await?.0)
+}
+
+/// [`within_from_rows`], with the held bytes of every changeset it
+/// decoded, also those past where the answer ends.
+///
+/// Decoding stops at the budget, so rows that hold far more than the ratio
+/// guessed cost at most twice the budget and one changeset per part running
+/// at once, not the whole reply. A read that decodes to
+/// [`DECODE_BLOCKING_FROM`] or more is split into parts of at least about
+/// [`WITHIN_PART`] and at most about [`DECODE_PART`], decoded side by side
+/// on the CPU step permits free at the time but one, and at least one; more
+/// parts than that run in turn. A walk that holds little has one read out
+/// at a time, and decoding is most of what it waits for, while the permit
+/// left over and the bounded part keep other work from waiting long behind
+/// one log page. A part stops when its own rows hold the budget, or when
+/// all parts together hold twice it; after the second the answer ends at
+/// the first row not decoded, which a cut read may do. Once the parts
+/// returned, in order, hold the budget or one stopped short, no further
+/// part is started; those already decoding finish, and what they decoded
+/// is dropped.
+async fn within_decoding(
+    codec: &Arc<codec::Codec>,
+    ratio: &HeldPerSent,
+    ids: &[leep_core::ChangesetId],
+    mut rows: Vec<CutRow>,
+    budget: usize,
+) -> Result<(Vec<Option<leep_core::Changeset>>, usize)> {
+    if rows.iter().enumerate().any(|(i, r)| r.0 != i) || rows.len() > ids.len() {
+        return Err(Error::Storage(
+            "a cut changeset read skipped a position".into(),
+        ));
+    }
+    if !ids.is_empty() && rows.is_empty() {
+        return Err(Error::Storage(
+            "a cut changeset read answered nothing".into(),
+        ));
+    }
+    let sent_at: Vec<bool> = rows.iter().map(|r| r.1.is_some()).collect();
+    let sent: Vec<(usize, leep_core::ChangesetId, Vec<u8>)> = rows
+        .iter_mut()
+        .filter_map(|r| r.1.take().map(|d| (r.0, ids[r.0], d)))
+        .collect();
+    let total = sent
+        .iter()
+        .map(|r| codec::decoded_len(&r.2))
+        .fold(0usize, usize::saturating_add);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let decoded = if total < DECODE_BLOCKING_FROM {
+        decode_within(codec, sent, &count, budget, true)?
+    } else {
+        use futures_util::{StreamExt, TryStreamExt};
+        let free = leep_core::cpu_step::permits().available_permits();
+        let (n, side) = within_parts(total, free);
+        let parts = split_by_decoded(sent, n, total);
+        let lens: Vec<usize> = parts.iter().map(Vec::len).collect();
+        let steps = parts.into_iter().enumerate().map(|(i, part)| {
+            let (codec, count) = (codec.clone(), count.clone());
+            leep_core::cpu_step::run_soon("decoding changesets", move || {
+                decode_within(&codec, part, &count, budget, i == 0)
+            })
+        });
+        let mut done = futures_util::stream::iter(steps).buffered(side);
+        let (mut all, mut held) = (Vec::new(), 0usize);
+        for len in lens {
+            let Some(got) = done.try_next().await? else {
+                break;
+            };
+            let got = got?;
+            let whole = got.len() == len;
+            held = got.iter().fold(held, |n, r| n.saturating_add(r.2));
+            all.extend(got);
+            // The parts come in order: once those here hold the budget, or
+            // one stopped short, the answer ends in them, and the rest do
+            // not wait for a permit to decode what it leaves out.
+            if held >= budget || !whole {
+                break;
+            }
+        }
+        all
+    };
+    let (mut seen_held, mut seen_sent) = (0usize, 0usize);
+    let mut at: Vec<Option<(leep_core::Changeset, usize)>> =
+        (0..rows.len()).map(|_| None).collect();
+    for (pos, cs, size, len) in decoded {
+        seen_held += size;
+        seen_sent += len;
+        at[pos] = Some((cs, size));
+    }
+    ratio.observe(seen_held, seen_sent);
+    // A repeated id is sent at its first position only.
+    let mut first: std::collections::HashMap<leep_core::ChangesetId, usize> =
+        std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(rows.len());
+    let mut held = 0usize;
+    for (i, slot) in at.into_iter().enumerate() {
+        let slot = match slot {
+            Some(s) => {
+                first.entry(ids[i]).or_insert(i);
+                Some(s)
+            }
+            // Sent but not decoded: decoding stopped before it.
+            None if sent_at[i] => break,
+            None => first.get(&ids[i]).and_then(|&p| {
+                let cs: &Option<leep_core::Changeset> = &out[p];
+                cs.clone().map(|c| {
+                    let n = leep_core::heap_size::changeset_held(&c);
+                    (c, n)
+                })
+            }),
+        };
+        held = held.saturating_add(slot.as_ref().map_or(0, |s| s.1));
+        out.push(slot.map(|s| s.0));
+        if held >= budget {
+            break;
+        }
+    }
+    Ok((out, seen_held))
+}
+
+/// How many parts a read that decodes to `total` bytes is split into, and
+/// how many of them run at once, with `free` CPU step permits free.
+fn within_parts(total: usize, free: usize) -> (usize, usize) {
+    let side = free.saturating_sub(1).max(1);
+    let n = (total / WITHIN_PART)
+        .clamp(1, side)
+        .max(total.div_ceil(DECODE_PART));
+    (n, side)
+}
+
+/// `rows` in order, in at most `n` parts of about equal decoded bytes
+/// (`total` in all), each row in the part where its first byte falls; the
+/// first part holds the first row.
+fn split_by_decoded<T>(
+    rows: Vec<(usize, T, Vec<u8>)>,
+    n: usize,
+    total: usize,
+) -> Vec<Vec<(usize, T, Vec<u8>)>> {
+    let n = n.max(1);
+    let mut parts: Vec<Vec<(usize, T, Vec<u8>)>> = (0..n).map(|_| Vec::new()).collect();
+    let mut before = 0usize;
+    for row in rows {
+        let k = (before as u128 * n as u128 / total.max(1) as u128) as usize;
+        before = before.saturating_add(codec::decoded_len(&row.2));
+        parts[k.min(n - 1)].push(row);
+    }
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
+/// Decode and check rows in order, with each changeset's held size and
+/// length as sent, until the part's own rows hold `budget` (any later row
+/// is past where the answer ends) or `count`, shared by the parts of one
+/// read, holds twice it. The first part always decodes its first row, so
+/// a read answers at least one changeset.
+fn decode_within(
+    codec: &codec::Codec,
+    rows: Vec<(usize, leep_core::ChangesetId, Vec<u8>)>,
+    count: &std::sync::atomic::AtomicUsize,
+    budget: usize,
+    first: bool,
+) -> Result<Vec<(usize, leep_core::Changeset, usize, usize)>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = Vec::new();
+    let mut own = 0usize;
+    for (i, (pos, id, data)) in rows.into_iter().enumerate() {
+        if !(first && i == 0) && (own >= budget || count.load(Relaxed) >= budget.saturating_mul(2))
+        {
+            break;
+        }
+        let cs = codec.decode_checked(&id, &data)?;
+        let size = leep_core::heap_size::changeset_held(&cs);
+        own = own.saturating_add(size);
+        count.fetch_add(size, Relaxed);
+        out.push((pos, cs, size, data.len()));
+    }
+    Ok(out)
+}
+
 /// Answer a batched derived read in request order from `(key, value)` rows.
 fn values_in_order(
     keys: &[leep_core::Hash],

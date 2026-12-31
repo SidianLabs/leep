@@ -609,21 +609,130 @@ impl SnapshotStore {
     }
 }
 
-/// Whether the store at `url` holds no changesets, refs, derived rows or ref
-/// log entries, so a restore can tell before it copies anything. The schema
-/// is created or migrated as usual (`mode`).
+/// Tables whose rows make a destination not empty: what the sinks'
+/// `is_empty` counts.
+const RESTORED_TABLES: &[&str] = &[
+    "changesets",
+    "refs",
+    "derived",
+    "ref_log",
+    "changeset_dicts",
+    "store_features",
+    "review_requests",
+    "notes",
+];
+
+/// Whether the metadata store at `url` holds none of what a restore loads.
+/// Found without migrating it or creating its schema, so a destination that
+/// is refused is not migrated (an SQLite file in WAL mode may still get its
+/// side files, or a checkpoint, from being opened). A table an older schema
+/// lacks holds nothing.
+///
+/// A schema that opening the store with `mode` would refuse (newer than this
+/// binary, or not current under [`SchemaMode::RequireCurrent`]) or features
+/// it does not know are refused here with the same errors, so a restore
+/// finds out before it copies anything.
 pub async fn destination_is_empty(url: &str, mode: SchemaMode) -> Result<bool> {
+    use sqlx::{ConnectOptions, Connection};
     if is_sqlite(url) {
-        let store = SqliteMetaStore::connect_with(url, mode).await?;
-        SqliteSink::begin(&store.pool).await?.is_empty().await
+        let mut conn = crate::sqlite::connect_options(url)?
+            .connect()
+            .await
+            .map_err(storage)?;
+        let empty = probe_sqlite(&mut conn, mode).await;
+        conn.close().await.map_err(storage)?;
+        empty
     } else if is_postgres(url) {
-        let store = PostgresMetaStore::connect_with(url, mode).await?;
-        PgSink::begin(&store.pool).await?.is_empty().await
+        let opts = <sqlx::postgres::PgConnectOptions as std::str::FromStr>::from_str(url)
+            .map_err(storage)?;
+        let mut conn = opts.connect().await.map_err(storage)?;
+        let empty = probe_postgres(&mut conn, mode).await;
+        conn.close().await.map_err(storage)?;
+        empty
     } else {
         Err(Error::Invalid(format!(
             "cannot restore into a metadata store at {:?}: only sqlite: and postgres:// are supported",
             leep_core::redact::url(url)
         )))
+    }
+}
+
+async fn probe_sqlite(conn: &mut sqlx::SqliteConnection, mode: SchemaMode) -> Result<bool> {
+    schema_fits(mode, &crate::sqlite::schema_report(conn).await?)?;
+    let mut has = Vec::new();
+    for t in RESTORED_TABLES {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",
+        )
+        .bind(t)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(storage)?;
+        if n != 0 {
+            has.push(*t);
+        }
+    }
+    if has.contains(&"store_features") {
+        let names: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM store_features ORDER BY name")
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(storage)?;
+        crate::features::check(&names)?;
+    }
+    for t in has {
+        let rows: i64 =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT EXISTS (SELECT 1 FROM {t})")))
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(storage)?;
+        if rows != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+async fn probe_postgres(conn: &mut sqlx::PgConnection, mode: SchemaMode) -> Result<bool> {
+    schema_fits(mode, &crate::postgres::schema_report(conn).await?)?;
+    let mut has = Vec::new();
+    for t in RESTORED_TABLES {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(t)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(storage)?;
+        if exists {
+            has.push(*t);
+        }
+    }
+    if has.contains(&"store_features") {
+        let names: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM store_features ORDER BY name")
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(storage)?;
+        crate::features::check(&names)?;
+    }
+    for t in has {
+        let rows: bool =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT EXISTS (SELECT 1 FROM {t})")))
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(storage)?;
+        if rows {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Refuse what opening a store with `mode` refuses once the migrations are
+/// read: `drive` has already refused a newer or unknown schema.
+fn schema_fits(mode: SchemaMode, report: &crate::MigrationReport) -> Result<()> {
+    match mode {
+        SchemaMode::RequireCurrent => migrate::require_current(report),
+        SchemaMode::Migrate => Ok(()),
     }
 }
 
@@ -663,6 +772,14 @@ pub async fn import_snapshot_expecting(
     done
 }
 
+fn not_empty() -> Error {
+    Error::Invalid(
+        "the destination metadata store is not empty (it has changesets, refs, derived data or \
+         ref log entries); restore into a fresh database, or pass --force to delete what is there"
+            .into(),
+    )
+}
+
 async fn import_from(
     source_store: &SqliteMetaStore,
     dest_url: &str,
@@ -670,6 +787,11 @@ async fn import_from(
     mode: SchemaMode,
     expect: Option<&ImportInfo>,
 ) -> Result<ImportInfo> {
+    // Before the destination is opened as a store, which migrates it: one
+    // refused is not migrated.
+    if !force && !destination_is_empty(dest_url, mode).await? {
+        return Err(not_empty());
+    }
     let mut source = SqliteSource::begin(&source_store.pool).await?;
     let mut pg = None;
     let mut sink: Box<dyn Sink> = if is_sqlite(dest_url) {
@@ -685,12 +807,7 @@ async fn import_from(
     };
     if !sink.is_empty().await? {
         if !force {
-            return Err(Error::Invalid(
-                "the destination metadata store is not empty (it has changesets, refs, derived \
-                 data or ref log entries); restore into a fresh database, or pass --force to \
-                 delete what is there"
-                    .into(),
-            ));
+            return Err(not_empty());
         }
         sink.clear().await?;
     }

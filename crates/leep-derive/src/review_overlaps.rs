@@ -522,7 +522,8 @@ impl Repo {
         principal: Option<&str>,
     ) -> Result<ReviewRefsResponse> {
         let until = Instant::now() + GET_COMPARE_WINDOW;
-        let path = path.trim_matches('/');
+        let path = leep_core::path::normalize(path);
+        let path = path.as_ref();
         if path.is_empty() {
             return Err(Error::Invalid(
                 "review refs: name a file or directory in `path`".into(),

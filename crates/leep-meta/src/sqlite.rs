@@ -114,6 +114,8 @@ pub struct SqliteMetaStore {
     /// Changeset dictionaries (ADR 0053).
     /// Shared with the blocking threads that decode large rows.
     pub(crate) codec: Arc<Codec>,
+    /// How much the changesets read within a budget hold per byte read.
+    pub(crate) held_per_sent: Arc<crate::HeldPerSent>,
     /// Whether the schema has `changeset_dicts`: tests open stores with
     /// shorter migration lists.
     pub(crate) has_dicts: bool,
@@ -134,7 +136,7 @@ pub struct SqliteMetaStore {
 
 /// How every connection that may write is opened: with the collations the
 /// write guards name (ADR 0128), which is how this process passes them.
-fn connect_options(url: &str) -> Result<SqliteConnectOptions> {
+pub(crate) fn connect_options(url: &str) -> Result<SqliteConnectOptions> {
     let mut opts = SqliteConnectOptions::from_str(&sqlite_url(url)).map_err(storage)?;
     for (_, name) in GUARDED_KINDS {
         opts = opts.collation(format!("leep_{name}"), |a, b| a.cmp(b));
@@ -391,6 +393,13 @@ pub(crate) fn is_busy(e: &sqlx::Error) -> bool {
     code.is_some_and(|c| c & 0xff == 5)
 }
 
+/// What the database `conn` is open on needs from the migrations, read
+/// without writing: the checks `connect_with` makes before it migrates, so
+/// a schema it would refuse is refused with the same error.
+pub(crate) async fn schema_report(conn: &mut SqliteConnection) -> Result<MigrationReport> {
+    migrate::drive(&mut SqliteSession(conn), MIGRATIONS, false).await
+}
+
 struct SqliteSession<'a>(&'a mut SqliteConnection);
 
 #[async_trait]
@@ -504,6 +513,7 @@ impl SqliteMetaStore {
             pool,
             writer,
             codec: Arc::default(),
+            held_per_sent: Arc::default(),
             data_label: "data",
             has_dicts: migrations
                 .iter()
@@ -838,6 +848,59 @@ impl MetaStore for SqliteMetaStore {
             found.extend(rows.iter().map(|r| (r.get(0), r.get(1))));
         }
         self.decode_rows(ids, found).await
+    }
+
+    /// The queries of [`get_changesets`](Self::get_changesets), cut here as
+    /// Postgres cuts on its server: SQLite runs in the process, so the rows
+    /// past the cut cost a read and no transfer, and a windowed query to cut
+    /// them in SQL was slower for the walks that use this. The rows past the
+    /// cut are dropped undecoded.
+    async fn get_changesets_within(
+        &self,
+        ids: &[ChangesetId],
+        budget: usize,
+    ) -> Result<Vec<Option<Changeset>>> {
+        let (keys, at) = crate::first_seen(ids);
+        let mut found: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+            std::collections::HashMap::with_capacity(keys.len());
+        for chunk in keys.chunks(BATCH_PARAMS) {
+            let sql = format!(
+                "SELECT id, data FROM changesets WHERE id IN ({})",
+                placeholders(chunk.len())
+            );
+            let mut q = sqlx::query(AssertSqlSafe(sql));
+            for k in chunk {
+                q = q.bind(*k);
+            }
+            let rows = q
+                .fetch_all(self.db_for("get_changesets_within"))
+                .await
+                .map_err(storage)?;
+            // Each row is dropped once copied, so the data is not held twice.
+            found.extend(rows.into_iter().map(|r| (r.get(0), r.get(1))));
+        }
+        let cut = usize::try_from(self.held_per_sent.cut(budget)).unwrap_or(0);
+        let mut before = 0usize;
+        let mut got: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
+        for (i, k) in keys.iter().enumerate() {
+            if i > 0 && before >= cut {
+                break;
+            }
+            let data = found.remove(*k);
+            before = before.saturating_add(data.as_ref().map_or(0, Vec::len));
+            got.push((i, data));
+        }
+        // The rows past the cut, before decoding.
+        drop(found);
+        let rows = crate::rows_by_position(&at, got)?;
+        if self
+            .codec
+            .missing(rows.iter().filter_map(|r| r.1.as_deref()))
+            .is_some()
+        {
+            self.load_dicts().await?;
+        }
+        crate::within_from_rows(&self.codec, &self.held_per_sent, ids, rows, budget).await
     }
 
     /// The same queries as [`get_changesets`](Self::get_changesets), read as

@@ -1502,7 +1502,7 @@ fn kept_rules(ctx: &Ctx) -> Option<OutsideRules> {
 /// Best effort: a failed write leaves the next run to ask again.
 fn keep_rules(ctx: &Ctx, rules: &OutsideRules) {
     if let Ok(bytes) = serde_json::to_vec(rules) {
-        let _ = crate::state::atomic_write(&rules_path(ctx), &bytes);
+        let _ = crate::state::atomic_write_cache(&rules_path(ctx), &bytes);
     }
 }
 

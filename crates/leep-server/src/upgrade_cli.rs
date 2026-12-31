@@ -8,6 +8,7 @@
 //! Exit codes: 0 done or nothing to do, 1 the plan has work (without
 //! `--yes`) or a run left work undone, 2 could not run.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -457,13 +458,8 @@ fn print_nothing(plan: &UpgradePlan) {
     );
 }
 
-fn print_report(
-    r: &UpgradeReport,
-    first: Option<&DropReport>,
-    vacuumed: bool,
-    backend: Option<Backend>,
-    facts: Option<&StorageFacts>,
-) {
+fn print_report(done: &Done, backend: Option<Backend>, facts: Option<&StorageFacts>) {
+    let (r, first, vacuumed) = (&done.report, done.dropped_first.as_ref(), done.vacuumed);
     outln!();
     outln!("upgrade-index: done in {:.1}s", r.elapsed_secs);
     for (kind, n) in &r.derived {
@@ -485,6 +481,24 @@ fn print_report(
     if vacuumed {
         outln!("  ran VACUUM (ANALYZE) derived");
     }
+    for s in &r.short {
+        let what_now = match done.not_derived.get(s.kind) {
+            Some(why) => format!("not derived by this run: {why}"),
+            None => "run again, and `leep-server verify` if it stays so".to_string(),
+        };
+        outln!(
+            "{} has no row for {} of the {} reachable changesets; {what_now}",
+            s.kind,
+            s.missing,
+            s.reachable
+        );
+    }
+    for h in &r.held {
+        outln!("kept {}: it waits for {}", h.kind, h.replacement);
+    }
+    if first.is_some() && !r.short.is_empty() {
+        outln!("the retired rows were dropped first (--drop-first)");
+    }
     let left = r.after.to_derive();
     if !left.is_empty() {
         outln!(
@@ -492,7 +506,7 @@ fn print_report(
             left.join(" ")
         );
     }
-    if !r.after.retired.is_empty() {
+    if !r.after.retired.is_empty() && r.held.is_empty() {
         outln!(
             "retired rows remain: {}; once no older server runs against this store, run \
              `leep-server upgrade-index --yes --drop-retired --old-servers-stopped`",
@@ -523,6 +537,8 @@ struct RunJson<'a> {
     estimates: &'a Estimates,
     dropped_first: Option<&'a DropReport>,
     vacuumed: bool,
+    /// Kinds a drop waits for that this run did not derive, with why.
+    not_derived: &'a BTreeMap<&'static str, String>,
     report: Option<&'a UpgradeReport>,
 }
 
@@ -608,19 +624,8 @@ async fn inner(meta: &str, blobs: &str, args: UpgradeIndexArgs) -> anyhow::Resul
              derives them can leave rows whose parents' rows are gone"
         );
     }
-    // The indexes it derives are what their lease holders derive (ADR
-    // 0058): hold those leases while it runs.
-    let lease =
-        crate::repair::fence_indexes(&repo, &plan.to_derive(), &args.fence, "upgrade-index")
-            .await?;
-    let result = run_plan(meta, &repo, &plan, &args, jobs, lease.as_ref()).await;
-    crate::repair::release_fence(lease, "upgrade-index").await;
-    let (dropped_first, vacuumed, report) = result?;
-    let code = if report.after.to_derive().is_empty() {
-        EXIT_DONE
-    } else {
-        EXIT_WORK
-    };
+    let done = carry_out(meta, &repo, &plan, &args, jobs).await?;
+    let code = done.exit_code();
     if args.json {
         print_json(
             code == EXIT_DONE,
@@ -628,21 +633,103 @@ async fn inner(meta: &str, blobs: &str, args: UpgradeIndexArgs) -> anyhow::Resul
             &RunJson {
                 plan: &plan,
                 estimates: &est,
-                dropped_first: dropped_first.as_ref(),
-                vacuumed,
-                report: Some(&report),
+                dropped_first: done.dropped_first.as_ref(),
+                vacuumed: done.vacuumed,
+                not_derived: &done.not_derived,
+                report: Some(&done.report),
             },
         )?;
     } else {
-        print_report(
-            &report,
-            dropped_first.as_ref(),
-            vacuumed,
-            backend,
-            facts.as_ref(),
-        );
+        print_report(&done, backend, facts.as_ref());
     }
     Ok(code)
+}
+
+/// What a run did, for its report and exit status.
+struct Done {
+    dropped_first: Option<DropReport>,
+    vacuumed: bool,
+    report: UpgradeReport,
+    /// Replacements of retired kinds with a gap this run did not derive,
+    /// with why: what refused it their lease.
+    not_derived: BTreeMap<&'static str, String>,
+}
+
+impl Done {
+    fn exit_code(&self) -> i32 {
+        let r = &self.report;
+        if r.after.to_derive().is_empty() && r.held.is_empty() && r.short.is_empty() {
+            EXIT_DONE
+        } else {
+            EXIT_WORK
+        }
+    }
+}
+
+/// Take the leases, carry the plan out and give them back.
+async fn carry_out(
+    meta: &str,
+    repo: &leep_derive::Repo,
+    plan: &UpgradePlan,
+    args: &UpgradeIndexArgs,
+    jobs: usize,
+) -> anyhow::Result<Done> {
+    // The indexes it derives are what their lease holders derive (ADR
+    // 0058): hold those leases while it runs.
+    let lease =
+        crate::repair::fence_indexes(repo, &plan.to_derive(), &args.fence, "upgrade-index").await?;
+    // A drop of retired kinds waits for the kinds that replace them. Looking
+    // those up reads keys alone and needs no lease; only a gap to derive
+    // does, and a lease another process holds leaves the gap, and the
+    // retired kind, to a later run.
+    let mut fill = Fill::default();
+    if args.drop_retired {
+        let gaps = match integrity::replacement_gaps(repo, plan).await {
+            Ok(g) => g,
+            Err(e) => {
+                crate::repair::release_fence(lease, "upgrade-index").await;
+                return Err(e.into());
+            }
+        };
+        for (kind, missing) in gaps {
+            if missing == 0 {
+                fill.complete.push(kind);
+                continue;
+            }
+            match crate::repair::fence_indexes(repo, &[kind], &args.fence, "upgrade-index").await {
+                Ok(l) => {
+                    fill.may_fill.push(kind);
+                    fill.leases.push(l);
+                }
+                Err(e) => {
+                    fill.not_derived.insert(kind, format!("{e:#}"));
+                }
+            }
+        }
+    }
+    let result = run_plan(meta, repo, plan, args, jobs, lease.as_ref(), &fill).await;
+    for l in fill.leases {
+        crate::repair::release_fence(l, "upgrade-index").await;
+    }
+    crate::repair::release_fence(lease, "upgrade-index").await;
+    let (dropped_first, vacuumed, report) = result?;
+    Ok(Done {
+        dropped_first,
+        vacuumed,
+        report,
+        not_derived: fill.not_derived,
+    })
+}
+
+/// What [`carry_out`] found of the kinds a drop waits for.
+#[derive(Default)]
+struct Fill {
+    /// Looked up and complete.
+    complete: Vec<&'static str>,
+    /// With a gap, and this run holds their lease.
+    may_fill: Vec<&'static str>,
+    leases: Vec<Option<leep_derive::indexing::ToolLease>>,
+    not_derived: BTreeMap<&'static str, String>,
 }
 
 /// Carry the plan out: the drops it does first, the derivation, the drops
@@ -654,6 +741,7 @@ async fn run_plan(
     args: &UpgradeIndexArgs,
     jobs: usize,
     lease: Option<&leep_derive::indexing::ToolLease>,
+    fill: &Fill,
 ) -> anyhow::Result<(
     Option<leep_derive::integrity::DropReport>,
     bool,
@@ -676,6 +764,11 @@ async fn run_plan(
     let opts = UpgradeOptions {
         jobs,
         drop_retired: args.drop_retired && !args.drop_first,
+        // After --drop-first too: the retired rows are gone, so the kinds
+        // that replace them must not be left short.
+        check_replacements: args.drop_retired,
+        may_fill: fill.may_fill.clone(),
+        complete: fill.complete.clone(),
     };
     let report = run_upgrade(&repo, plan, &opts, &Stderr).await?;
     if args.vacuum && report.dropped.is_some() {
@@ -687,6 +780,184 @@ async fn run_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use clap::Parser;
+    use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+    use leep_core::{
+        Changeset, ChangesetId, FileChange, FileKind, Hash, LeaseClaim, LeaseKey, LeaseTiming,
+        MetaStore, RepoPath,
+    };
+    use leep_derive::indexing::IndexGroup;
+    use leep_derive::integrity::Quiet;
+    use leep_derive::Repo;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: UpgradeIndexArgs,
+    }
+
+    fn args(extra: &[&str]) -> UpgradeIndexArgs {
+        let mut argv = vec![
+            "upgrade-index",
+            "--yes",
+            "--drop-retired",
+            "--old-servers-stopped",
+            "--index-fence",
+            "0s",
+        ];
+        argv.extend_from_slice(extra);
+        Cli::parse_from(argv).args
+    }
+
+    /// A store a new server has indexed, with the rows of a retired
+    /// path-history kind an older one wrote; `ids` lists every changeset.
+    async fn store() -> (Repo, Arc<dyn MetaStore>, Vec<ChangesetId>) {
+        let meta: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::new());
+        let repo = Repo::new(Arc::new(MemoryBlobStore::new()), meta.clone());
+        let mut ids = Vec::new();
+        let mut tip: Option<ChangesetId> = None;
+        for i in 0..6u32 {
+            let body = format!("{i}\n");
+            let content = repo.blobs().put(Bytes::from(body.clone())).await.unwrap();
+            let changes = BTreeMap::from([(
+                RepoPath::new(format!("d/f{}.txt", i % 3)).unwrap(),
+                FileChange::Modify {
+                    content,
+                    kind: FileKind::Regular,
+                    size: body.len() as u64,
+                },
+            )]);
+            let id = repo
+                .create_changeset(Changeset {
+                    parents: tip.into_iter().collect(),
+                    author: "dev".into(),
+                    timestamp: 1,
+                    message: body,
+                    changes,
+                    extra: BTreeMap::new(),
+                })
+                .await
+                .unwrap();
+            ids.push(id);
+            tip = Some(id);
+        }
+        assert!(meta.cas_ref("main", None, tip).await.unwrap());
+        let plan = integrity::plan_upgrade(&repo, &Quiet).await.unwrap();
+        let opts = UpgradeOptions {
+            jobs: 2,
+            ..UpgradeOptions::default()
+        };
+        run_upgrade(&repo, &plan, &opts, &Quiet).await.unwrap();
+        for id in &ids {
+            meta.put_derived("history-tree-v3", &id.0, Bytes::from_static(&[3; 40]))
+                .await
+                .unwrap();
+        }
+        (repo, meta, ids)
+    }
+
+    /// A server holding the path-history index's lease, as one that builds
+    /// indexes does.
+    async fn live_holder(meta: &Arc<dyn MetaStore>) {
+        let key = LeaseKey::index(IndexGroup::History.lease_name());
+        let claim = LeaseClaim {
+            key: &key,
+            holder: "server-a",
+            address: "http://server-a",
+            protocol: 1,
+            meta: "",
+        };
+        let timing = LeaseTiming {
+            ttl: Duration::from_secs(60),
+            stale_after: Duration::from_secs(60),
+        };
+        meta.acquire_lease(&claim, timing).await.unwrap();
+    }
+
+    /// A changeset's new-kind row moved under a key no changeset has, so
+    /// the totals the plan reads stay whole and only a lookup by key finds
+    /// the gap.
+    async fn hide_a_row(meta: &Arc<dyn MetaStore>, id: ChangesetId) {
+        let row = meta
+            .get_derived("history-tree-v4", &id.0)
+            .await
+            .unwrap()
+            .unwrap();
+        meta.delete_derived_keys(&["history-tree-v4"], &[id.0])
+            .await
+            .unwrap();
+        meta.put_derived("history-tree-v4", &Hash::of_blob(b"no changeset"), row)
+            .await
+            .unwrap();
+    }
+
+    async fn rows(meta: &Arc<dyn MetaStore>, kind: &str) -> usize {
+        meta.list_derived(kind, None, usize::MAX)
+            .await
+            .unwrap()
+            .len()
+    }
+
+    async fn run(repo: &Repo, args: &UpgradeIndexArgs) -> Done {
+        let plan = integrity::plan_upgrade(repo, &Quiet).await.unwrap();
+        carry_out("memory", repo, &plan, args, 2).await.unwrap()
+    }
+
+    /// With the new kind complete, the drop needs no lease: a server
+    /// holding it does not stop the run.
+    #[tokio::test]
+    async fn a_complete_store_drops_beside_a_server_holding_the_lease() {
+        let (repo, meta, _) = store().await;
+        live_holder(&meta).await;
+        let done = run(&repo, &args(&[])).await;
+        assert_eq!(done.exit_code(), EXIT_DONE, "{:#?}", done.report);
+        assert_eq!(rows(&meta, "history-tree-v3").await, 0);
+        assert!(done.not_derived.is_empty());
+    }
+
+    /// A gap in the new kind with its lease a server's: the run derives
+    /// nothing beside it, keeps the retired rows, names the holder, and
+    /// exits 1.
+    #[tokio::test]
+    async fn a_gap_beside_a_server_holding_the_lease_keeps_the_retired_rows() {
+        let (repo, meta, ids) = store().await;
+        hide_a_row(&meta, ids[2]).await;
+        live_holder(&meta).await;
+        let done = run(&repo, &args(&[])).await;
+        assert_eq!(done.exit_code(), EXIT_WORK);
+        assert_eq!(rows(&meta, "history-tree-v3").await, ids.len());
+        assert!(meta
+            .get_derived("history-tree-v4", &ids[2].0)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(done.report.held.len(), 1, "{:#?}", done.report);
+        assert!(!done.report.short[0].filled);
+        let why = &done.not_derived["history-tree-v4"];
+        assert!(why.contains("held by server-a"), "{why}");
+    }
+
+    /// --drop-first drops before it looks, and then fills the gap the
+    /// totals hid.
+    #[tokio::test]
+    async fn a_gap_is_filled_after_a_drop_first() {
+        let (repo, meta, ids) = store().await;
+        hide_a_row(&meta, ids[2]).await;
+        let done = run(&repo, &args(&["--drop-first"])).await;
+        assert_eq!(done.exit_code(), EXIT_DONE, "{:#?}", done.report);
+        assert_eq!(rows(&meta, "history-tree-v3").await, 0);
+        assert!(done.dropped_first.is_some());
+        assert_eq!(done.report.derived.get("history-tree-v4"), Some(&1));
+        assert!(meta
+            .get_derived("history-tree-v4", &ids[2].0)
+            .await
+            .unwrap()
+            .is_some());
+    }
 
     #[test]
     fn df_output_is_parsed() {

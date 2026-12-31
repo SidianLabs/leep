@@ -1378,6 +1378,156 @@ fn a_verdict_on_a_number_with_no_request_says_so() {
     }
 }
 
+/// `log --path`, `provenance --path` and `last-change` read a path from the
+/// repository's root. Typed from a subdirectory as a path from there, it
+/// finds nothing; the answer then names the path it is from the root, as
+/// the argument to give instead, so the revision and the rest still apply.
+#[test]
+fn a_path_typed_from_a_subdirectory_is_named_from_the_root() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("sub/a.txt", "1\n", FileKind::Regular),
+            ("-d/b.txt", "1\n", FileKind::Regular),
+            ("top.txt", "1\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let wc = init(&leep, &mock);
+    let sub = wc.path().join("sub");
+    let note = "from this directory, a.txt is sub/a.txt from the root: give it as";
+    // Each command as typed, the argument its answer suggests, and that
+    // argument given with the same revision.
+    let cases: [(&[&str], &str, &[&str]); 3] = [
+        (
+            &["log", "main", "--path", "a.txt"],
+            "`--path=sub/a.txt`",
+            &["log", "main", "--path=sub/a.txt"],
+        ),
+        (
+            &["provenance", "main", "--path", "a.txt"],
+            "`--path=sub/a.txt`",
+            &["provenance", "main", "--path=sub/a.txt"],
+        ),
+        (
+            &["last-change", "--rev", "main", "a.txt"],
+            "`sub/a.txt`",
+            &["last-change", "--rev", "main", "sub/a.txt"],
+        ),
+    ];
+    for (typed, arg, given) in cases {
+        let out = leep.run(&sub, typed);
+        let err = text(&out.stderr);
+        assert!(err.contains(&format!("{note} {arg}")), "{typed:?}: {err}");
+        let out = leep.run(&sub, given);
+        assert!(out.status.success(), "{given:?}: {}", text(&out.stderr));
+        let said = text(&out.stdout);
+        assert!(
+            !said.is_empty() && !said.starts_with("no matching"),
+            "{given:?}: {said}"
+        );
+        assert!(
+            !text(&out.stderr).contains("from this directory"),
+            "{given:?}"
+        );
+    }
+    // A path from the root that starts with `-` goes after `--`.
+    let dash = wc.path().join("-d");
+    let out = leep.run(&dash, &["last-change", "--rev", "main", "b.txt"]);
+    assert_eq!(out.status.code(), Some(4));
+    let err = text(&out.stderr);
+    assert!(err.contains("give it as `-- -d/b.txt`"), "{err}");
+    let out = leep.run(&dash, &["last-change", "--rev", "main", "--", "-d/b.txt"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = leep.run(&dash, &["log", "--path", "b.txt"]);
+    assert!(text(&out.stderr).contains("give it as `--path=-d/b.txt`"));
+    let out = leep.run(&dash, &["log", "--path=-d/b.txt"]);
+    assert!(out.status.success() && !text(&out.stdout).is_empty());
+    // Nothing to name: at the root, or a path that is not here either.
+    for (cwd, path) in [(wc.path(), "a.txt"), (sub.as_path(), "nowhere.txt")] {
+        let out = leep.run(cwd, &["log", "--path", path]);
+        assert!(out.status.success());
+        assert!(!text(&out.stderr).contains("from this directory"), "{path}");
+        let out = leep.run(cwd, &["last-change", path]);
+        assert_eq!(out.status.code(), Some(4));
+        assert!(!text(&out.stderr).contains("from this directory"), "{path}");
+    }
+}
+
+/// `blame` and `cat` read a path from the repository's root too. Typed
+/// from a subdirectory, a path that finds nothing there but names a file
+/// from where the user is gets a hint naming the path to give; the command
+/// still fails and reads nothing else.
+#[test]
+fn blame_and_cat_from_a_subdirectory_name_the_path_from_the_root() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("sub/a.txt", "1\n", FileKind::Regular),
+            ("top.txt", "1\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    mock.data.lock().unwrap().blame_checks_paths = true;
+    let wc = init(&leep, &mock);
+    let sub = wc.path().join("sub");
+    let leads = [
+        (
+            "blame",
+            "has it on the server, from the repository's root; ",
+        ),
+        ("cat", "the path is from the repository's root; "),
+    ];
+    for (cmd, lead) in leads {
+        for typed in ["a.txt", "./a.txt"] {
+            let out = leep.run(&sub, &[cmd, "main", typed]);
+            assert_eq!(out.status.code(), Some(4), "{cmd}: {}", text(&out.stderr));
+            let err = text(&out.stderr);
+            let note = format!(
+                "{lead}from this directory, {typed} is sub/a.txt from the root: \
+                 give it as `sub/a.txt`"
+            );
+            assert!(err.contains(&note), "{cmd} {typed}: {err}");
+            assert!(out.stdout.is_empty(), "{cmd} read another file");
+        }
+        let out = leep.run(&sub, &[cmd, "main", "sub/a.txt"]);
+        assert!(out.status.success(), "{cmd}: {}", text(&out.stderr));
+        assert!(!text(&out.stderr).contains("from this directory"), "{cmd}");
+        // Nothing to name: a path that is not here either, or at the root.
+        for (cwd, path) in [(sub.as_path(), "nowhere.txt"), (wc.path(), "a.txt")] {
+            let out = leep.run(cwd, &[cmd, "main", path]);
+            assert_eq!(out.status.code(), Some(4), "{cmd} {path}");
+            assert!(
+                !text(&out.stderr).contains("from this directory"),
+                "{cmd} {path}: {}",
+                text(&out.stderr)
+            );
+        }
+    }
+    // `./new.txt` at the root names the path the server reads, so there is
+    // nothing to suggest: no note, and blame's usual hint for a file that
+    // is not committed.
+    std::fs::write(wc.path().join("new.txt"), "draft\n").unwrap();
+    for args in [
+        &["blame", "main", "./new.txt"][..],
+        &["cat", "main", "./new.txt"],
+        &["last-change", "--rev", "main", "./new.txt"],
+        &["log", "main", "--path", "./new.txt"],
+    ] {
+        let out = leep.run(wc.path(), args);
+        let err = text(&out.stderr);
+        assert!(!err.contains("from this directory"), "{args:?}: {err}");
+        if args[0] == "blame" {
+            assert_eq!(out.status.code(), Some(4), "{err}");
+            assert!(err.contains("commit a new file before blaming it"), "{err}");
+        }
+    }
+}
+
 /// `log --path` of a path no changeset changed says so on stderr, which a
 /// misspelled path would otherwise not show; not with `--json`.
 #[test]

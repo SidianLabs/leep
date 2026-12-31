@@ -29,8 +29,8 @@ use crate::fs::unix_secs;
 use crate::leave_loose::{self, LeaveLoose};
 use crate::pack::{self, MAX_CHAIN};
 use crate::packset::{
-    lock_tombstones, parse_tombstones, published_ids, sync_dir, tombstone_line, Pack, ScanReason,
-    TOMBSTONES,
+    lock_tombstones, parse_tombstones, published_ids, sync_dir, tombstone_line, Dead, DeadSet,
+    Pack, ScanReason, TOMBSTONES,
 };
 use crate::packwrite::{
     hint_ids, plan_merge, write_order, write_order_redelta, write_pack, ObjectTable, PackSource,
@@ -869,7 +869,7 @@ fn read_source(store: &FsBlobStore, src: &Sources, id: u32, hash: &Hash) -> Resu
 /// "rescued by upload" checks, ADR 0012) survives a merge. A heap merge of
 /// the sorted indexes, so it holds nothing per object.
 fn merge_packs<'a>(
-    packs: &'a [(usize, &'a Pack, &'a HashSet<Hash>)],
+    packs: &'a [(usize, &'a Pack, &'a Dead)],
 ) -> impl Iterator<Item = (Hash, usize, u32, Option<i64>)> + 'a {
     let mut heap: BinaryHeap<Reverse<(Hash, usize, u32)>> = BinaryHeap::new();
     let next_live = |k: usize, mut rank: u32| -> Option<(Hash, usize, u32)> {
@@ -941,6 +941,9 @@ impl FsBlobStore {
             garbage_removed: remove_unpublished(&dir)?,
             ..RepackReport::default()
         };
+        // The first repack makes `packs/`: the loose copies it deletes are
+        // only as safe as the directory's own entry.
+        self.sync_packs_entry()?;
         step(&opts, RepackStep::Started)?;
 
         let view = self.packs.rescan(ScanReason::Repack)?;
@@ -976,7 +979,7 @@ impl FsBlobStore {
         report.leftovers_restored = leftovers.restored;
         report.garbage_removed += leftovers.removed;
         report.packs_before = view.packs.len() as u64;
-        let live = |dead: &HashSet<Hash>, p: &Pack| p.index.len().saturating_sub(dead.len()) as u64;
+        let live = |dead: &Dead, p: &Pack| p.index.len().saturating_sub(dead.len()) as u64;
         let merged: HashSet<String> = match opts.mode {
             RepackMode::Full => view.packs.iter().map(|(p, _)| p.id.clone()).collect(),
             RepackMode::Incremental { factor, max_packs } => {
@@ -1015,7 +1018,7 @@ impl FsBlobStore {
         };
         drop(named);
         report.packs_merged = merged.len() as u64;
-        let all: Vec<(usize, &Pack, &HashSet<Hash>)> = view
+        let all: Vec<(usize, &Pack, &Dead)> = view
             .packs
             .iter()
             .enumerate()
@@ -1027,7 +1030,7 @@ impl FsBlobStore {
             RepackMode::Planned { .. } => all.iter().map(|(_, p, dead)| live(dead, p)).sum(),
             _ => merge_packs(&all).count() as u64,
         };
-        let merging: Vec<(usize, &Pack, &HashSet<Hash>)> = all
+        let merging: Vec<(usize, &Pack, &Dead)> = all
             .iter()
             .copied()
             .filter(|(_, p, _)| merged.contains(&p.id))
@@ -1366,7 +1369,7 @@ impl FsBlobStore {
     /// the walk that picks delta bases of a planned merge.
     pub fn packed_in(&self, ids: &HashSet<String>) -> Result<impl Fn(&Hash) -> bool + Send + Sync> {
         let view = self.packs.view()?;
-        let packs: Vec<(Arc<Pack>, HashSet<Hash>)> = view
+        let packs: Vec<(Arc<Pack>, Dead)> = view
             .packs
             .iter()
             .filter(|(p, _)| ids.contains(&p.id))
@@ -1388,7 +1391,7 @@ impl FsBlobStore {
         ids: &HashSet<String>,
     ) -> Result<impl Fn(&Hash) -> Option<u64> + Send + Sync> {
         let view = self.packs.view()?;
-        let packs: Vec<(Arc<Pack>, HashSet<Hash>)> = view
+        let packs: Vec<(Arc<Pack>, Dead)> = view
             .packs
             .iter()
             .filter(|(p, _)| ids.contains(&p.id))
@@ -1411,7 +1414,7 @@ impl FsBlobStore {
         ids: &HashSet<String>,
     ) -> Result<impl Fn(&Hash) -> Option<usize> + Send + Sync> {
         let view = self.packs.view()?;
-        let packs: Vec<(Arc<Pack>, HashSet<Hash>)> = view
+        let packs: Vec<(Arc<Pack>, Dead)> = view
             .packs
             .iter()
             .filter(|(p, _)| ids.contains(&p.id))

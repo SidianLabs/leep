@@ -1197,16 +1197,29 @@ const WALK_PAGE: usize = 256;
 /// page. A commit comes before its parents in the log, so once `to` is read
 /// every commit above it is too.
 fn walk_down(ctx: &Ctx, from: ChangesetId, to: ChangesetId, first: usize) -> Result<Walked> {
+    walk_pages(to, first, |q| {
+        ctx.client.log_summary(&from, q).map_err(|e| gone(e, from))
+    })
+}
+
+/// [`walk_down`] over the pages `page` answers.
+fn walk_pages(
+    to: ChangesetId,
+    first: usize,
+    mut page: impl FnMut(&LogQuery) -> Result<leep_core::api::LogSummaryResponse>,
+) -> Result<Walked> {
     let mut entries = HashMap::new();
+    // Counted as received, not as kept: a server that pages over the same
+    // entries again adds nothing to `entries`, and would be asked for ever.
+    let mut seen = 0usize;
     let mut q = LogQuery {
         limit: Some(first.clamp(1, WALK_PAGE) as u32),
         ..Default::default()
     };
     loop {
-        let page = ctx
-            .client
-            .log_summary(&from, &q)
-            .map_err(|e| gone(e, from))?;
+        let page = page(&q)?;
+        crate::client::moved_on(q.after.as_deref(), page.next.as_deref())?;
+        seen += page.entries.len().max(1);
         for e in page.entries {
             let at = e.id == to;
             entries.insert(e.id, e);
@@ -1218,7 +1231,7 @@ fn walk_down(ctx: &Ctx, from: ChangesetId, to: ChangesetId, first: usize) -> Res
             }
         }
         match page.next {
-            Some(next) if entries.len() < WALK_MAX => {
+            Some(next) if seen < WALK_MAX => {
                 q.after = Some(next);
                 q.limit = Some(WALK_PAGE as u32);
             }
@@ -1993,6 +2006,45 @@ mod tests {
             path_at: None,
             renamed: None,
         }
+    }
+
+    /// A walk stops on pages that repeat, though the entries they send are
+    /// all known already and the cursor moves: A, B, A, B, ...
+    #[test]
+    fn a_walk_down_stops_on_pages_that_repeat() {
+        let calls = std::cell::Cell::new(0);
+        let walked = walk_pages(id(200), 1, |q| {
+            calls.set(calls.get() + 1);
+            assert!(calls.get() < 2 * WALK_MAX, "asked for ever");
+            let (n, next) = if q.after.as_deref() == Some("a") {
+                (2, "b")
+            } else {
+                (1, "a")
+            };
+            Ok(leep_core::api::LogSummaryResponse {
+                entries: vec![entry(n, &[])],
+                next: Some(next.into()),
+                answered_at: None,
+                behind: None,
+            })
+        })
+        .unwrap();
+        assert!(!walked.reached);
+        assert_eq!(walked.entries.len(), 2);
+        assert!(calls.get() <= WALK_MAX + 1, "{}", calls.get());
+
+        // A page that answers the cursor it was asked with stops at once.
+        let err = walk_pages(id(200), 1, |q| {
+            Ok(leep_core::api::LogSummaryResponse {
+                entries: vec![entry(1, &[])],
+                next: Some(q.after.clone().unwrap_or_else(|| "a".into())),
+                answered_at: None,
+                behind: None,
+            })
+        })
+        .err()
+        .expect("stopped");
+        assert!(err.to_string().contains("(a)"), "{err}");
     }
 
     #[test]
