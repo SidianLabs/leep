@@ -142,7 +142,7 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     // The run's own error first: it names what was thrown away.
     let stats = done?;
     naming_discarded(config, &stats.discarded)?;
-    report(ctx, "Checked out", id, &stats)?;
+    report(ctx, "Checked out", id, &stats, None)?;
     let target = ctx.wc.config.target_ref.clone();
     if let Some(note) = left.and_then(|l| super::branch::leave_behind(ctx, l, id, &target, &target))
     {
@@ -241,7 +241,7 @@ fn sync_to_head(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
         }
         crate::materialize::run_for("sync", None);
         let stats = materialize(ctx, new_base, false)?;
-        return finish(ctx, new_base, &stats, moved, None, None);
+        return finish(ctx, new_base, &stats, moved, None, None, 0);
     }
 
     // Before the snapshot is stored, only the server holds anything new
@@ -278,7 +278,7 @@ fn sync_to_head(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
             kept_msg(e)
         }
     })?;
-    finish(ctx, new_base, &stats, moved, Some(snapshot), Some(&plan))
+    finish(ctx, new_base, &stats, moved, Some(snapshot), Some(&plan), st.entries.len())
 }
 
 /// Finish a `sync` or `land` that was cut off while it wrote files, before
@@ -494,7 +494,8 @@ fn plain_sync(ctx: &mut Ctx, head: leep_core::ChangesetId) -> Result<i32> {
     ctx.require_clean()?;
     crate::materialize::run_for("sync", None);
     let stats = materialize(ctx, head, false)?;
-    report(ctx, "Synced to", head, &stats)?;
+    // Clean: nothing to carry, but every sync answer says `kept`.
+    report(ctx, "Synced to", head, &stats, Some(0))?;
     Ok(0)
 }
 
@@ -505,6 +506,7 @@ fn finish(
     moved: Option<(leep_core::ChangesetId, usize, Vec<crate::landed::Skipped>)>,
     snapshot: Option<leep_core::ChangesetId>,
     plan: Option<&overlay::Plan>,
+    kept: usize,
 ) -> Result<i32> {
     let (conflicts, unmerged, followed) = match plan {
         Some(p) => (&p.conflicts[..], &p.unmerged[..], &p.followed[..]),
@@ -521,6 +523,7 @@ fn finish(
             "rebased_commits": moved.as_ref().map_or(0, |(_, n, _)| *n),
             "skipped": moved.as_ref().map_or(&[][..], |(_, _, s)| &s[..]),
             "snapshot": snapshot, "conflicts": conflicts, "unmerged": unmerged,
+            "kept": kept,
         });
         add_followed(&mut v, followed);
         print_answer(&with_cut_off(v), code, &ctx.wc)?;
@@ -798,12 +801,16 @@ fn report(
     verb: &str,
     id: leep_core::ChangesetId,
     stats: &crate::materialize::Stats,
+    kept: Option<usize>,
 ) -> Result<()> {
     if ctx.json {
         let mut out = serde_json::json!({
             "base": id, "written": stats.written, "removed": stats.removed,
             "discarded": stats.discarded,
         });
+        if let Some(k) = kept {
+            out["kept"] = serde_json::json!(k);
+        }
         if let Some(to) = &stats.finished_switch {
             out["finished_switch"] = serde_json::json!(to);
         }
