@@ -44,7 +44,14 @@ pub struct PackOrder {
     /// What it found is exact for the `limit` changesets it took, and a
     /// walk again from the same refs takes the same ones, depth first, and
     /// finds no more, so unlike `truncated` its figures may be remembered.
+    /// With `late` ([`pack_order_where_late`]) that holds only while the
+    /// same trees are late: what is loose or newly packed decides too.
     pub limited: bool,
+    /// Root trees of ref heads the walk stopped at without taking them:
+    /// trees it neither went through nor could tell were stored after the
+    /// caller looked. A caller that knows where its trees are tells a head
+    /// in history it rightly left out from one it could not judge.
+    pub stopped_heads: Vec<Hash>,
 }
 
 /// Every stored changeset (not only those on refs), parents before children,
@@ -199,6 +206,7 @@ pub async fn pack_order(repo: &Repo) -> Result<PackOrder> {
         changesets: cs.order.len() as u64,
         truncated,
         limited: false,
+        stopped_heads: Vec::new(),
     })
 }
 
@@ -257,20 +265,52 @@ pub async fn pack_order_where(
     walk_through: &(dyn Fn(&Hash) -> bool + Sync),
     limit: usize,
 ) -> Result<PackOrder> {
-    walk_where(repo, wanted, walk_through, limit, MAX_WALK_UNSTORED_BYTES).await
+    pack_order_where_late(repo, wanted, walk_through, &|_| false, limit).await
 }
 
-/// [`pack_order_where`], keeping at most `cap` bytes of derived nodes.
+/// [`pack_order_where`] for a caller whose `walk_through` is a listing
+/// taken before the walk: where the walk would stop at a changeset's root
+/// tree, it goes through it if `late` says the tree was stored since (a
+/// land that arrived after the listing), so the history below it is still
+/// walked. The late tree is not listed, but it is entered where `late`
+/// says its nodes were stored since too, so the land's objects the listing
+/// caught (stored before its root, a land in flight) get their bases.
+/// `late` runs only for those changesets: once at the root, and once per
+/// node of theirs the walk would not enter otherwise.
+pub async fn pack_order_where_late(
+    repo: &Repo,
+    wanted: &(dyn Fn(&Hash) -> bool + Sync),
+    walk_through: &(dyn Fn(&Hash) -> bool + Sync),
+    late: &(dyn Fn(&Hash) -> bool + Sync),
+    limit: usize,
+) -> Result<PackOrder> {
+    walk_where(
+        repo,
+        wanted,
+        walk_through,
+        late,
+        limit,
+        MAX_WALK_UNSTORED_BYTES,
+    )
+    .await
+}
+
+/// [`pack_order_where_late`], keeping at most `cap` bytes of derived nodes.
 async fn walk_where(
     repo: &Repo,
     wanted: &(dyn Fn(&Hash) -> bool + Sync),
     walk_through: &(dyn Fn(&Hash) -> bool + Sync),
+    late: &(dyn Fn(&Hash) -> bool + Sync),
     limit: usize,
     cap: usize,
 ) -> Result<PackOrder> {
     let empty = TreeNode::empty_hash();
     let mut seen: HashSet<ChangesetId> = HashSet::new();
     let mut stack: Vec<ChangesetId> = repo.meta().list_refs().await?.into_values().collect();
+    let heads: HashSet<ChangesetId> = stack.iter().copied().collect();
+    let mut stopped_heads = Vec::new();
+    // Changesets taken only because `late` accepted their root.
+    let mut late_ids: HashSet<ChangesetId> = HashSet::new();
     let mut found: Vec<(u64, ChangesetId, Option<ChangesetId>)> = Vec::new();
     let mut roots: HashMap<ChangesetId, Hash> = HashMap::new();
     let mut walk = Walk {
@@ -285,14 +325,25 @@ async fn walk_where(
         let accepted = root == empty || wanted(&root) || walk_through(&root);
         if found.len() >= limit {
             // Limited only by a changeset the walk would have taken.
-            if accepted || walk.unstored_at_limit(repo, root).await {
+            let lazy = walk.unstored.contains_key(&root);
+            if accepted || lazy || late(&root) || walk.unstored_at_limit(repo, root).await {
                 walk.limited = true;
                 break;
             }
             continue;
         }
-        if !accepted && !walk.keep_unstored(repo, id, root).await {
-            continue;
+        // A stack member below a lazy head came with the head's chain: taken
+        // from the walk's own map, before `late` costs it a stat, and its
+        // nodes are entered from that map.
+        if !accepted && !walk.unstored.contains_key(&root) {
+            if late(&root) {
+                late_ids.insert(id);
+            } else if !walk.keep_unstored(repo, id, root).await {
+                if heads.contains(&id) {
+                    stopped_heads.push(root);
+                }
+                continue;
+            }
         }
         roots.insert(id, root);
         let parents = repo.get_changeset(id).await?.parents;
@@ -300,6 +351,7 @@ async fn walk_where(
         stack.extend(parents);
     }
     found.sort();
+    let through_or_late = |h: &Hash| walk_through(h) || late(h);
     for &(_, id, first_parent) in &found {
         let parent_root = match first_parent {
             Some(p) => match roots.get(&p) {
@@ -309,7 +361,12 @@ async fn walk_where(
             None => None,
         };
         let under: Vec<ChangesetId> = std::iter::once(id).chain(first_parent).collect();
-        let read = walk.changeset(repo, roots[&id], parent_root, wanted, walk_through);
+        let descend: &(dyn Fn(&Hash) -> bool + Sync) = if late_ids.contains(&id) {
+            &through_or_late
+        } else {
+            walk_through
+        };
+        let read = walk.changeset(repo, roots[&id], parent_root, wanted, descend);
         Repo::under(&under, Box::pin(read)).await?;
     }
     walk.warn_stops();
@@ -319,6 +376,7 @@ async fn walk_where(
         changesets: found.len() as u64,
         truncated,
         limited,
+        stopped_heads,
     })
 }
 
@@ -883,6 +941,47 @@ mod tests {
                 assert!(packed.contains(&b) || pos[&b] < pos[&o]);
             }
         }
+
+        // With `late`: asked at the first member below the tip and at the
+        // packed base, not at the members the first one's chain derived, and
+        // the same order.
+        let objects: Vec<(Hash, Option<Hash>)> = order.objects.iter().collect();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let late = |_: &Hash| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        };
+        let o = pack_order_where_late(&r, &is_loose, &is_loose, &late, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(o.objects.iter().collect::<Vec<_>>(), objects);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
+        // A member stored since the listing, late: still the whole stack,
+        // and the same objects with the files' bases as before. (Its stored
+        // tree ends the chain derived from above, so some nodes now take its
+        // nodes as bases.)
+        assert!(r.materialize_tree(members[2]).await.unwrap());
+        let since: HashSet<Hash> = stored(&r)
+            .await
+            .into_iter()
+            .filter(|h| !packed.contains(h) && !loose.contains(h))
+            .collect();
+        assert!(since.contains(&r.root_tree(members[2]).await.unwrap()));
+        let late = |h: &Hash| since.contains(h);
+        let o = pack_order_where_late(&r, &is_loose, &is_loose, &late, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((o.changesets, o.truncated), (5, false));
+        let after: HashMap<Hash, Option<Hash>> = o.objects.iter().collect();
+        assert_eq!(
+            after.keys().collect::<HashSet<_>>(),
+            base_of.keys().collect::<HashSet<_>>()
+        );
+        for i in 1..=5 {
+            let v = h(&format!("v{i}"));
+            assert_eq!(after[&v], base_of[&v]);
+        }
+        assert_eq!(after[&h("b4")], Some(h("b2")));
     }
 
     /// Thousands of lazy heads on a handle whose caches hold nothing: the
@@ -1104,6 +1203,97 @@ mod tests {
         assert_eq!(at(1).await, (1, true));
     }
 
+    /// A head whose root tree a listing taken before the walk missed (a
+    /// land since) ends a walk over that listing at once, and is reported
+    /// among the heads it stopped at. Where `late` says the tree was stored
+    /// since, the walk goes through it to the history below, lists nothing
+    /// of the late changeset itself, and asks `late` only where it would
+    /// stop: at that head and at the packed history below.
+    #[tokio::test]
+    async fn a_late_head_is_gone_through_and_a_stopped_one_reported() {
+        let r = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        );
+        let base = commit(&r, &[], &[("a", "0"), ("d/b", "0")]).await;
+        let packed = stored(&r).await;
+        let m1 = commit(&r, &[base], &[("a", "1")]).await;
+        set_ref(&r, "main", m1).await;
+        let listed: HashSet<Hash> = stored(&r).await.difference(&packed).copied().collect();
+        let land = commit(&r, &[m1], &[("d/b", "2")]).await;
+        set_ref(&r, "main", land).await;
+        let since: HashSet<Hash> = stored(&r)
+            .await
+            .into_iter()
+            .filter(|h| !packed.contains(h) && !listed.contains(h))
+            .collect();
+        let in_listing = |h: &Hash| listed.contains(h);
+
+        let o = pack_order_where(&r, &in_listing, &in_listing, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(o.changesets, 0);
+        assert!(o.objects.is_empty());
+        assert_eq!(o.stopped_heads, vec![r.root_tree(land).await.unwrap()]);
+
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let late = |h: &Hash| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            since.contains(h)
+        };
+        let o = pack_order_where_late(&r, &in_listing, &in_listing, &late, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(o.changesets, 2, "the land and m1, not the packed base");
+        assert!(o.stopped_heads.is_empty() && !o.truncated);
+        let got: HashSet<Hash> = o.objects.iter().map(|(h, _)| h).collect();
+        assert_eq!(got, listed, "m1's objects, none of the land's");
+        let base_of: HashMap<Hash, Option<Hash>> = o.objects.iter().collect();
+        let h = |t: &str| Hash::of_blob(t.as_bytes());
+        assert_eq!(base_of[&h("1")], Some(h("0")));
+        // At the check: base's root (refused) and the land's; then the
+        // land's root and `d`, entered as late nodes.
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 4);
+    }
+
+    /// A land in flight at the listing: its file is listed, its root and
+    /// directory nodes (stored after) are not. The walk enters its tree
+    /// where `late` says, so the file gets its previous version as a base.
+    #[tokio::test]
+    async fn a_late_heads_listed_objects_get_their_bases() {
+        let r = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        );
+        let base = commit(&r, &[], &[("a", "0"), ("d/b", "0")]).await;
+        let packed = stored(&r).await;
+        let m1 = commit(&r, &[base], &[("a", "1"), ("d/b", "1")]).await;
+        set_ref(&r, "main", m1).await;
+        let before_land = stored(&r).await;
+        let land = commit(&r, &[m1], &[("d/b", "2")]).await;
+        set_ref(&r, "main", land).await;
+        let h = |t: &str| Hash::of_blob(t.as_bytes());
+        let mut listed: HashSet<Hash> = before_land.difference(&packed).copied().collect();
+        listed.insert(h("2"));
+        let since: HashSet<Hash> = stored(&r)
+            .await
+            .into_iter()
+            .filter(|x| !packed.contains(x) && !listed.contains(x))
+            .collect();
+        assert_eq!(since.len(), 2, "the land's root and d");
+        let in_listing = |x: &Hash| listed.contains(x);
+        let late = |x: &Hash| since.contains(x);
+
+        let o = pack_order_where_late(&r, &in_listing, &in_listing, &late, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(o.changesets, 2);
+        let base_of: HashMap<Hash, Option<Hash>> = o.objects.iter().collect();
+        assert_eq!(base_of.len(), listed.len(), "the listing, nothing of since");
+        assert_eq!(base_of[&h("2")], Some(h("1")), "a base, not whole");
+        assert_eq!(base_of[&h("1")], Some(h("0")));
+    }
+
     /// A node whose parent's node cannot be read takes the last node the
     /// walk met at its path instead, unless that is the unreadable node
     /// itself (met, not read, as a node the walk does not enter).
@@ -1186,14 +1376,14 @@ mod tests {
         set_ref(&r, "other", other).await;
         let loose: HashSet<Hash> = stored(&r).await.difference(&packed).copied().collect();
         let is_loose = |h: &Hash| loose.contains(h);
-        let all = walk_where(&r, &is_loose, &is_loose, usize::MAX, usize::MAX)
+        let all = walk_where(&r, &is_loose, &is_loose, &|_| false, usize::MAX, usize::MAX)
             .await
             .unwrap();
         assert_eq!((all.changesets, all.truncated), (3, false));
         // Past the cap no head is derived: only the first head's chain
         // (`other`, walked first, one changeset) was, to learn its size.
         let derived = r.lazy_tree_derivations();
-        let none = walk_where(&r, &is_loose, &is_loose, usize::MAX, 0)
+        let none = walk_where(&r, &is_loose, &is_loose, &|_| false, usize::MAX, 0)
             .await
             .unwrap();
         assert_eq!((none.changesets, none.truncated), (0, true));
@@ -1208,13 +1398,13 @@ mod tests {
             unreachable!()
         };
         let first = root.encode().len() + r.read_tree(*d).await.unwrap().encode().len();
-        let capped = walk_where(&r, &is_loose, &is_loose, usize::MAX, first)
+        let capped = walk_where(&r, &is_loose, &is_loose, &|_| false, usize::MAX, first)
             .await
             .unwrap();
         assert_eq!((capped.changesets, capped.truncated), (1, true));
         // A byte less, and not even that chain fits: the cap is checked
         // before a chain is added, not after.
-        let under = walk_where(&r, &is_loose, &is_loose, usize::MAX, first - 1)
+        let under = walk_where(&r, &is_loose, &is_loose, &|_| false, usize::MAX, first - 1)
             .await
             .unwrap();
         assert_eq!((under.changesets, under.truncated), (0, true));

@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use leep_core::memory::{check_blob_store_contract, MemoryMetaStore};
 use leep_core::{BlobStore, Changeset, ChangesetId, FileChange, FileKind, Hash, MetaStore};
-use leep_core::{RepoPath, TreeEntry};
+use leep_core::{DerivedRow, RefLogEntry, RefUpdateContext, RepoPath, Result, TreeEntry};
 use leep_derive::derived_segments::{compact_pass, CompactOptions, CompactState, Features, Mode};
 use leep_derive::gc::{self, Clock, GcOptions};
 use leep_derive::Repo;
@@ -850,30 +850,7 @@ async fn packs_over_the_limit_are_left_alone() {
 async fn a_single_pack_left_by_older_merges_is_consolidated() {
     let dir = tempfile::tempdir().unwrap();
     let (store, meta, _) = heads_world(dir.path(), 3).await;
-    // A merge that copies frames, as the tiered merges and older servers
-    // did: one pack, its heads whole beside their bases.
-    let ids: Vec<String> = store
-        .pack_sizes()
-        .unwrap()
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
-    assert!(ids.len() >= 3, "{ids:?}");
-    let merge = leep_store::RepackOptions {
-        mode: leep_store::RepackMode::Planned { loose: false },
-        packs: ids,
-        mark: true,
-        threads: 1,
-        ..leep_store::RepackOptions::default()
-    };
-    store
-        .repack_publish(Vec::<(Hash, Option<Hash>)>::new(), merge)
-        .await
-        .unwrap()
-        .finish()
-        .await
-        .unwrap();
-    assert_eq!(store.pack_sizes().unwrap().len(), 1);
+    merge_copying(&store).await;
     let before = whole_frames(&store);
     let copy = tempfile::tempdir().unwrap();
     copy_dir(dir.path(), copy.path());
@@ -906,6 +883,338 @@ async fn a_single_pack_left_by_older_merges_is_consolidated() {
         );
     }
     check_blob_store_contract(&FsBlobStore::new(dir.path())).await;
+}
+
+/// The metadata a task's walks read, landing once on `main` inside the
+/// next `list_refs`: after the check listed the loose objects and packs,
+/// before the walk reads the heads. So the land's root tree is stored but
+/// in neither listing, as with a land that arrives during a check.
+struct LandsDuringWalk {
+    inner: Arc<MemoryMetaStore>,
+    land: std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
+    landed: std::sync::atomic::AtomicBool,
+}
+
+impl LandsDuringWalk {
+    fn new(inner: Arc<MemoryMetaStore>) -> Arc<Self> {
+        Arc::new(LandsDuringWalk {
+            inner,
+            land: std::sync::Mutex::new(None),
+            landed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Land version `v` of every file at the next `list_refs`.
+    fn arm(&self, repo: &Repo, v: usize) {
+        let (repo, meta) = (repo.clone(), self.inner.clone());
+        *self.land.lock().unwrap() = Some(Box::pin(async move { land_one(&repo, &meta, v).await }));
+        self.landed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn landed(&self) -> bool {
+        self.landed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl MetaStore for LandsDuringWalk {
+    async fn put_changeset(&self, cs: &Changeset) -> Result<ChangesetId> {
+        self.inner.put_changeset(cs).await
+    }
+    async fn get_changeset(&self, id: &ChangesetId) -> Result<Option<Changeset>> {
+        self.inner.get_changeset(id).await
+    }
+    async fn get_changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>> {
+        self.inner.get_changesets(ids).await
+    }
+    async fn list_changesets(
+        &self,
+        after: Option<ChangesetId>,
+        limit: usize,
+    ) -> Result<Vec<ChangesetId>> {
+        self.inner.list_changesets(after, limit).await
+    }
+    async fn get_ref(&self, name: &str) -> Result<Option<ChangesetId>> {
+        self.inner.get_ref(name).await
+    }
+    async fn cas_ref_logged(
+        &self,
+        name: &str,
+        expected: Option<ChangesetId>,
+        new: Option<ChangesetId>,
+        ctx: &RefUpdateContext,
+    ) -> Result<bool> {
+        self.inner.cas_ref_logged(name, expected, new, ctx).await
+    }
+    async fn ref_log(
+        &self,
+        name: Option<&str>,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<RefLogEntry>> {
+        self.inner.ref_log(name, before_seq, limit).await
+    }
+    async fn list_refs(&self) -> Result<BTreeMap<String, ChangesetId>> {
+        let land = self.land.lock().unwrap().take();
+        if let Some(land) = land {
+            land.await;
+            self.landed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inner.list_refs().await
+    }
+    async fn get_derived(&self, kind: &str, key: &Hash) -> Result<Option<Bytes>> {
+        self.inner.get_derived(kind, key).await
+    }
+    async fn get_derived_many(&self, kind: &str, keys: &[Hash]) -> Result<Vec<Option<Bytes>>> {
+        self.inner.get_derived_many(kind, keys).await
+    }
+    async fn get_derived_kinds(
+        &self,
+        reads: &[(&str, &[Hash])],
+    ) -> Result<Vec<Vec<Option<Bytes>>>> {
+        self.inner.get_derived_kinds(reads).await
+    }
+    async fn put_derived(&self, kind: &str, key: &Hash, value: Bytes) -> Result<()> {
+        self.inner.put_derived(kind, key, value).await
+    }
+    async fn cas_derived(
+        &self,
+        kind: &str,
+        key: &Hash,
+        expected: Option<&[u8]>,
+        new: Bytes,
+    ) -> Result<bool> {
+        self.inner.cas_derived(kind, key, expected, new).await
+    }
+    async fn put_derived_many(&self, rows: &[DerivedRow]) -> Result<()> {
+        self.inner.put_derived_many(rows).await
+    }
+}
+
+/// [`task`] whose walks read `walk_meta`.
+fn task_over(
+    store: &FsBlobStore,
+    walk_meta: &Arc<LandsDuringWalk>,
+    o: BackgroundRepackOptions,
+) -> BackgroundRepack {
+    let bg = BackgroundRepack::new(PackStore::Fs(store.clone()), o);
+    let walk = bg.walk_repo(walk_meta.clone());
+    bg.with_repo(walk)
+}
+
+/// A merge of every pack that copies frames, as the tiered merges and
+/// older servers did: one pack, its heads whole beside their bases.
+async fn merge_copying(store: &FsBlobStore) {
+    let ids: Vec<String> = store
+        .pack_sizes()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert!(ids.len() >= 3, "{ids:?}");
+    let merge = leep_store::RepackOptions {
+        mode: leep_store::RepackMode::Planned { loose: false },
+        packs: ids,
+        mark: true,
+        threads: 1,
+        ..leep_store::RepackOptions::default()
+    };
+    store
+        .repack_publish(Vec::<(Hash, Option<Hash>)>::new(), merge)
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(store.pack_sizes().unwrap().len(), 1);
+}
+
+/// A land between the check's listing and its consolidation walk (issue
+/// 301) has its root tree loose but not listed. The walk went no further
+/// than that head, found no gain, and remembered that for the largest pack
+/// as long as the process ran, so the whole frames a merge left in it were
+/// never compressed. The walk goes through the new head instead.
+#[tokio::test]
+async fn a_land_during_the_walk_leaves_the_largest_packs_gain_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, meta, repo) = heads_world(dir.path(), 3).await;
+    merge_copying(&store).await;
+    let before = whole_frames(&store);
+
+    let walk_meta = LandsDuringWalk::new(meta.clone());
+    let mut bg = task_over(&store, &walk_meta, opts(consolidating(u64::MAX)));
+    walk_meta.arm(&repo, 40);
+    let tick = bg.tick().await.unwrap();
+    assert!(walk_meta.landed(), "the land ran during the walk");
+    assert_eq!(tick.auto, AutoOutcome::Nothing);
+    let (r, gain, walked) = consolidated(tick.consolidate);
+    assert_eq!(r.packs_merged, 1, "{r:?}");
+    assert!(gain > 0 && walked > 0, "{gain} {walked}");
+    bg.finish_all().await.unwrap();
+    assert!(whole_frames(&store) < before);
+    assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "landed").await;
+}
+
+/// The same for the packs outside the largest: with the largest pack's own
+/// frames judged, two lands packed by a delta run of their own, and a land
+/// during the walk, the walk still finds what merging them would save.
+#[tokio::test]
+async fn a_land_during_the_walk_leaves_the_gain_outside_the_largest_pack_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, meta, repo) = heads_world(dir.path(), 3).await;
+    let walk_meta = LandsDuringWalk::new(meta.clone());
+    let mut bg = task_over(&store, &walk_meta, opts(consolidating(u64::MAX)));
+    consolidated(bg.tick().await.unwrap().consolidate);
+    bg.finish_all().await.unwrap();
+    let tick = bg.tick().await.unwrap();
+    assert!(
+        matches!(
+            tick.consolidate,
+            ConsolidateOutcome::Nothing | ConsolidateOutcome::Below { gain: 0, .. }
+        ),
+        "{:?}",
+        tick.consolidate
+    );
+    for v in [40, 41] {
+        land_one(&repo, &meta, v).await;
+    }
+    let mut runs = task(&store, &meta, opts(no_consolidation()));
+    ran(runs.tick().await.unwrap().auto);
+    runs.finish_all().await.unwrap();
+    assert_eq!(store.pack_sizes().unwrap().len(), 2);
+    let before = whole_frames(&store);
+
+    walk_meta.arm(&repo, 42);
+    let tick = bg.tick().await.unwrap();
+    assert!(walk_meta.landed(), "the land ran during the walk");
+    assert_eq!(tick.auto, AutoOutcome::Nothing);
+    let (r, gain, walked) = consolidated(tick.consolidate);
+    assert_eq!(r.packs_merged, 2, "{r:?}");
+    assert!(gain > 0 && walked > 0, "{gain} {walked}");
+    bg.finish_all().await.unwrap();
+    assert!(whole_frames(&store) < before);
+    assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "landed").await;
+}
+
+/// Two lands loose after an import a delta run packed, then a delta run
+/// with room for `room` objects; with `during`, a third land arrives
+/// between the check's listing and the run's walk. The objects of each of
+/// the two lands, and the run's report.
+async fn two_lands_and_a_run(
+    dir: &Path,
+    during: bool,
+    in_flight: bool,
+    room: u64,
+) -> (
+    FsBlobStore,
+    HashSet<Hash>,
+    HashSet<Hash>,
+    leep_store::RepackReport,
+) {
+    let store = fs_store(dir);
+    let meta = Arc::new(MemoryMetaStore::new());
+    let repo = Repo::new(Arc::new(store.clone()), meta.clone());
+    import(&repo, &meta, 30).await;
+    let mut bg = task(&store, &meta, opts(no_consolidation()));
+    ran(bg.tick().await.unwrap().auto);
+    bg.finish_all().await.unwrap();
+    let loose = |s: &FsBlobStore| -> HashSet<Hash> {
+        s.loose_listing()
+            .unwrap()
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect()
+    };
+    land_one(&repo, &meta, 30).await;
+    let first = loose(&store);
+    land_one(&repo, &meta, 31).await;
+    let second: HashSet<Hash> = loose(&store).difference(&first).copied().collect();
+
+    let walk_meta = LandsDuringWalk::new(meta.clone());
+    let auto = AutoRepackOptions {
+        max_batch_objects: room,
+        ..no_consolidation()
+    };
+    let mut bg = task_over(&store, &walk_meta, opts(auto));
+    if during {
+        walk_meta.arm(&repo, 32);
+    }
+    if in_flight {
+        // The land's files are stored before the check lists the loose
+        // objects; its trees and the ref move come after.
+        for f in FILES {
+            store.put(Bytes::from(version(f, 32))).await.unwrap();
+        }
+    }
+    let r = ran(bg.tick().await.unwrap().auto);
+    assert_eq!(walk_meta.landed(), during);
+    bg.finish_all().await.unwrap();
+    if during && !in_flight {
+        let third: HashSet<Hash> = loose(&store)
+            .difference(&first)
+            .filter(|h| !second.contains(h))
+            .copied()
+            .collect();
+        assert!(!third.is_empty(), "the land during the walk is left loose");
+    }
+    (store, first, second, r)
+}
+
+/// A land between the check's listing and a delta run's walk: the walk
+/// goes through its head, so the run compresses the listed objects against
+/// their bases as it does without the land. Before, the walk stopped at
+/// that head, listed nothing, and the run stored every object whole.
+#[tokio::test]
+async fn a_land_during_a_delta_runs_walk_leaves_the_bases() {
+    let (calm, during) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_, _, _, want) = two_lands_and_a_run(calm.path(), false, false, u64::MAX).await;
+    let (store, _, _, got) = two_lands_and_a_run(during.path(), true, false, u64::MAX).await;
+    assert!(want.deltas > 0, "{want:?}");
+    assert_eq!(
+        (got.objects, got.deltas, got.whole),
+        (want.objects, want.deltas, want.whole),
+        "{got:?} against {want:?}"
+    );
+    check_blob_store_contract(&store).await;
+}
+
+/// A land in flight at the check: its files are listed with the loose
+/// objects, its root tree and ref move come during the walk. The walk
+/// enters that land's tree, so its files are compressed against their
+/// previous versions, not stored whole as objects the walk never met.
+#[tokio::test]
+async fn a_land_in_flight_during_a_delta_runs_walk_gets_its_bases() {
+    let (calm, during) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_, _, _, want) = two_lands_and_a_run(calm.path(), false, false, u64::MAX).await;
+    let (store, _, _, got) = two_lands_and_a_run(during.path(), true, true, u64::MAX).await;
+    let files = FILES.len() as u64;
+    assert_eq!(
+        (got.objects, got.deltas, got.whole),
+        (want.objects + files, want.deltas + files, want.whole),
+        "{got:?} against {want:?}"
+    );
+    check_blob_store_contract(&store).await;
+}
+
+/// A run over the batch's room packs the oldest loose objects the walk
+/// lists first, also when a land arrived after the listing: here exactly
+/// the first land's, leaving the second loose for the next run. Before,
+/// the walk listed nothing and the run took them in hash order.
+#[tokio::test]
+async fn a_land_during_a_delta_runs_walk_leaves_the_oldest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = tempfile::tempdir().unwrap();
+    let (_, first, _, _) = two_lands_and_a_run(probe.path(), false, false, u64::MAX).await;
+    let room = first.len() as u64;
+    let (store, first, second, r) = two_lands_and_a_run(dir.path(), true, false, room).await;
+    assert!(r.objects >= room, "{r:?}");
+    for h in &first {
+        assert!(!store.is_loose(h), "{h} of the first land left loose");
+    }
+    for h in &second {
+        assert!(store.is_loose(h), "{h} of the second land packed first");
+    }
 }
 
 /// The age rule holds across restarts: a gain below the ratio rule runs
