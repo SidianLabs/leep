@@ -569,7 +569,10 @@ pub(crate) async fn merge_side(
         } else {
             walk.side_only -= 1;
             let (parents, own) = match (repo.cached_parents(x), repo.cached_own_fps(x)) {
-                (Some(p), Some(own)) => (p, own),
+                (Some(p), Some(own)) => {
+                    walk.reader.release(x);
+                    (p, own)
+                }
                 _ => {
                     let cs = walk.reader.changeset(repo, x, g).await?;
                     let own = repo.own_fps(x, &cs);

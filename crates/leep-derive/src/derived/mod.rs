@@ -766,6 +766,37 @@ pub(crate) async fn get_changesets(repo: &Repo, ids: &[ChangesetId]) -> Result<V
     Ok(out)
 }
 
+/// A prefix of `ids` (at least one; `ids` must not be empty) holding
+/// about `budget` bytes, as the store's
+/// [`get_changesets_within`](leep_core::MetaStore::get_changesets_within)
+/// answers it. If that read fails or misses one, the changesets are read
+/// one by one within the same budget, so an error comes from the single
+/// read as with [`get_changesets`].
+pub(crate) async fn get_changesets_within(
+    repo: &Repo,
+    ids: &[ChangesetId],
+    budget: usize,
+) -> Result<Vec<Changeset>> {
+    if let Ok(v) = repo.meta().get_changesets_within(ids, budget).await {
+        if !v.is_empty() && v.len() <= ids.len() {
+            if let Some(found) = v.into_iter().collect::<Option<Vec<_>>>() {
+                return Ok(found);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut held = 0usize;
+    for &id in ids {
+        let cs = repo.get_changeset(id).await?;
+        held = held.saturating_add(leep_core::heap_size::changeset_held(&cs));
+        out.push(cs);
+        if held >= budget {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// The parents of `ids`, as [`get_changesets`] reads them but without
 /// holding each changeset's changes; `NotFound` if any is absent.
 pub(crate) async fn get_parents(repo: &Repo, ids: &[ChangesetId]) -> Result<Vec<Vec<ChangesetId>>> {

@@ -110,7 +110,7 @@ impl Walk {
         roots: bool,
         want: usize,
     ) -> Result<Self> {
-        let mut ahead = ReadAhead::new(roots);
+        let mut ahead = ReadAhead::new(roots).walking_down();
         // From the newest start's generation if this process knows them
         // all, so the first batch can take the window below it.
         let at = ids
@@ -155,14 +155,16 @@ impl Walk {
             Some(cs) => cs,
             None => repo.get_changeset(cid).await?,
         };
-        // On the last step the caller expects, parents are only queued, so
-        // a parent whose generation is known needs no read.
+        // A parent whose generation is known is only queued: it is read
+        // with the guesses near the walk, or asked for when it pops. Read
+        // now, one parent per open branch would be held whatever the
+        // read-ahead's limit.
         let new: Vec<ChangesetId> = cs
             .parents
             .iter()
             .copied()
             .filter(|p| !self.seen.contains(p))
-            .filter(|p| want > 1 || self.ahead.known_generation(repo, *p).is_none())
+            .filter(|p| self.ahead.known_generation(repo, *p).is_none())
             .collect();
         self.ahead.ensure(repo, &new, generation, want).await;
         for &p in &cs.parents {
@@ -764,6 +766,12 @@ mod read_ahead_tests {
         /// Reads out now, and the most there were at once.
         out: AtomicUsize,
         most_out: AtomicUsize,
+        /// A changeset whose row reads as damaged: any read of it fails.
+        damaged: std::sync::Mutex<Option<ChangesetId>>,
+        /// Reads that failed on it.
+        damaged_reads: AtomicUsize,
+        /// How often each changeset was answered.
+        reads: std::sync::Mutex<HashMap<ChangesetId, usize>>,
     }
 
     /// A read that is out.
@@ -780,6 +788,15 @@ mod read_ahead_tests {
             let now = self.out.fetch_add(1, Ordering::Relaxed) + 1;
             self.most_out.fetch_max(now, Ordering::Relaxed);
             Out(self)
+        }
+
+        fn damaged(&self, ids: &[ChangesetId]) -> Result<()> {
+            let bad = *self.damaged.lock().unwrap();
+            if bad.is_some_and(|b| ids.contains(&b)) {
+                self.damaged_reads.fetch_add(1, Ordering::Relaxed);
+                return Err(Error::Storage("damaged changeset row".into()));
+            }
+            Ok(())
         }
 
         async fn refuse_nth(&self) -> Result<()> {
@@ -809,7 +826,28 @@ mod read_ahead_tests {
             let _out = self.out();
             self.singles.fetch_add(1, Ordering::Relaxed);
             self.changesets.fetch_add(1, Ordering::Relaxed);
-            self.inner.get_changeset(id).await
+            self.damaged(std::slice::from_ref(id))?;
+            let got = self.inner.get_changeset(id).await?;
+            if got.is_some() {
+                *self.reads.lock().unwrap().entry(*id).or_default() += 1;
+            }
+            Ok(got)
+        }
+        async fn get_changesets_within(
+            &self,
+            ids: &[ChangesetId],
+            budget: usize,
+        ) -> Result<Vec<Option<Changeset>>> {
+            let mut all = self.get_changesets(ids).await?;
+            all.truncate(leep_core::store::within_prefix(
+                all.iter().map(Option::as_ref),
+                budget,
+            ));
+            let mut reads = self.reads.lock().unwrap();
+            for (id, _) in ids.iter().zip(&all).filter(|(_, c)| c.is_some()) {
+                *reads.entry(*id).or_default() += 1;
+            }
+            Ok(all)
         }
         async fn get_changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>> {
             let _out = self.out();
@@ -820,6 +858,7 @@ mod read_ahead_tests {
                 return Err(Error::Storage("no batches".into()));
             }
             self.refuse_nth().await?;
+            self.damaged(ids)?;
             self.inner.get_changesets(ids).await
         }
         async fn list_changesets(
@@ -907,6 +946,9 @@ mod read_ahead_tests {
             refused: AtomicUsize::new(0),
             out: AtomicUsize::new(0),
             most_out: AtomicUsize::new(0),
+            damaged: std::sync::Mutex::new(None),
+            damaged_reads: AtomicUsize::new(0),
+            reads: std::sync::Mutex::new(HashMap::new()),
         });
         (Repo::new(Arc::new(MemoryBlobStore::new()), p.clone()), p)
     }
@@ -1369,6 +1411,259 @@ mod read_ahead_tests {
                 .unwrap_err();
             assert_eq!(err.to_string(), want.to_string());
         }
+    }
+
+    /// A log of changesets too wide for a batch's bytes reads each batch up
+    /// to where they run out, guesses the rest again, and holds about five
+    /// batches' allowance however many it expects to visit (three before it
+    /// stops guessing, and two lanes read on top); the answer and the single
+    /// reads are as with narrow ones.
+    #[tokio::test]
+    async fn a_log_of_wide_changesets_reads_ahead_within_bytes() {
+        use crate::prefetch::BATCH_BYTES;
+        let (r, p) = probe(false);
+        let msg = "w".repeat(200 << 10);
+        let mut chain: Vec<ChangesetId> = Vec::new();
+        for n in 0..300 {
+            let ps: Vec<ChangesetId> = chain.last().copied().into_iter().collect();
+            let body = n.to_string();
+            chain.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], &msg).await);
+        }
+        let one = leep_core::heap_size::changeset_held(&r.get_changeset(chain[0]).await.unwrap());
+        let tip = *chain.last().unwrap();
+        let (singles, batches) = (
+            p.singles.load(Ordering::Relaxed),
+            p.batches.load(Ordering::Relaxed),
+        );
+        let mut walk = Walk::start(&r, tip, false, chain.len()).await.unwrap();
+        let (mut seen, mut most) = (Vec::new(), 0);
+        while let Some(step) = walk.next(&r, chain.len() - seen.len()).await.unwrap() {
+            most = most.max(walk.ahead.held());
+            seen.push(step.id);
+        }
+        chain.reverse();
+        assert_eq!(seen, chain);
+        assert!(most <= 5 * BATCH_BYTES + 2 * one, "{most}");
+        assert!(most >= BATCH_BYTES, "{most}");
+        assert_eq!(
+            p.singles.load(Ordering::Relaxed),
+            singles,
+            "no single reads"
+        );
+        let batches = p.batches.load(Ordering::Relaxed) - batches;
+        let per = BATCH_BYTES / one;
+        // Four batched calls a batch: changesets, generations, roots and
+        // skiplists.
+        assert!(
+            batches <= 4 * (2 * chain.len().div_ceil(per) + 2),
+            "{batches} reads of {per}"
+        );
+    }
+
+    /// A damaged row past where a read's answer ends can fail the whole
+    /// batched read (the default reads every id; SQLite and Postgres when
+    /// they decode it in a part side by side). The read-ahead then leaves
+    /// the walk to read singly, and a walk that stops before the damaged
+    /// changeset answers everything before it.
+    #[tokio::test]
+    async fn a_damaged_changeset_read_ahead_fails_no_step_before_it() {
+        let (r, p) = probe(false);
+        let mut chain: Vec<ChangesetId> = Vec::new();
+        for n in 0..400 {
+            let ps: Vec<ChangesetId> = chain.last().copied().into_iter().collect();
+            let body = n.to_string();
+            chain.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], "m").await);
+        }
+        let tip = *chain.last().unwrap();
+        *p.damaged.lock().unwrap() = Some(chain[chain.len() - 111]);
+        let want: Vec<ChangesetId> = chain.iter().rev().take(100).copied().collect();
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let mut walk = Walk::start(&cold, tip, false, chain.len()).await.unwrap();
+        let mut seen = Vec::new();
+        while seen.len() < want.len() {
+            let step = walk.next(&cold, chain.len() - seen.len()).await.unwrap();
+            seen.push(step.expect("a step").id);
+        }
+        assert_eq!(seen, want);
+        assert!(
+            p.damaged_reads.load(Ordering::Relaxed) > 0,
+            "a batch read ahead to the damaged changeset"
+        );
+    }
+
+    /// The same for range derivation's reads: when the read within its
+    /// budget fails on a damaged row past the budget, the changesets up to
+    /// the budget are read singly, and the damaged one is not.
+    #[tokio::test]
+    async fn a_read_within_falls_back_to_single_reads_up_to_its_budget() {
+        let (r, p) = probe(false);
+        let mut chain: Vec<ChangesetId> = Vec::new();
+        for n in 0..10 {
+            let ps: Vec<ChangesetId> = chain.last().copied().into_iter().collect();
+            let body = n.to_string();
+            chain.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], "m").await);
+        }
+        let mut first = Vec::new();
+        for &id in &chain[..3] {
+            first.push(r.get_changeset(id).await.unwrap());
+        }
+        let budget: usize = first.iter().map(leep_core::heap_size::changeset_held).sum();
+        *p.damaged.lock().unwrap() = Some(chain[7]);
+        let got = crate::derived::get_changesets_within(&r, &chain, budget)
+            .await
+            .unwrap();
+        assert_eq!(got, first);
+        assert_eq!(p.damaged_reads.load(Ordering::Relaxed), 1, "the batch only");
+    }
+
+    /// A history that merges many old branches: each second parent is
+    /// guessed just below its merge and read long before the walk gets down
+    /// to it. Held until then, enough of them used to stop the guessing,
+    /// and the log read one changeset per round trip; now they are let go
+    /// and read again when the walk is near, not at once (which read them
+    /// over and over).
+    #[tokio::test]
+    async fn a_log_of_many_old_merged_branches_keeps_reading_in_batches() {
+        use crate::prefetch::BATCH_BYTES;
+        let (r, p) = probe(false);
+        let wide = "w".repeat(64 << 10);
+        let mut line: Vec<ChangesetId> = Vec::new();
+        for n in 0..400 {
+            let ps: Vec<ChangesetId> = line.last().copied().into_iter().collect();
+            let body = format!("base {n}");
+            line.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], &body).await);
+        }
+        let mut tip = *line.last().unwrap();
+        for (n, &base) in line.iter().enumerate() {
+            let body = format!("branch {n}");
+            let msg = format!("{body} {wide}");
+            let old = crate::tests::commit(&r, &[base], &[("b", Some(&*body))], &msg).await;
+            let merge = format!("merge {n}");
+            let msg = format!("{merge} {wide}");
+            tip = crate::tests::commit(&r, &[tip, old], &[("m", Some(&*merge))], &msg).await;
+        }
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let batches = p.batches.load(Ordering::Relaxed);
+        let singles = p.singles.load(Ordering::Relaxed);
+        let mut walk = Walk::start(&cold, tip, false, usize::MAX).await.unwrap();
+        let (mut steps, mut most) = (0, 0);
+        while walk.next(&cold, usize::MAX).await.unwrap().is_some() {
+            most = most.max(walk.ahead.held());
+            steps += 1;
+        }
+        assert_eq!(steps, 1200);
+        let batches = p.batches.load(Ordering::Relaxed) - batches;
+        let singles = p.singles.load(Ordering::Relaxed) - singles;
+        assert!(singles < 10, "{singles} single reads");
+        // Four batched calls a batch.
+        assert!(batches < 4 * 60, "{batches} batched reads");
+        assert!(most <= 5 * BATCH_BYTES, "{most}");
+    }
+
+    /// Many wide branches side by side, each a few allowances wide: the
+    /// walk asks for the head of each when it visits the merge that names
+    /// it, whatever is held, and past the limit it read one changeset per
+    /// step until the branches joined. Main's read-ahead, which has no byte
+    /// limit, reads these in batches too, and makes no single reads.
+    #[tokio::test]
+    async fn a_log_of_many_wide_branches_side_by_side_keeps_reading_in_batches() {
+        let batch = 256 << 10;
+        crate::prefetch::TEST_BATCH_BYTES.with(|b| b.set(batch));
+        let (r, p) = probe(false);
+        let wide = "w".repeat(32 << 10);
+        let base = crate::tests::commit(&r, &[], &[("f", Some("base"))], "base").await;
+        let mut heads = Vec::new();
+        for k in 0..40 {
+            let mut head = base;
+            for n in 0..8 {
+                let body = format!("branch {k} {n}");
+                let msg = format!("{body} {wide}");
+                let file = format!("b{k}");
+                head = crate::tests::commit(&r, &[head], &[(&*file, Some(&*body))], &msg).await;
+            }
+            heads.push(head);
+        }
+        let mut tip = heads[0];
+        for (k, &head) in heads.iter().enumerate().skip(1) {
+            let body = format!("merge {k}");
+            tip = crate::tests::commit(&r, &[tip, head], &[("m", Some(&*body))], &body).await;
+        }
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let batches = p.batches.load(Ordering::Relaxed);
+        let singles = p.singles.load(Ordering::Relaxed);
+        p.reads.lock().unwrap().clear();
+        let mut walk = Walk::start(&cold, tip, false, usize::MAX).await.unwrap();
+        let (mut steps, mut most) = (0, 0);
+        while walk.next(&cold, usize::MAX).await.unwrap().is_some() {
+            most = most.max(walk.ahead.held());
+            steps += 1;
+        }
+        crate::prefetch::TEST_BATCH_BYTES.with(|b| b.set(crate::prefetch::BATCH_BYTES));
+        assert_eq!(steps, 1 + 40 * 8 + 39);
+        let batches = p.batches.load(Ordering::Relaxed) - batches;
+        let singles = p.singles.load(Ordering::Relaxed) - singles;
+        assert!(singles < 10, "{singles} single reads, {batches} batched");
+        // Four batched calls a batch, of about eight such changesets.
+        assert!(batches < 4 * 80, "{batches} batched reads");
+        let reads = p.reads.lock().unwrap();
+        let again = reads.values().filter(|&&n| n > 1).count();
+        let most_reads = reads.values().copied().max().unwrap_or(0);
+        assert!(most_reads <= 2, "a changeset read {most_reads} times");
+        assert!(again <= 80, "{again} read twice");
+        assert!(most <= 5 * batch + (64 << 10), "{most}");
+    }
+
+    /// Wide old branch tips below a long line of small changesets: each is
+    /// read with its merge, let go as the reach shrinks to the wide widths,
+    /// and must not come back each time the small ones stretch the reach
+    /// again. Each changeset is read at most twice.
+    #[tokio::test]
+    async fn wide_old_branches_below_small_changesets_are_read_at_most_twice() {
+        let batch = 256 << 10;
+        crate::prefetch::TEST_BATCH_BYTES.with(|b| b.set(batch));
+        let (r, p) = probe(false);
+        let wide = "w".repeat(64 << 10);
+        let mut line: Vec<ChangesetId> = Vec::new();
+        for n in 0..300 {
+            let ps: Vec<ChangesetId> = line.last().copied().into_iter().collect();
+            let body = format!("line {n}");
+            line.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], &body).await);
+        }
+        let mut tip = *line.last().unwrap();
+        let mut old = Vec::new();
+        for k in 0..30 {
+            let body = format!("old {k}");
+            let msg = format!("{body} {wide}");
+            let b =
+                crate::tests::commit(&r, &[line[5 + 5 * k]], &[("o", Some(&*body))], &msg).await;
+            old.push(b);
+            let merge = format!("merge {k}");
+            tip = crate::tests::commit(&r, &[tip, b], &[("m", Some(&*merge))], &merge).await;
+            for n in 0..10 {
+                let body = format!("top {k} {n}");
+                tip = crate::tests::commit(&r, &[tip], &[("t", Some(&*body))], &body).await;
+            }
+        }
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        p.reads.lock().unwrap().clear();
+        let mut walk = Walk::start(&cold, tip, false, usize::MAX).await.unwrap();
+        let mut steps = 0;
+        while walk.next(&cold, usize::MAX).await.unwrap().is_some() {
+            steps += 1;
+        }
+        crate::prefetch::TEST_BATCH_BYTES.with(|b| b.set(crate::prefetch::BATCH_BYTES));
+        assert_eq!(steps, 300 + 30 * 12);
+        let reads = p.reads.lock().unwrap();
+        let most = reads.values().copied().max().unwrap_or(0);
+        let old_reads: usize = old
+            .iter()
+            .map(|id| reads.get(id).copied().unwrap_or(0))
+            .sum();
+        assert!(
+            most <= 2,
+            "a changeset read {most} times; old tips {old_reads} reads"
+        );
+        assert!(old_reads <= 2 * old.len(), "{old_reads}");
     }
 
     #[tokio::test]
