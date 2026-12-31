@@ -1493,10 +1493,10 @@ mod read_ahead_tests {
             line.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], &body).await);
         }
         let mut tip = *line.last().unwrap();
-        for n in 0..400 {
+        for (n, &base) in line.iter().enumerate() {
             let body = format!("branch {n}");
             let msg = format!("{body} {wide}");
-            let old = crate::tests::commit(&r, &[line[n]], &[("b", Some(&*body))], &msg).await;
+            let old = crate::tests::commit(&r, &[base], &[("b", Some(&*body))], &msg).await;
             let merge = format!("merge {n}");
             let msg = format!("{merge} {wide}");
             tip = crate::tests::commit(&r, &[tip, old], &[("m", Some(&*merge))], &msg).await;
