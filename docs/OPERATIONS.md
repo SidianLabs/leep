@@ -4745,7 +4745,7 @@ Refusals, which are the point:
 
 | Message | Meaning | What to do |
 |---|---|---|
-| `destination metadata store is not empty` | The target database has data; it is found out without migrating it, so a database of an older version is left as it was | Restore into a fresh database; `--force` deletes what is there, in the same transaction, only after you have stopped every server that uses it |
+| `destination metadata store is not empty` | The target database has data; it is found out without migrating it or creating a schema, so a database of an older version is not migrated (an SQLite file in WAL mode may still get its side files or a checkpoint from being opened) | Restore into a fresh database; `--force` deletes what is there, in the same transaction, only after you have stopped every server that uses it |
 | `destination blob store is not empty` | Blobs already there | `--resume` continues an interrupted restore (metadata must still be empty); `--force` allows it anyway |
 | `newer than this server (vN)` | The backup's schema is newer than this binary | Restore with the newer `leep-server` (ADR 0023); never edit the backup |
 | `does not match its manifest` | `meta.db` was damaged or replaced | Use another snapshot |
@@ -4753,7 +4753,7 @@ Refusals, which are the point:
 | `manifest format N` | Written by a newer Leep | Use a newer `leep-server` |
 | `snapshot manifest(s) that cannot be read` | A sealed snapshot's `manifest.json` is damaged, so which snapshot is newest is not known; the newest readable one is named | Pass `--snapshot` with the one to restore, after looking at the damaged one |
 | `holds no blobs` | The blob source (the pool, or `--blobs-from`) is empty or does not exist, but the backup copied blobs; nothing was restored | Pass `--blobs-from` with the store that holds the blobs |
-| `fewer than the N it held` | The pool lists fewer objects than it held when the snapshot was taken; its set only grows, so objects were lost from it | Restore with `--blobs-from` from another copy; or `--accept-failed-check` to load the metadata anyway, and read the check that follows |
+| `fewer than the N it held` | The pool lists fewer objects than it held when the snapshot was taken; it keeps every object it was given (packs may be pruned, their objects are kept in other packs), so objects were lost from it | Restore with `--blobs-from` from another copy; or `--accept-failed-check` to load the metadata anyway, and read the check that follows |
 
 An older schema is not a refusal: it is migrated on a scratch copy and loaded
 (ADR 0023), so a backup from before an upgrade restores into the new version.

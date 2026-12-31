@@ -391,6 +391,13 @@ pub(crate) fn is_busy(e: &sqlx::Error) -> bool {
     code.is_some_and(|c| c & 0xff == 5)
 }
 
+/// What the database `conn` is open on needs from the migrations, read
+/// without writing: the checks `connect_with` makes before it migrates, so
+/// a schema it would refuse is refused with the same error.
+pub(crate) async fn schema_report(conn: &mut SqliteConnection) -> Result<MigrationReport> {
+    migrate::drive(&mut SqliteSession(conn), MIGRATIONS, false).await
+}
+
 struct SqliteSession<'a>(&'a mut SqliteConnection);
 
 #[async_trait]

@@ -1260,7 +1260,7 @@ pub async fn restore(opts: RestoreOptions, progress: Arc<dyn Progress>) -> Resul
     }
 
     // Refuse before writing anything.
-    let meta_empty = snapshot::destination_is_empty(&opts.meta_url).await?;
+    let meta_empty = snapshot::destination_is_empty(&opts.meta_url, opts.meta_mode).await?;
     if !meta_empty && !opts.force {
         return Err(Error::Invalid(
             "the destination metadata store is not empty; restore into a fresh database, or \
@@ -1337,8 +1337,9 @@ pub async fn restore(opts: RestoreOptions, progress: Arc<dyn Progress>) -> Resul
                 r.corrupt[0]
             )));
         }
-        // The pool's set of objects only grows (#155), so it still holds
-        // every object this snapshot found in it or copied to it.
+        // The pool keeps every object it was given (#155; a pruned pack's
+        // objects are in other packs), so it still holds every object this
+        // snapshot found in it or copied to it.
         let held = manifest
             .blobs
             .already_present

@@ -924,8 +924,8 @@ async fn no_metadata(site: &Site) -> bool {
 
 /// A blob source that lost the backup's blobs is refused before the
 /// metadata is loaded, with the check skipped too: missing, empty, or (the
-/// pool, whose set of objects only grows) holding fewer than the snapshot
-/// found in it.
+/// pool, which keeps every object it was given) holding fewer objects than
+/// the snapshot found in it.
 #[tokio::test]
 async fn restore_refuses_a_blob_source_that_lost_the_blobs() {
     let root = tempfile::tempdir().unwrap();
@@ -1001,6 +1001,150 @@ async fn restore_refuses_a_blob_source_that_lost_the_blobs() {
     let r = backup::restore(o, quiet()).await.unwrap();
     assert!(r.report.unwrap().ok());
     assert!(dest.repo.meta().get_ref("main").await.unwrap().is_some());
+}
+
+/// A restore into stores at `dir` that nothing has opened: metadata
+/// `meta.db` (not created) and blobs `blobs/`, with `mode`.
+fn restore_into(from: &Path, dir: &Path, mode: SchemaMode) -> RestoreOptions {
+    std::fs::create_dir_all(dir.join("blobs")).unwrap();
+    let blobs = format!("file://{}", dir.join("blobs").display());
+    RestoreOptions {
+        meta_url: leep_meta::snapshot::sqlite_file_url(&dir.join("meta.db"), true),
+        meta_mode: mode,
+        target_blobs: leep_store::open_blob_store(&blobs).unwrap(),
+        target_packs: leep_store::open_pack_files(&blobs).unwrap(),
+        ..restore_opts_from(from)
+    }
+}
+
+/// [`restore_opts`] without a destination site: the backup's side only.
+fn restore_opts_from(from: &Path) -> RestoreOptions {
+    let blobs = format!("file://{}", from.join("blobs").display());
+    RestoreOptions {
+        from: from.to_path_buf(),
+        snapshot: None,
+        meta_url: String::new(),
+        meta_mode: SchemaMode::Migrate,
+        target_blobs: leep_store::open_blob_store("mem://").unwrap(),
+        target_packs: None,
+        source_blobs: Some(leep_store::open_blob_store(&blobs).unwrap()),
+        source_packs: leep_store::open_pack_files(&blobs).unwrap(),
+        source_location: backup::POOL_LOCATION.into(),
+        force: false,
+        resume: false,
+        accept_failed_check: false,
+        check: true,
+        rehash: true,
+        concurrency: 4,
+        max_problems: 100,
+    }
+}
+
+/// Nothing copied into the target stores at `dir` by a refused restore.
+async fn target_untouched(dir: &Path) -> bool {
+    let blobs = format!("file://{}", dir.join("blobs").display());
+    let loose = leep_store::open_blob_store(&blobs)
+        .unwrap()
+        .list_page(None, 1)
+        .await
+        .unwrap();
+    let packs = match leep_store::open_pack_files(&blobs).unwrap() {
+        Some(p) => p.pack_ids().await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    loose.is_empty() && packs.is_empty()
+}
+
+/// A destination schema that opening the store would refuse is refused
+/// before anything is copied, with the error opening it gives, and is not
+/// migrated: under --no-migrate one without a schema or with an older one,
+/// and in every mode one newer than this binary.
+#[tokio::test]
+async fn restore_refuses_a_destination_schema_before_copying() {
+    use leep_meta::{SqliteMetaStore, SQLITE_MIGRATIONS};
+    let root = tempfile::tempdir().unwrap();
+    let site = Site::new(root.path(), "src").await;
+    site.populate().await;
+    let out = root.path().join("backup");
+    // Packed and loose objects, so both target stores would be written.
+    repack_site(&site, leep_store::RepackMode::Full).await;
+    site.commit(&[], &[("loose.txt", "loose\n")], "loose").await;
+    let b = backup::backup(opts(&site, &out), &NoHooks, quiet())
+        .await
+        .unwrap();
+    assert!(b.ok());
+    assert!(b.manifest.blobs.packs_listed > 0, "{:?}", b.manifest.blobs);
+    let version = |dir: &Path| {
+        let file = dir.join("meta.db");
+        async move {
+            leep_meta::snapshot::snapshot_schema_version(&file)
+                .await
+                .ok()
+        }
+    };
+
+    // --no-migrate into a store with no schema, and one with an older one.
+    let fresh = root.path().join("fresh");
+    let err = backup::restore(
+        restore_into(&out, &fresh, SchemaMode::RequireCurrent),
+        quiet(),
+    )
+    .await
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("schema migration(s) pending"), "{err}");
+    assert!(target_untouched(&fresh).await);
+
+    let older = root.path().join("older");
+    std::fs::create_dir_all(&older).unwrap();
+    let older_url = leep_meta::snapshot::sqlite_file_url(&older.join("meta.db"), true);
+    SqliteMetaStore::migrate_with(&older_url, &SQLITE_MIGRATIONS[..2], false)
+        .await
+        .unwrap();
+    for force in [false, true] {
+        let mut o = restore_into(&out, &older, SchemaMode::RequireCurrent);
+        o.force = force;
+        let err = backup::restore(o, quiet()).await.err().unwrap().to_string();
+        assert!(err.contains("database is at v2"), "{err}");
+        assert!(target_untouched(&older).await);
+        assert_eq!(version(&older).await, Some(2), "not migrated");
+    }
+
+    // Newer than this binary, in every mode.
+    let newer = root.path().join("newer");
+    std::fs::create_dir_all(&newer).unwrap();
+    let newer_url = leep_meta::snapshot::sqlite_file_url(&newer.join("meta.db"), true);
+    let mut future: Vec<leep_meta::Migration> = SQLITE_MIGRATIONS.to_vec();
+    let next = future.len() as i64 + 1;
+    future.push(leep_meta::Migration {
+        version: next,
+        name: "from_a_newer_server",
+        sql: "CREATE TABLE from_a_newer_server (x INTEGER)",
+        satisfied_by: &[],
+    });
+    SqliteMetaStore::migrate_with(&newer_url, &future, false)
+        .await
+        .unwrap();
+    for (mode, force) in [
+        (SchemaMode::Migrate, false),
+        (SchemaMode::Migrate, true),
+        (SchemaMode::RequireCurrent, false),
+    ] {
+        let mut o = restore_into(&out, &newer, mode);
+        o.force = force;
+        let err = backup::restore(o, quiet()).await.err().unwrap().to_string();
+        assert!(err.contains("is newer than this server"), "{err}");
+        assert!(target_untouched(&newer).await);
+        assert_eq!(version(&newer).await, Some(next as u64));
+    }
+
+    // A store that fits restores, as before.
+    let fits = root.path().join("fits");
+    let r = backup::restore(restore_into(&out, &fits, SchemaMode::Migrate), quiet())
+        .await
+        .unwrap();
+    assert!(r.report.unwrap().ok());
 }
 
 async fn site_commit_stray(s: &Site) {

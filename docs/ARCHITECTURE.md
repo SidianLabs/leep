@@ -903,7 +903,9 @@ snapshot time (names are the operator's and need not sort by time), loads
 blobs, then metadata in one transaction, into empty stores only, refusing a
 newer schema, a damaged file, and a blob source that is empty, missing or (the
 pool) short of what the snapshot found in it. It finds out whether the
-destination is empty without migrating it, so a refused one is left as it was.
+destination is empty, and whether its schema fits, before it copies anything
+and without migrating it or creating a schema, so a refused one is not
+migrated.
 The restored stores pass `verify`. Compressed changeset rows and their
 dictionaries are copied byte for byte. `backup-verify` checks a backup without
 restoring it. The format is in FORMATS.md; the drill and the runbook are in

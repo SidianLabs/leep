@@ -235,12 +235,16 @@ GC will not delete anything for `--grace` after a restore.
    changeset, ref, derived row or ref log entry unless `--force`; a non-empty
    blob store unless `--force`, or `--resume` when the metadata is still empty
    (continuing an interrupted restore).
-   *Amended 2026-12-31:* the metadata probe reads the tables without
-   migrating the destination, so a refused database of an older version is
-   left as it was. A blob source that lists nothing, though the backup
+   *Amended 2026-12-31:* the metadata probe reads the migrations and the
+   tables without migrating the destination or creating a schema, so a
+   refused database of an older version is not migrated, and a schema that
+   opening the store would refuse (newer than the binary, or not current
+   under `--no-migrate`) is refused with the same error before any blob is
+   copied. A blob source that lists nothing, though the backup
    copied blobs, is refused here too, with or without the check.
 3. Copy the pool's blobs the target lacks (the same incremental copy).
-   *Amended 2026-12-31:* the pool's set of objects only grows, so a pool
+   *Amended 2026-12-31:* the pool keeps every object it was given (a
+   pruned pack's objects are kept in other packs), so a pool
    that lists fewer than the snapshot found in it or copied to it lost
    objects: refused before the metadata is loaded, unless
    `--accept-failed-check`.

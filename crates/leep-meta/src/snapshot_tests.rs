@@ -1347,7 +1347,9 @@ async fn older_destination_is_probed_without_migrating(url: &str, migrate_to: us
     }
     let before = schema_of(url).await;
     assert_eq!(before.0, migrate_to as i64);
-    assert!(destination_is_empty(url).await.unwrap());
+    assert!(destination_is_empty(url, SchemaMode::Migrate)
+        .await
+        .unwrap());
     assert_eq!(schema_of(url).await, before, "an empty probe migrated");
 
     let insert = "INSERT INTO refs (name, target) VALUES ('main', $1)";
@@ -1367,7 +1369,9 @@ async fn older_destination_is_probed_without_migrating(url: &str, migrate_to: us
             .await
             .unwrap();
     }
-    assert!(!destination_is_empty(url).await.unwrap());
+    assert!(!destination_is_empty(url, SchemaMode::Migrate)
+        .await
+        .unwrap());
     let err = import_snapshot(&snap, url, false, SchemaMode::Migrate)
         .await
         .unwrap_err()
@@ -1392,4 +1396,90 @@ async fn an_older_postgres_destination_is_probed_without_migrating() {
         return;
     };
     older_destination_is_probed_without_migrating(&db.url, 2).await;
+}
+
+/// What opening a store would refuse, the probe refuses with the same
+/// error, without migrating: an older schema under `RequireCurrent`, and a
+/// newer one in either mode.
+async fn refused_schemas_are_probed_without_migrating(older: &str, newer: &str) {
+    let migrate = |url: &str, migs: Vec<crate::Migration>| {
+        let url = url.to_string();
+        async move {
+            if url.starts_with("sqlite:") {
+                SqliteMetaStore::migrate_with(&url, &migs, false)
+                    .await
+                    .unwrap();
+            } else {
+                PostgresMetaStore::migrate_with(&url, None, &migs, false)
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let list = |url: &str| -> Vec<crate::Migration> {
+        if url.starts_with("sqlite:") {
+            SQLITE_MIGRATIONS.to_vec()
+        } else {
+            POSTGRES_MIGRATIONS.to_vec()
+        }
+    };
+
+    migrate(older, list(older)[..2].to_vec()).await;
+    let before = schema_of(older).await;
+    let err = destination_is_empty(older, SchemaMode::RequireCurrent)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("database is at v2"), "{err}");
+    assert_eq!(
+        schema_of(older).await,
+        before,
+        "an older schema was migrated"
+    );
+    assert!(destination_is_empty(older, SchemaMode::Migrate)
+        .await
+        .unwrap());
+    assert_eq!(
+        schema_of(older).await,
+        before,
+        "an older schema was migrated"
+    );
+
+    let mut future = list(newer);
+    let next = future.len() as i64 + 1;
+    future.push(crate::Migration {
+        version: next,
+        name: "from_a_newer_server",
+        sql: "CREATE TABLE from_a_newer_server (x INTEGER)",
+        satisfied_by: &[],
+    });
+    migrate(newer, future).await;
+    let before = schema_of(newer).await;
+    for mode in [SchemaMode::Migrate, SchemaMode::RequireCurrent] {
+        let err = destination_is_empty(newer, mode)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is newer than this server"), "{err}");
+        assert_eq!(schema_of(newer).await, before);
+    }
+}
+
+#[tokio::test]
+async fn refused_sqlite_schemas_are_probed_without_migrating() {
+    let dir = tempfile::tempdir().unwrap();
+    refused_schemas_are_probed_without_migrating(
+        &sqlite_url(dir.path(), "older.db"),
+        &sqlite_url(dir.path(), "newer.db"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn refused_postgres_schemas_are_probed_without_migrating() {
+    let Some(older) = TestDb::create("leep_test_snap_older") else {
+        return;
+    };
+    let newer = TestDb::create("leep_test_snap_newer").unwrap();
+    refused_schemas_are_probed_without_migrating(&older.url, &newer.url).await;
 }
