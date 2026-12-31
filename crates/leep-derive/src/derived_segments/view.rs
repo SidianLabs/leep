@@ -721,23 +721,13 @@ impl SegmentView {
             .sum()
     }
 
-    /// Keys a live segment holds a value of `col` for, each once (counted
-    /// in the newest segment holding it), without building a set.
+    /// Keys a live segment holds a value of `col` for, each once, without
+    /// building a set: one pass over the merged index, which holds the same
+    /// live segments as [`Self::segments`]. Looking each key up in every
+    /// newer segment instead grew with the square of the segments.
     pub fn sealed_distinct(&self, col: u8) -> u64 {
-        let segs: Vec<Arc<Live>> = self
-            .segments()
-            .into_iter()
-            .filter(|l| l.r.has(col))
-            .collect();
-        let mut n = 0;
-        for (i, l) in segs.iter().enumerate() {
-            n += l
-                .idx
-                .keys_with(col)
-                .filter(|k| !segs[..i].iter().any(|newer| newer.idx.has(k, col)))
-                .count() as u64;
-        }
-        n
+        let merged = self.state.read().unwrap().merged.clone();
+        merged.distinct(col)
     }
 
     /// Keys a live segment holds a value of `col` for, deduplicated.
