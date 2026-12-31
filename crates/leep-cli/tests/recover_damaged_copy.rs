@@ -1,8 +1,8 @@
 //! A working copy whose records cannot be read (a bad or missing
-//! state.json, a `.leep` that is a file) gets one hint from every command,
-//! saying that no file was touched and how to go on with the edits; the
-//! commands that go on without it, and `leep init` there, ask the server
-//! its config.json still names.
+//! state.json, a `.leep` that is a file) gets one hint from every command:
+//! that no file was touched, and how to go on with the edits without
+//! taking back what others landed since. No server is asked because the
+//! damaged folder names it.
 
 mod common;
 
@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use common::Mock;
-use leep_core::FileKind;
+use leep_core::{ChangesetId, FileKind};
 
 const REG: FileKind = FileKind::Regular;
 
@@ -39,6 +39,7 @@ fn text(b: &[u8]) -> String {
 
 struct Env {
     mock: Mock,
+    base: ChangesetId,
     home: tempfile::TempDir,
     top: tempfile::TempDir,
 }
@@ -47,9 +48,10 @@ impl Env {
     /// A working copy `repo` of `main` (a.txt, b.txt) with a.txt edited.
     fn new() -> Env {
         let mock = Mock::start();
-        mock.seed(None, &[("a.txt", "a\n", REG), ("b.txt", "b\n", REG)], &[]);
+        let base = mock.seed(None, &[("a.txt", "a\n", REG), ("b.txt", "b\n", REG)], &[]);
         let env = Env {
             mock,
+            base,
             home: tempfile::tempdir().unwrap(),
             top: tempfile::tempdir().unwrap(),
         };
@@ -84,115 +86,84 @@ impl Env {
         self.mock.data.lock().unwrap().requests.len()
     }
 
-    /// The hint every command gives here, as far as the test pins it.
-    fn hint(&self) -> String {
-        let repo = self.repo();
-        let fresh = repo.with_file_name("repo-fresh");
-        format!(
-            "leep changed none of the files here. To go on with your edits, make a working \
-             copy in a new folder, `leep init --server {} --ref main {}`",
-            self.mock.url,
-            fresh.display()
-        )
+    fn state(&self) -> std::path::PathBuf {
+        self.repo().join(".leep/state.json")
     }
-}
 
-/// A bad state.json, and a missing one: status, commit, log and note add
-/// all give the one hint, naming the server and ref from config.json.
-#[test]
-fn every_command_gives_the_one_hint() {
-    let env = Env::new();
-    let state = env.repo().join(".leep/state.json");
-    for (what, damage) in [("bad", Some("{ trunc")), ("missing", None)] {
-        match damage {
-            Some(b) => std::fs::write(&state, b).unwrap(),
-            None => {
-                let _ = std::fs::remove_file(&state);
-            }
-        }
-        for args in [
-            &["status"][..],
-            &["commit", "-m", "x"],
-            &["log"],
-            &["note", "add", "a.txt", "-t", "x"],
-        ] {
-            let out = env.run(&env.repo(), args);
-            let err = text(&out.stderr);
-            assert_eq!(out.status.code(), Some(1), "{what} {args:?}: {err}");
-            assert!(err.contains(".leep/state.json"), "{what} {args:?}: {err}");
-            assert!(err.contains(&env.hint()), "{what} {args:?}: {err}");
-        }
-        assert_eq!(
-            std::fs::read_to_string(env.repo().join("a.txt")).unwrap(),
-            "my edit\n"
-        );
+    /// Cut state.json off just after its first field, the base.
+    fn cut_after_base(&self) {
+        let text = std::fs::read_to_string(self.state()).unwrap();
+        let at = text.find(&self.base.to_string()).unwrap() + 65;
+        std::fs::write(self.state(), &text[..at]).unwrap();
     }
-}
 
-/// A `.leep` that is a file: status and commit say so, with the hint (no
-/// config.json to read, so URL and REF stand in).
-#[test]
-fn a_leep_file_is_named_as_not_a_folder() {
-    let env = Env::new();
-    let leep = env.repo().join(".leep");
-    std::fs::remove_dir_all(&leep).unwrap();
-    std::fs::write(&leep, "x").unwrap();
-    for args in [&["status"][..], &["commit", "-m", "x"]] {
-        let out = env.run(&env.repo(), args);
+    /// Someone else lands a change to b.txt on main.
+    fn others_land(&self) {
+        self.mock
+            .seed(Some(self.base), &[("b.txt", "theirs\n", REG)], &[]);
+    }
+
+    /// `status` fails in `repo`; its stderr.
+    fn refused(&self, args: &[&str]) -> String {
+        let out = self.run(&self.repo(), args);
         let err = text(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
-        assert!(
-            err.contains(&format!(
-                "{} is not a folder, so this is no working copy that can be read",
-                leep.display()
-            )),
-            "{args:?}: {err}"
-        );
-        assert!(
-            err.contains("`leep init --server URL --ref REF "),
-            "{args:?}: {err}"
-        );
+        err
+    }
+
+    fn fresh(&self) -> std::path::PathBuf {
+        self.repo().with_file_name("repo-fresh")
     }
 }
 
-/// Where only state.json is bad, whoami and who still ask the server
-/// config.json names, and the warning says so; init there asks it too,
-/// says so, and refuses with the hint.
+/// With a state.json cut off after its base, status, commit, log and note
+/// add each give the hint that starts the fresh copy at that base.
 #[test]
-fn the_recorded_server_is_still_asked() {
+fn a_cut_off_state_names_its_base_in_every_commands_hint() {
     let env = Env::new();
-    std::fs::write(env.repo().join(".leep/state.json"), "{").unwrap();
-    for args in [&["whoami"][..], &["who"]] {
-        let before = env.requests();
-        let out = env.run(&env.repo(), args);
-        let err = text(&out.stderr);
-        assert!(!err.contains("no server given"), "{args:?}: {err}");
-        assert!(env.requests() > before, "{args:?}: {err}");
-        assert!(
-            err.contains("going on without its ref, base and session (its server, from .leep/config.json, is still asked)"),
-            "{args:?}: {err}"
-        );
-    }
-    let before = env.requests();
-    let out = env.run(&env.repo(), &["init", "--ref", "main", "."]);
-    let err = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{err}");
-    assert!(env.requests() > before, "{err}");
-    assert!(
-        err.contains(&format!("leep: using the server {} named in", env.mock.url)),
-        "{err}"
+    env.cut_after_base();
+    let init = format!(
+        "`leep init --server {} --ref main {}`",
+        env.mock.url,
+        env.fresh().display()
     );
-    assert!(err.contains("is already a leep working copy"), "{err}");
-    assert!(err.contains(&env.hint()), "{err}");
+    let reset = format!("`leep reset --hard {}`", env.base);
+    for args in [
+        &["status"][..],
+        &["commit", "-m", "x"],
+        &["log"],
+        &["note", "add", "a.txt", "-t", "x"],
+    ] {
+        let err = env.refused(args);
+        assert!(err.contains(".leep/state.json"), "{args:?}: {err}");
+        assert!(
+            err.contains("leep changed none of the files here"),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains(&init), "{args:?}: {err}");
+        assert!(err.contains(&reset), "{args:?}: {err}");
+        assert!(
+            err.contains("commits not landed yet, are not carried over"),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(env.repo().join("a.txt")).unwrap(),
+        "my edit\n"
+    );
 }
 
-/// The hint's steps, followed: a fresh working copy with the folder's
-/// files copied over it shows the edit as a change.
+/// The hint followed after main moved: the fresh copy at the old base, the
+/// folder's files copied over it, a commit and a sync keep the other
+/// person's change as well as the edit.
 #[test]
-fn following_the_hint_keeps_the_edit() {
+fn following_the_hint_after_the_ref_moved_keeps_their_change() {
     let env = Env::new();
-    std::fs::write(env.repo().join(".leep/state.json"), "{").unwrap();
-    let fresh = env.repo().with_file_name("repo-fresh");
+    env.cut_after_base();
+    env.others_land();
+    let err = env.refused(&["status"]);
+    assert!(err.contains("rsync -a --exclude=.leep"), "{err}");
+    let fresh = env.fresh();
     let url = env.mock.url.clone();
     env.ok(
         env.top.path(),
@@ -205,10 +176,180 @@ fn following_the_hint_keeps_the_edit() {
             fresh.to_str().unwrap(),
         ],
     );
+    env.ok(&fresh, &["reset", "--hard", &env.base.to_string()]);
     for name in ["a.txt", "b.txt"] {
         std::fs::copy(env.repo().join(name), fresh.join(name)).unwrap();
     }
     let (out, _) = env.ok(&fresh, &["status"]);
     assert!(out.contains("a.txt"), "{out}");
     assert!(!out.contains("b.txt"), "{out}");
+    env.ok(&fresh, &["commit", "-m", "my edit"]);
+    env.ok(&fresh, &["sync"]);
+    let read = |n: &str| std::fs::read_to_string(fresh.join(n)).unwrap();
+    assert_eq!(read("a.txt"), "my edit\n");
+    assert_eq!(read("b.txt"), "theirs\n");
+}
+
+/// Without a readable base (state.json missing, or cut off before its
+/// base ends), the hint says the base is not known and to copy only the
+/// edited files, never the whole folder.
+#[test]
+fn without_a_base_the_hint_copies_only_the_edited_files() {
+    let env = Env::new();
+    env.others_land();
+    let id = env.base.to_string();
+    for damage in [None, Some(format!("{{\"base\": \"{}", &id[..40]))] {
+        match &damage {
+            Some(b) => std::fs::write(env.state(), b).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(env.state());
+            }
+        }
+        for args in [&["status"][..], &["commit", "-m", "x"]] {
+            let err = env.refused(args);
+            assert!(
+                err.contains("The base these files were edited from is not known"),
+                "{err}"
+            );
+            assert!(
+                err.contains("copy into it only the files you edited"),
+                "{err}"
+            );
+            assert!(!err.contains("rsync"), "{err}");
+            assert!(!err.contains("reset --hard"), "{err}");
+            assert!(!err.contains(&id[..40]), "{err}");
+        }
+    }
+}
+
+/// A `.leep` that is a file: status and commit say so, and with no
+/// config.json to read the hint says URL and REF are to be filled in.
+#[test]
+fn a_leep_file_is_named_as_not_a_folder() {
+    let env = Env::new();
+    let leep = env.repo().join(".leep");
+    std::fs::remove_dir_all(&leep).unwrap();
+    std::fs::write(&leep, "x").unwrap();
+    for args in [&["status"][..], &["commit", "-m", "x"]] {
+        let err = env.refused(args);
+        assert!(
+            err.contains(&format!(
+                "{} is not a folder, so this is no working copy that can be read",
+                leep.display()
+            )),
+            "{args:?}: {err}"
+        );
+        assert!(
+            err.contains("`leep init --server URL --ref REF "),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("fill in URL and REF"), "{args:?}: {err}");
+    }
+}
+
+/// A stray `.leep` file in a folder of a healthy working copy does not
+/// hide it: status there reports the working copy above.
+#[test]
+fn a_stray_leep_file_below_a_working_copy_is_passed_by() {
+    let env = Env::new();
+    let sub = env.repo().join("docs");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join(".leep"), "x").unwrap();
+    let (out, _) = env.ok(&sub, &["status"]);
+    assert!(out.contains("a.txt"), "{out}");
+}
+
+/// `leep init` on a folder with a `.leep` in any form refuses before it
+/// sends any request.
+#[test]
+fn init_over_a_leep_refuses_without_asking() {
+    let env = Env::new();
+    let url = env.mock.url.clone();
+    let leep = env.repo().join(".leep");
+    let check = |what: &str| {
+        let before = env.requests();
+        let out = env.run(&env.repo(), &["init", "--server", &url, "."]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{what}: {err}");
+        assert!(
+            err.contains("is already a leep working copy"),
+            "{what}: {err}"
+        );
+        assert_eq!(env.requests(), before, "{what}: {err}");
+        err
+    };
+    check("healthy");
+    std::fs::write(env.state(), "{").unwrap();
+    let err = check("bad state.json");
+    assert!(err.contains("leep changed none of the files here"), "{err}");
+    std::fs::remove_dir_all(&leep).unwrap();
+    std::fs::write(&leep, "x").unwrap();
+    check("a file");
+}
+
+/// Where only state.json is bad, whoami and who without --server refuse
+/// as outside a working copy, ask nothing, and offer config.json's server
+/// as the --server to pass.
+#[test]
+fn the_recorded_server_is_offered_not_asked() {
+    let env = Env::new();
+    std::fs::write(env.state(), "{").unwrap();
+    for args in [&["whoami"][..], &["who"]] {
+        let before = env.requests();
+        let err = env.refused(args);
+        assert!(err.contains("no server given"), "{args:?}: {err}");
+        assert!(
+            err.contains(&format!("pass `--server {}`", env.mock.url)),
+            "{args:?}: {err}"
+        );
+        assert_eq!(env.requests(), before, "{args:?}: {err}");
+    }
+}
+
+/// The paths a sparse copy held go into the fresh init.
+#[test]
+fn the_hint_names_the_prefixes_the_copy_held() {
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[("docs/a.md", "a\n", REG), ("src/b.rs", "b\n", REG)],
+        &[],
+    );
+    let home = tempfile::tempdir().unwrap();
+    let top = tempfile::tempdir().unwrap();
+    let repo = top.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let out = leep(
+        home.path(),
+        &repo,
+        &["--server", &mock.url, "init", "--prefix", "docs", "."],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    std::fs::write(repo.join(".leep/state.json"), "{").unwrap();
+    let out = leep(home.path(), &repo, &["status"]);
+    let err = text(&out.stderr);
+    assert!(err.contains(" --ref main --prefix docs "), "{err}");
+}
+
+/// A `.leep` that is a link keeps the advice made for it, and its
+/// config.json is not read for the hint.
+#[cfg(unix)]
+#[test]
+fn a_linked_leep_keeps_its_own_advice() {
+    let env = Env::new();
+    let leep = env.repo().join(".leep");
+    let real = env.top.path().join("elsewhere");
+    std::fs::rename(&leep, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &leep).unwrap();
+    let err = env.refused(&["status"]);
+    assert!(
+        err.contains("make a new working copy with `leep clone`"),
+        "{err}"
+    );
+    let out = env.run(
+        &env.repo(),
+        &["init", "--server", &env.mock.url.clone(), "."],
+    );
+    let err = text(&out.stderr);
+    assert!(err.contains("`leep init --server URL --ref REF "), "{err}");
 }

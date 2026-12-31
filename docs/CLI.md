@@ -559,21 +559,32 @@ checkout, so, without `--server`
   warning on stderr that names the working copy's error (the `LEEP_SERVER`
   warning above, when that one is printed). A `.leep` that is not a folder
   (a file, or a link to nothing) counts as a working copy that cannot be
-  read; so does a missing state.json or config.json. Every command there
-  gives the same hint: leep changed none of the files, and to go on with
-  the edits, `leep init --server URL --ref REF DIR-fresh` makes a working
-  copy in a new folder (the server and ref from `.leep/config.json` while
-  it can be read), the folder's files are copied over it, all but `.leep`
-  (`rsync -a --exclude=.leep DIR/ DIR-fresh/`), and `leep status` there
-  shows the edits as changes (a deleted file comes back there and is
-  deleted again); meanwhile, a command run from outside the working copy
-  with `--server` asks the server alone. Where only state.json is bad, the
-  commands that go on without the working copy ask the server its
-  config.json names (unless `--server` or `LEEP_SERVER` names one), and
-  their warning says so; `leep init` in such a folder asks that server too,
-  saying so on stderr, before it refuses (`DIR is already a leep working
-  copy`, with the same hint). Outside any working copy nothing is
-  checked.
+  read when no working copy is found above it (one that is, is used); so
+  does a missing or unreadable state.json or config.json. Every command
+  there gives the same hint, unless its error has a more specific one (a
+  `.leep` that is a link says to make a new working copy with `leep
+  clone`): leep changed none of the files, and how to go on with the edits
+  without taking back what others landed since. When state.json still
+  names a whole base (its first field, so often readable from a cut-off
+  file), the hint makes a working copy in a new folder with `leep init
+  --server URL --ref REF DIR-fresh` (with the `--prefix` paths and
+  `--profile` the copy held), moves it to that base with `leep reset
+  --hard BASE` before any file is copied, copies the folder's files over
+  it, all but `.leep` (`rsync -a --exclude=.leep DIR/ DIR-fresh/`), and
+  then `leep status`, a commit and `leep sync`. Without a base, it says
+  that files changed on the server since would look like edits, and to
+  copy only the files that were edited. Server, ref and paths come from
+  `.leep/config.json` while it can be read, under the checks a working
+  copy is opened with, and are quoted to paste; otherwise `URL` and `REF`
+  stand in, and the hint says to fill them in. An unfinished merge or
+  pick, and commits not landed yet, are not carried over. No server is
+  asked because a folder that cannot be read names it: the commands that
+  go on without the working copy refuse without `--server` or
+  `LEEP_SERVER` (`no server given`), naming config.json's server as the
+  `--server` to pass, and `leep init` refuses a folder that has a `.leep`
+  in any form before it sends any request (`DIR is already a leep working
+  copy`, with the same hint where it cannot be read). Outside any working
+  copy nothing is checked.
 - `--server URL` is always meant and is not checked, except by
   `workspace add`: a workspace records its origin's server, so
   `--server` naming another server is refused before anything is made.

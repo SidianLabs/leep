@@ -790,26 +790,7 @@ fn run_locked(
     let cache = cache.holding();
     if let Command::Init(args) = &cli.command {
         let given = given_server(&cli).map(|(s, _)| s);
-        // A folder that was a working copy names its server still: asked
-        // there, not at the default, an answer is about that server.
-        let dir = args.dir.clone().unwrap_or_else(|| ".".into());
-        let recorded = given
-            .is_none()
-            .then(|| WorkCopy::recorded_config(&dir).map(|c| c.server))
-            .flatten();
-        if let Some(r) = &recorded {
-            if !cli.json {
-                eprintln!(
-                    "leep: using the server {} named in {}",
-                    leep_core::redact::url(r),
-                    dir.join(state::DIR).join("config.json").display()
-                );
-            }
-        }
-        let server = given
-            .as_deref()
-            .or(recorded.as_deref())
-            .unwrap_or(DEFAULT_SERVER);
+        let server = given.as_deref().unwrap_or(DEFAULT_SERVER);
         let creds = creds_for(&cli, None, server, crate::credentials::Place::NewFolder);
         // Only an explicit `--token` is persisted, never an ambient env var.
         let store = cli.token.as_deref().is_some_and(|t| !t.trim().is_empty());
@@ -853,14 +834,8 @@ fn run_locked(
             && takes_extras_from_working_copy(&cli.command)
             && damaged_copy_at(&cwd).is_some()
         {
-            let server = match given_server(&cli) {
-                None if damaged_server(&cwd).is_some() => {
-                    " (its server, from .leep/config.json, is still asked)"
-                }
-                _ => "",
-            };
             eprintln!(
-                "leep: warning: {}; going on without its ref, base and session{server}",
+                "leep: warning: {}; going on without its ref, base and session",
                 not_a_folder(&cwd).unwrap_or_else(|| e.message().to_string())
             );
         }
@@ -875,22 +850,28 @@ fn run_locked(
             return Err(server_match::workspace_refusal(&w.config.server, flag));
         }
     }
-    // Where only state.json is bad, config.json still names the server.
+    // A working copy that cannot be read is not asked about, but the
+    // server its config.json names is offered, for the person to choose.
     let recorded = wc.is_err().then(|| damaged_server(&cwd)).flatten();
     let server_for = |wc: Option<&WorkCopy>| -> Result<String> {
         given_server(&cli)
             .map(|(s, _)| s)
             .or_else(|| wc.map(|w| w.config.server.clone()))
-            .or_else(|| recorded.clone())
             .ok_or_else(|| {
-                CliError::user(
+                let e = CliError::user(
                     "no server given, and this is not a leep working copy that names one",
-                )
-                .with_hint(
-                    "pass --server URL or set LEEP_SERVER (for example \
+                );
+                match &recorded {
+                    Some(s) => e.with_hint(format!(
+                        "pass --server URL or set LEEP_SERVER; this folder's .leep/config.json \
+                         names {s}, so to ask that server pass `--server {s}`"
+                    )),
+                    None => e.with_hint(
+                        "pass --server URL or set LEEP_SERVER (for example \
                          https://leep.sidian.dev/<repo>), or cd into a working copy made by \
                          `leep init`",
-                )
+                    ),
+                }
             })
     };
 
@@ -1150,20 +1131,25 @@ fn depends_on_working_copy(cmd: &Command) -> bool {
     }
 }
 
-/// Where a working copy that did not open is: the nearest `.leep` at or
-/// above `cwd` in any form (a folder, a file, a dangling link), or `cwd`
-/// itself when it cannot be read. `None` only when there is surely none.
+/// Where a working copy that did not open is: the nearest `.leep` folder
+/// at or above `cwd`, else the nearest `.leep` in any form (a file, a
+/// dangling link), as [`WorkCopy::discover`] picks it, or `cwd` itself when
+/// it cannot be read. `None` only when there is surely none.
 fn damaged_copy_at(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
     match crate::paths::canonical(cwd) {
         Err(_) => Some(cwd.to_path_buf()),
-        Ok(c) => c
-            .ancestors()
-            .find(|d| d.join(state::DIR).symlink_metadata().is_ok())
-            .map(std::path::Path::to_path_buf),
+        Ok(c) => {
+            let leep = |d: &std::path::Path| d.join(state::DIR);
+            c.ancestors()
+                .find(|d| leep(d).is_dir())
+                .or_else(|| c.ancestors().find(|d| leep(d).symlink_metadata().is_ok()))
+                .map(std::path::Path::to_path_buf)
+        }
     }
 }
 
-/// For a `.leep` above `cwd` that is no folder, the words that say so.
+/// For a `.leep` above `cwd` that is no folder, with no working copy
+/// above it, the words that say so.
 fn not_a_folder(cwd: &std::path::Path) -> Option<String> {
     let leep = damaged_copy_at(cwd)?.join(state::DIR);
     (leep.symlink_metadata().is_ok() && !leep.is_dir()).then(|| {
@@ -1175,10 +1161,13 @@ fn not_a_folder(cwd: &std::path::Path) -> Option<String> {
 }
 
 /// The error for a command refused in a working copy that cannot be read:
-/// its own error, or for a `.leep` that is no folder one that says so.
+/// its own error, or for a `.leep` that is no folder one that says so,
+/// with the damaged-copy hint unless the error carries one already (a
+/// `.leep` that is a link says to make a new working copy).
 fn damaged_error(e: CliError, cwd: &std::path::Path) -> CliError {
     let e = match not_a_folder(cwd) {
         Some(m) => CliError::user(m),
+        None if e.hint().is_some() => return e,
         None => e,
     };
     match damaged_copy_at(cwd) {
@@ -1188,9 +1177,10 @@ fn damaged_error(e: CliError, cwd: &std::path::Path) -> CliError {
 }
 
 /// The server a working copy that cannot be read still names in its
-/// config.json: commands that go on without the working copy ask it.
+/// config.json, quoted to paste, for the hint that offers it.
 fn damaged_server(cwd: &std::path::Path) -> Option<String> {
-    WorkCopy::recorded_config(&damaged_copy_at(cwd)?).map(|c| c.server)
+    let c = WorkCopy::recorded_config(&damaged_copy_at(cwd)?)?;
+    state::shell_word(&leep_core::redact::without_credentials(&c.server))
 }
 
 /// Commands that also work outside a working copy, on the server alone.
