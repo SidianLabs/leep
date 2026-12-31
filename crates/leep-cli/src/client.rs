@@ -397,7 +397,22 @@ fn pages<E>(
         if out.0.len() >= want || out.1.is_none() {
             return Ok((out, resolved));
         }
+        moved_on(q.after.as_deref(), out.1.as_deref())?;
         q.after = out.1.clone();
+    }
+}
+
+/// A page's `next` must differ from the cursor that asked for it: one that
+/// answered the same cursor again would be asked for ever. A page with no
+/// entries and a new cursor is fine (a filtered walk that stopped at a work
+/// limit answers that).
+pub(crate) fn moved_on(asked: Option<&str>, next: Option<&str>) -> Result<()> {
+    match next {
+        Some(n) if asked == Some(n) => Err(CliError::server(format!(
+            "the server answered the cursor it was asked with ({n}) as the next one; \
+             stopped rather than ask again"
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -473,7 +488,9 @@ fn all_pages<P>(
     loop {
         match fetch(Some(MAX_PATHS_LIMIT), after.as_deref()) {
             Ok(p) => {
-                after = next_of(&p);
+                let next = next_of(&p);
+                moved_on(after.as_deref(), next.as_deref())?;
+                after = next;
                 pages.push(p);
                 if after.is_none() {
                     return Ok(pages);
@@ -2955,6 +2972,7 @@ impl Client {
             if out.matches.len() >= want || out.next.is_none() {
                 return Ok(out);
             }
+            moved_on(q.after.as_deref(), out.next.as_deref())?;
             q.after = out.next.clone();
         }
     }
@@ -4515,6 +4533,58 @@ fn foreign_error(status: StatusCode, text: Option<String>, stated_wait: Option<u
 
 #[cfg(test)]
 mod tests {
+
+    /// A page answering the cursor it was asked with stops paging; empty
+    /// pages that move the cursor on are followed to the end.
+    #[test]
+    fn paging_stops_on_a_cursor_that_does_not_move() {
+        let calls = std::cell::Cell::new(0);
+        let stuck = |_: &str, q: &LogQuery| -> Result<(LogPageParts<u32>, Option<ChangesetId>)> {
+            calls.set(calls.get() + 1);
+            assert!(calls.get() < 10, "asked for ever");
+            let _ = q;
+            Ok(((vec![], Some("c1".into()), None, None), None))
+        };
+        let err = pages("main", &LogQuery::default(), 50, stuck).unwrap_err();
+        assert!(err.to_string().contains("(c1)"), "{err}");
+        assert_eq!(calls.get(), 2);
+
+        // Empty pages with new cursors (a filter stopped at a work limit).
+        let moving = |_: &str, q: &LogQuery| -> Result<(LogPageParts<u32>, Option<ChangesetId>)> {
+            Ok(match q.after.as_deref() {
+                None => ((vec![], Some("c1".into()), None, None), None),
+                Some("c1") => ((vec![], Some("c2".into()), None, None), None),
+                _ => ((vec![7], None, None, None), None),
+            })
+        };
+        let ((entries, next, _, _), _) = pages("main", &LogQuery::default(), 50, moving).unwrap();
+        assert_eq!((entries, next), (vec![7], None));
+
+        let n = std::cell::Cell::new(0);
+        let err = all_pages(
+            |_, after| {
+                n.set(n.get() + 1);
+                assert!(n.get() < 10, "asked for ever");
+                Ok(after.map_or("a", |_| "b").to_string())
+            },
+            |p: &String| Some(p.clone()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("(b)"), "{err}");
+        let got = all_pages(
+            |_, after| {
+                Ok(match after {
+                    None => "a",
+                    Some("a") => "b",
+                    _ => "end",
+                }
+                .to_string())
+            },
+            |p: &String| (p != "end").then(|| p.clone()),
+        )
+        .unwrap();
+        assert_eq!(got, ["a", "b", "end"]);
+    }
 
     #[test]
     fn event_waits_keep_their_milliseconds() {
