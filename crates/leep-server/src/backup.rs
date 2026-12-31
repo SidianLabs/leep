@@ -821,9 +821,14 @@ fn read_manifest(dir: &Path) -> std::result::Result<Manifest, String> {
     serde_json::from_str(&text).map_err(|e| format!("bad manifest in {}: {e}", dir.display()))
 }
 
+/// Snapshot names with their manifests.
+type Readable = Vec<(String, Manifest)>;
+/// Snapshot names with why their manifests cannot be read.
+type Unreadable = Vec<(String, String)>;
+
 /// The readable snapshots newest first (by recorded snapshot time, then
 /// name), and the unreadable ones with why, by name.
-fn newest_first(sealed: Vec<Sealed>) -> (Vec<(String, Manifest)>, Vec<(String, String)>) {
+fn newest_first(sealed: Vec<Sealed>) -> (Readable, Unreadable) {
     let (mut good, mut damaged) = (Vec::new(), Vec::new());
     for s in sealed {
         match s.manifest {
