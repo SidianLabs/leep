@@ -3959,7 +3959,7 @@ Decided in [ADR 0034](adr/0034-cli-exit-codes-and-json-errors.md).
 | Code | Meaning |
 |---|---|
 | 0 | Success. |
-| 1 | Generic failure: bad input, a refused operation (dirty working copy, existing tag, a land that needs review), authentication. Also "no" from `search` (no match), `review status` (not approved and not yet on the ref, whether or not a land there judges its reviews; with `--wait`, rejected or nobody can approve a path) and `checks ref` (the ref is red). |
+| 1 | Generic failure: bad input, a refused operation (dirty working copy, existing tag, a land that needs review), authentication. Also "no" from `search` (no match; `--json` exits 0 with an empty `matches`, ADR 0034), `review status` (not approved and not yet on the ref, whether or not a land there judges its reviews; with `--wait`, rejected or nobody can approve a path) and `checks ref` (the ref is red). |
 | 2 | The command line does not parse. |
 | 3 | The server or the network failed: unreachable, 5xx, a timeout, rate limited after retries. Running the command again may work. An HTTPS proxy that refuses to connect to the server's host (its `CONNECT` answered 403, 407 or any other non-200, as a sandbox's network allow-list does) is exit 1 instead, with a hint to allow the host: retrying does not help unless the proxy or its upstream was down. |
 | 4 | Not found: a revision, ref, branch, tag, file, stash or log entry; also `who --overlaps` with no live session of yours. |
