@@ -62,6 +62,29 @@ fn rename_in(dir: &Path, lines: &[(String, Hash)]) {
     std::fs::rename(&tmp, dir.join(TOMBSTONES)).unwrap();
 }
 
+/// Off Unix a file's stamp is its length and modification time, with no
+/// inode, as on main. A rewrite that drops a line and an append of one
+/// between two refreshes of a reader leave the length as it was, and on a
+/// clock that ticks coarsely (about 15 ms on Windows) the time too, so the
+/// reader takes the file as unchanged until it changes again. Nothing reads
+/// on there, so that is all a reader is not promised off Unix. The test
+/// gives each file it changed a time later than any before, so the rest
+/// still runs there.
+#[cfg(not(unix))]
+fn later_time(path: &Path, last: &mut Option<std::time::SystemTime>) {
+    let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let t = last.map_or(now, |l| now.max(l + std::time::Duration::from_secs(1)));
+    f.set_modified(t).unwrap();
+    *last = Some(t);
+}
+
+/// On Unix the inode and the read on from the end tell the changes apart.
+#[cfg(unix)]
+fn later_time(_: &Path, _: &mut Option<std::time::SystemTime>) {}
+
 fn lines_of(dir: &Path) -> Vec<(String, Hash)> {
     let text = std::fs::read(dir.join(TOMBSTONES)).unwrap_or_default();
     let mut out: Vec<(String, Hash)> = parse_tombstones(&text)
@@ -104,6 +127,7 @@ async fn reading_on_holds_what_a_whole_read_holds() {
         // is put back, as if the same pack were published again. Lines
         // naming them meanwhile come before readers list them again.
         let mut hidden: Vec<String> = Vec::new();
+        let mut last_time = None;
         let idx = |id: &str| dir.join(format!("{id}.idx"));
         let aside = |id: &str| dir.join(format!("{id}.idx-aside"));
         for step in 0..80 {
@@ -196,6 +220,8 @@ async fn reading_on_holds_what_a_whole_read_holds() {
                         let at = ends[rng.below(ends.len() as u64) as usize];
                         let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
                         f.set_len(at as u64).unwrap();
+                        drop(f);
+                        later_time(&path, &mut last_time);
                     }
                     for r in &readers {
                         assert_eq!(dead_of(r), whole(root), "seed {seed} step {step}: cut");
@@ -222,6 +248,12 @@ async fn reading_on_holds_what_a_whole_read_holds() {
                 }
                 _ => "nothing",
             };
+            if matches!(
+                did,
+                "append" | "torn append" | "rewrite dropping lines" | "rewrite adding lines"
+            ) {
+                later_time(&dir.join(TOMBSTONES), &mut last_time);
+            }
             for (i, r) in readers.iter().enumerate() {
                 if rng.chance(70) {
                     assert_eq!(
