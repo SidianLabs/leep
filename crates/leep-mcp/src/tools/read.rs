@@ -639,7 +639,9 @@ impl Server {
     }
 
     pub(super) fn blame(&self, args: Value) -> ToolResult {
-        let a: BlameArgs = parse_args(args)?;
+        let mut a: BlameArgs = parse_args(args)?;
+        // The header names the path as the server reads it.
+        a.path = leep_core::path::normalize(&a.path).into_owned();
         let id = self.resolve_rev(a.rev.as_deref())?;
         let blame = self
             .index_client(a.fresh.unwrap_or(false))

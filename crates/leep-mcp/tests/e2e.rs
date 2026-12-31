@@ -182,6 +182,18 @@ fn commit_land_and_read_back() {
         lines[1].starts_with(&second_id[..12]) && lines[1].ends_with(": TWO"),
         "{b}"
     );
+
+    // Blame takes the path forms the other path reads take, and answers as
+    // for the plain path; `..` stays refused.
+    let plain = text(&call(&s, "leep_blame", json!({ "path": "src/run.sh" })));
+    assert!(plain.starts_with("blame of src/run.sh at "), "{plain}");
+    for form in ["./src/run.sh", "src//run.sh", "/src/./run.sh/"] {
+        let b = text(&call(&s, "leep_blame", json!({ "path": form })));
+        assert_eq!(b, plain, "{form}");
+    }
+    let r = call(&s, "leep_blame", json!({ "path": "src/../a.txt" }));
+    assert_eq!(r["isError"], true);
+    assert!(text(&r).contains("relative component"), "{}", text(&r));
 }
 
 #[test]

@@ -2139,7 +2139,7 @@ async fn blame(
     permit: Option<Extension<read_limits::ReadPermit>>,
     Query(q): Query<PathQuery>,
 ) -> ApiResult<Response> {
-    let path = RepoPath::new(q.path)?;
+    let path = RepoPath::new(leep_core::path::normalize(&q.path))?;
     // The blame finishes past a timeout (ADR 0078) and keeps the class's
     // permit until it does, or until it waits for memory (ADR 0065).
     let hold = permit.map(|Extension(p)| {

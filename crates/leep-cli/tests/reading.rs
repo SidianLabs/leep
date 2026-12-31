@@ -1456,6 +1456,55 @@ fn a_path_typed_from_a_subdirectory_is_named_from_the_root() {
     }
 }
 
+/// `blame` and `cat` read a path from the repository's root too. Typed
+/// from a subdirectory, a path that finds nothing there but names a file
+/// from where the user is gets a hint naming the path to give; the command
+/// still fails and reads nothing else.
+#[test]
+fn blame_and_cat_from_a_subdirectory_name_the_path_from_the_root() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("sub/a.txt", "1\n", FileKind::Regular),
+            ("top.txt", "1\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    mock.data.lock().unwrap().blame_checks_paths = true;
+    let wc = init(&leep, &mock);
+    let sub = wc.path().join("sub");
+    let note = "from this directory, a.txt is sub/a.txt from the root: give it as `sub/a.txt`";
+    let leads = [
+        (
+            "blame",
+            "has it on the server, from the repository's root; ",
+        ),
+        ("cat", "the path is from the repository's root; "),
+    ];
+    for (cmd, lead) in leads {
+        let out = leep.run(&sub, &[cmd, "main", "a.txt"]);
+        assert_eq!(out.status.code(), Some(4), "{cmd}: {}", text(&out.stderr));
+        let err = text(&out.stderr);
+        assert!(err.contains(&format!("{lead}{note}")), "{cmd}: {err}");
+        assert!(out.stdout.is_empty(), "{cmd} read another file");
+        let out = leep.run(&sub, &[cmd, "main", "sub/a.txt"]);
+        assert!(out.status.success(), "{cmd}: {}", text(&out.stderr));
+        assert!(!text(&out.stderr).contains("from this directory"), "{cmd}");
+        // Nothing to name: a path that is not here either, or at the root.
+        for (cwd, path) in [(sub.as_path(), "nowhere.txt"), (wc.path(), "a.txt")] {
+            let out = leep.run(cwd, &[cmd, "main", path]);
+            assert_eq!(out.status.code(), Some(4), "{cmd} {path}");
+            assert!(
+                !text(&out.stderr).contains("from this directory"),
+                "{cmd} {path}: {}",
+                text(&out.stderr)
+            );
+        }
+    }
+}
+
 /// `log --path` of a path no changeset changed says so on stderr, which a
 /// misspelled path would otherwise not show; not with `--json`.
 #[test]
