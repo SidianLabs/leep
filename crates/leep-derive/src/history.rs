@@ -452,7 +452,8 @@ impl Repo {
     }
 
     /// Reject a decoded log cursor that no walk of this query could have
-    /// made: unknown changesets, or parts of another walk's state.
+    /// made: unknown changesets (queued or in a bound), or parts of another
+    /// walk's state.
     async fn check_resume(&self, resume: &LogResume, follow: bool) -> Result<()> {
         let bad = |why: &str| Error::Invalid(format!("bad cursor: {why}"));
         let LogResume::Frontier { entries, indexed } = resume else {
@@ -471,10 +472,15 @@ impl Repo {
             if e.bound.is_some() && !indexed {
                 return Err(bad("bound outside the indexed walk"));
             }
-            match self.generation(e.id).await {
-                Ok(_) => {}
-                Err(Error::NotFound(_)) => return Err(bad("it names an unknown changeset")),
-                Err(e) => return Err(e),
+            // A bound's stop and first parent are read as the walk goes on;
+            // unknown, they would end it later with a 404 or not at all.
+            let bound = e.bound.iter().flat_map(|&(_, stop, first)| [stop, first]);
+            for id in std::iter::once(e.id).chain(bound) {
+                match self.generation(id).await {
+                    Ok(_) => {}
+                    Err(Error::NotFound(_)) => return Err(bad("it names an unknown changeset")),
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(())
