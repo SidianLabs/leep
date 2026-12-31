@@ -171,7 +171,8 @@ pub struct Args {
     #[arg(long, default_value = "120s", value_parser = dur)]
     pub stall_timeout: Duration,
 
-    /// Fail when the client-side p99 of land requests exceeds this.
+    /// Fail when the client-side p99 of land requests, whatever their
+    /// answer, or of `leep land` runs exceeds this.
     #[arg(long, default_value = "5s", value_parser = dur)]
     pub max_land_p99: Duration,
     /// Fail when the server's RSS grows faster than this (MiB per hour,

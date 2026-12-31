@@ -2364,10 +2364,27 @@ leep-server upgrade-index --yes --drop-retired --old-servers-stopped   # then dr
 - Retired kinds are dropped only with `--drop-retired`, which requires
   `--old-servers-stopped`: servers of the previous version read them, so
   drop only once none is left. The drop is `repair drop`'s walk (ADR 0052),
-  after the current kinds are complete. `--drop-first` drops before deriving,
-  for a disk that cannot hold both (path queries then wait for derivation
-  until the run has caught up), and with `--vacuum` runs `VACUUM (ANALYZE)
-  derived` so Postgres reuses the freed space for the new rows.
+  after the current kinds are complete. A retired path-history kind
+  (`history-tree-v1` to `-v3`) is dropped only once `history-tree-v4` has a
+  row for every changeset reachable when the run started, looked up one by
+  one, since rows of changesets no ref reaches make a total look complete.
+  The lookup reads keys only and takes no lease, so a complete store is
+  dropped beside a running server. Only a gap needs that kind's index lease:
+  the run then takes it and fills the gap, children first. If a server holds
+  the lease, the run derives nothing beside it, keeps the retired kind,
+  names the holder and what to do (stop it, or switch it to `--indexing
+  off`, and run again), and goes on with the rest. A kind still short is
+  reported as `history-tree-v4 has no row for N of the M reachable
+  changesets` with `kept <kind>: it waits for history-tree-v4` (`short`,
+  `held` and `not_derived` in `--json`), and the run exits 1. Lands made
+  while it runs are not waited for: the servers derive those, so a busy
+  store does not keep it from finishing. The other retired kinds are caches
+  rebuilt on demand and wait for nothing. `--drop-first` drops before
+  deriving, for a disk that cannot hold both (path queries then wait for
+  derivation until the run has caught up); it looks `history-tree-v4` up
+  afterwards in the same way, fills what is missing or reports it and exits
+  1, and with `--vacuum` runs `VACUUM (ANALYZE) derived` so Postgres reuses
+  the freed space for the new rows.
 - It never runs `VACUUM FULL`, which locks the table: it prints the command
   for the backend. `--vacuum` runs the plain, non-blocking `VACUUM (ANALYZE)
   derived` on Postgres after a drop.
@@ -2389,7 +2406,14 @@ could credit lines to a merged branch's changesets that never had them. It
 needs no warming: blames are cached when asked for, so the first blame of
 each file after the upgrade computes it again, and `repair drop --kind blame`
 and `--kind blame-v2` (or `upgrade-index --drop-retired`) delete the old rows
-once no old server runs. The warmer derives the new
+once no old server runs. A server that ran a build of main from 29 December
+2026 until blame went on past versions that are not UTF-8 (ADR 0065,
+amended 2026-12-31) may hold `blame-v3` rows with the old credits for a
+merge's side or a rename's source above such a version: run
+`leep-server repair drop --kind blame-v3` once, after no older server runs;
+blames are cached again when asked for.
+
+The warmer derives the new
 index in the background after the new servers start; on a long history,
 rederive first if path queries must not wait for it:
 
@@ -3515,7 +3539,7 @@ leep-server gc --dry-run                     # what would be condemned; writes n
 leep-server gc                               # condemn, wait --fence, collect
 leep-server gc condemn                       # phase one only
 leep-server gc collect --fence 15m           # phase two only
-leep-server gc --full                        # walk all of history, not only what is new
+leep-server gc --full --backups /backups/leep   # walk all of history; needs --backups DIR or --backup-fence
 ```
 
 How it works: **condemn** marks every unreferenced blob older than `--grace`
@@ -3642,8 +3666,10 @@ sooner, run the collect by hand.
   it can send requests until its next renewal, at most 10 s. Don't suspend or
   snapshot a host while gc runs on it.
 
-Run one GC at a time. A cron job such as `17 3 * * *  leep-env leep-server gc`
-works, in the server user's crontab (see [Packing blobs](#packing-blobs) for
+Run one GC at a time. A cron job such as
+`17 3 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc leep-env leep-server gc`
+works (the `leep-cron` wrapper writes the success time `LeepGcStale` reads,
+[Cron wrappers](RUNBOOKS.md#cron-wrappers)), in the server user's crontab (see [Packing blobs](#packing-blobs) for
 the whole crontab and
 [DEPLOY.md](DEPLOY.md#subcommands-and-a-first-client) for `leep-env`); to
 avoid a long-lived process use `17 3 * * *  leep-env leep-server gc condemn`
@@ -3747,12 +3773,31 @@ leep-server gc --unreachable --collect-only \
 ```cron
 # `sudo crontab -u leep -e`
 PATH=/usr/local/bin:/usr/bin:/bin
-13 2 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc_unreachable leep-env leep-server gc --unreachable --condemn-only
-43 2 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc_unreachable leep-env leep-server gc --unreachable --collect-only --metrics-file /var/lib/node_exporter/textfile/leep_gc_sweep.prom
+13 2 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc_unreachable_condemn leep-env leep-server gc --unreachable --condemn-only
+43 2 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc_unreachable_collect leep-env leep-server gc --unreachable --collect-only --metrics-file /var/lib/node_exporter/textfile/leep_gc_sweep.prom
 ```
 
-The sweep's metrics file must not be `leep_gc_unreachable.prom`: the wrapper
-writes that one, with when the job last ran and succeeded.
+Each job has its own wrapper name, so each has its own file
+(`leep_gc_unreachable_condemn.prom`, `leep_gc_unreachable_collect.prom`)
+with when it last ran and succeeded and its exit code.
+[LeepUnreachableGcStale](RUNBOOKS.md#leepunreachablegcstale) reads both,
+each on its own: under one name, a condemn that succeeds every night refreshed
+the last success that a collect failing every night left alone. The sweep's
+metrics file must not be one of the wrapper's files.
+
+**A crontab that runs both jobs as `gc_unreachable`**, as these lines did
+before, is not protected from that masking until it is changed: a condemn
+that succeeds keeps the shared name fresh. Change it to the lines above,
+then, once the new collect has succeeded (its
+`leep_gc_unreachable_collect_last_success_timestamp_seconds` line is in
+`leep_gc_unreachable_collect.prom`), delete the old file from the wrapper's
+text-file directory (`LEEP_TEXTFILE_DIR`, by default
+`/var/lib/node_exporter/textfile`):
+`rm /var/lib/node_exporter/textfile/leep_gc_unreachable.prom`. The rule falls
+back to the old name only where the collect's series is missing, so the
+old file left on disk hides nothing while the collect writes its own, but
+it would answer for the collect if that file went missing, and its exit
+code would stay reported.
 
 Defaults: `--changeset-grace 7d`, `--fence 15m`, `--batch 500`,
 `--rate 500` (changesets deleted a second), `--max-delete 100000` (the rest
@@ -4178,7 +4223,7 @@ GC deletes and how much the pack bytes grow between full runs. Run both after
 # `sudo crontab -u leep -e`
 PATH=/usr/local/bin:/usr/bin:/bin
 # 03:17 daily: collect garbage; 04:37 daily: incremental repack; Sunday 05:07: full repack
-17 3 * * *  leep-env leep-server gc
+17 3 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc leep-env leep-server gc
 37 4 * * *  leep-env leep-server repack
 7 5 * * 0   leep-env leep-server repack --full
 ```
@@ -4731,7 +4776,7 @@ PATH=/usr/local/bin:/usr/bin:/bin
 ### Restoring
 
 ```sh
-leep-server restore --from /backups/leep                     # the newest sealed snapshot
+leep-server restore --from /backups/leep                     # the newest sealed snapshot, by its manifest's time
 leep-server restore --from /backups/leep --snapshot 20261016T021000Z
 leep-server restore --from /backups/leep --blobs-from s3://my-backups?region=us-east-1
 ```
@@ -4780,12 +4825,15 @@ Refusals, which are the point:
 
 | Message | Meaning | What to do |
 |---|---|---|
-| `destination metadata store is not empty` | The target database has data | Restore into a fresh database; `--force` deletes what is there, in the same transaction, only after you have stopped every server that uses it |
+| `destination metadata store is not empty` | The target database has data; it is found out without migrating it or creating a schema, so a database of an older version is not migrated (an SQLite file in WAL mode may still get its side files or a checkpoint from being opened) | Restore into a fresh database; `--force` deletes what is there, in the same transaction, only after you have stopped every server that uses it |
 | `destination blob store is not empty` | Blobs already there | `--resume` continues an interrupted restore (metadata must still be empty); `--force` allows it anyway |
 | `newer than this server (vN)` | The backup's schema is newer than this binary | Restore with the newer `leep-server` (ADR 0023); never edit the backup |
 | `does not match its manifest` | `meta.db` was damaged or replaced | Use another snapshot |
 | `closure check failed` / `was skipped` | The backup was sealed with problems, or without a check, and no `backup-verify` of it against these blobs passed since | Run `backup-verify` with the same `--from`, `--snapshot` and `--blobs-from`, then restore again; use another snapshot; or `--accept-failed-check` after reading the problems |
 | `manifest format N` | Written by a newer Leep | Use a newer `leep-server` |
+| `snapshot manifest(s) that cannot be read` | A sealed snapshot's `manifest.json` is damaged, so which snapshot is newest is not known; the newest readable one is named | Pass `--snapshot` with the one to restore, after looking at the damaged one |
+| `holds no blobs` | The blob source (the pool, or `--blobs-from`) is empty or does not exist, but the backup copied blobs; nothing was restored | Pass `--blobs-from` with the store that holds the blobs |
+| `fewer than the N it held` | The pool lists fewer objects than it held when the snapshot was taken; it keeps every object it was given (packs may be pruned, their objects are kept in other packs), so objects were lost from it | Restore with `--blobs-from` from another copy; or `--accept-failed-check` to load the metadata anyway, and read the check that follows |
 
 An older schema is not a refusal: it is migrated on a scratch copy and loaded
 (ADR 0023), so a backup from before an upgrade restores into the new version.
@@ -5132,8 +5180,8 @@ history's depth.
 | `--no-policy` | off | No tokens, signatures or review (then limits apply per address) |
 | `--check-interval`, `--sample-interval` | 20s, 10s | Invariant rounds; metric and resource samples |
 | `--stall-timeout` | 120s | An agent with no progress for this long is a deadlock |
-| `--max-land-p99` | 5s | Client-side p99 of land requests |
-| `--max-rss-slope-mib-h`, `--rss-min-window-secs` | not judged, 300 | The RSS slope over the second half is reported; it fails the run only when this is set. The window is also the shortest the held-memory bound is judged over |
+| `--max-land-p99` | 5s | Client-side p99 of land requests, whatever their answer (a 409 or 503 waited for counts), and on its own row of `leep land` runs, the lands of a CLI soak. Each run is timed from its own start, so the harness's pauses between runs are not in it; the command's own resends are, as a user waits for them: a land the server did not admit is sent again after its `Retry-After` (see [Land admission](#land-admission)). The server the soak starts refuses a land only when it would wait in its queue longer than `--land-queue-seconds` (15 s by default), already over this limit, so the one limit fits both rows. Requests and runs that overlapped a restart, or the 3 s after one, are left out and counted in the row's note; a row whose agents ran but have nothing left to judge says "not judged" |
+| `--max-rss-slope-mib-h`, `--rss-min-window-secs` | not judged, 300 | The RSS slope over the second half is reported; it fails the run only when this is set. Set but not judged (restarts, too short a window), it is a warning. The window is also the shortest the held-memory bound is judged over |
 | `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges (what they held at the start, and no more than `--max-index-kib-per-land` for each land since), what the batch frame cache and the pack indexes hold by their gauges (`leep_batch_frame_cache_bytes`, `leep_blob_pack_index_bytes`), plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim waits for (a pace, not a bound: fragmentation can hold more). Judged on a sample from the last three sample intervals of the run; not judged against a server without the cache limit gauges, and the summary says so |
 | `--max-held-kib-per-land` | 24 | Leak bound on what the server holds outside its bounded caches (`leep_malloc_bytes{state="used"}` less the derive, blob and pack caches), per acknowledged land over the second half. Per land because indexes of history grow with it. Not judged without the malloc gauge (Linux with glibc only), and the summary says "NOT JUDGED" with the reason |
 | `--max-held-mib-h`, `--held-slope-min-window-secs` | 160, 1800 | The same memory's growth per hour over the second half, judged when that half is at least 30 minutes long, as an hour-long run's is. Hour-long runs at 50 agents read 110 to 130 MiB/h |

@@ -287,8 +287,9 @@ fn print_collect(r: &SweepCollectReport) {
 /// The run's numbers as a Prometheus textfile (node_exporter's textfile
 /// collector), written atomically. Values are of the last run: the sweep
 /// is a cron job, not a server, so it has no counters of its own. When it
-/// last ran is the cron wrapper's to say (`leep_gc_unreachable_last_*`,
-/// docs/RUNBOOKS.md): one metric in two files is an error to node_exporter.
+/// last ran is the cron wrapper's to say (`leep_gc_unreachable_condemn_last_*`
+/// and `leep_gc_unreachable_collect_last_*`, docs/RUNBOOKS.md): one metric in
+/// two files is an error to node_exporter.
 fn write_metrics(
     path: &std::path::Path,
     condemned: Option<&SweepCondemnReport>,

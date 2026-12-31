@@ -72,7 +72,11 @@ struct Row {
     p99_ms: f64,
     create_p99_ms: f64,
     retried_409: u64,
-    cas_losses: f64,
+    /// `--metrics` named servers and a page of theirs could not be read, so
+    /// the counts from the pages are unknown (null). A count that is null
+    /// while this is false was not on the pages.
+    metrics_unread: bool,
+    cas_losses: Option<f64>,
     batch_mean: Option<f64>,
     stalled_agents: usize,
     /// `leep_meta_statements_total` per land answered inside the window,
@@ -287,16 +291,21 @@ fn metric_labeled(page: &str, name: &str, label: &str) -> f64 {
         .sum()
 }
 
-/// Every server's metrics page, concatenated so `metric` sums across them.
-async fn scrape(client: &Client, metrics: &[String]) -> String {
+/// Every server's metrics page, concatenated so `metric` sums across them;
+/// `None` if one could not be read or none was named, since a missing page
+/// counted as zeros would make the window's deltas wrong.
+async fn scrape(client: &Client, metrics: &[String]) -> Option<String> {
+    if metrics.is_empty() {
+        return None;
+    }
     let mut all = String::new();
     for m in metrics {
-        if let Ok(r) = client.get(format!("{m}/metrics")).send().await {
-            all.push_str(&r.text().await.unwrap_or_default());
-            all.push('\n');
-        }
+        let r = client.get(format!("{m}/metrics")).send().await.ok()?;
+        let r = r.error_for_status().ok()?;
+        all.push_str(&r.text().await.ok()?);
+        all.push('\n');
     }
-    all
+    Some(all)
 }
 
 fn pct(sorted: &[u64], p: f64) -> f64 {
@@ -439,7 +448,9 @@ async fn main() -> Result<()> {
         for t in tasks {
             t.await??;
         }
-        let d = |name: &str| metric(&after, name) - metric(&before, name);
+        let pages = before.as_deref().zip(after.as_deref());
+        let d = |name: &str| pages.map(|(b, a)| metric(a, name) - metric(b, name));
+        let shown = |v: Option<f64>| v.map_or("-".to_string(), |v| v.to_string());
         let mut t = totals.lock().unwrap();
         t.latencies_us.sort_unstable();
         t.put_us.sort_unstable();
@@ -447,8 +458,8 @@ async fn main() -> Result<()> {
         let lands = t.lands;
         t.per_server.resize(servers.len(), 0);
         let stalled = n - t.progressed.len();
-        let waits = d("leep_land_lock_wait_seconds_count");
-        let batches = d("leep_land_batch_size_count");
+        let waits = d("leep_land_lock_wait_seconds_count").unwrap_or(0.0);
+        let batches = d("leep_land_batch_size_count").unwrap_or(0.0);
         println!(
             "| {} | {n} | {lands} | {:.1} | {:.1} | {:.1} | {:.1} | {:.0} | {:.1} / {:.1} | {:.1} / {:.1} | {} | {} | {} | {} | {} | {} | {} | {stalled} |",
             servers.len(),
@@ -463,20 +474,15 @@ async fn main() -> Result<()> {
             pct(&t.create_us, 0.99),
             t.rebased,
             t.retried_409,
-            d("leep_land_cas_losses_total"),
+            shown(d("leep_land_cas_losses_total")),
             t.attempts_above_one,
-            if waits > 0.0 {
-                format!(
-                    "{:.1}",
-                    1000.0 * d("leep_land_lock_wait_seconds_sum") / waits
-                )
-            } else {
-                "-".into()
+            match d("leep_land_lock_wait_seconds_sum") {
+                Some(sum) if waits > 0.0 => format!("{:.1}", 1000.0 * sum / waits),
+                _ => "-".into(),
             },
-            if batches > 0.0 {
-                format!("{:.2}", d("leep_land_batch_size_sum") / batches)
-            } else {
-                "-".into()
+            match d("leep_land_batch_size_sum") {
+                Some(sum) if batches > 0.0 => format!("{:.2}", sum / batches),
+                _ => "-".into(),
             },
             t.per_server
                 .iter()
@@ -489,8 +495,9 @@ async fn main() -> Result<()> {
                 Some(l) => metric_labeled(page, "leep_meta_statements_total", l),
                 None => metric(page, "leep_meta_statements_total"),
             };
-            (metric(&after, "leep_meta_statements_total") > 0.0 && lands > 0)
-                .then(|| (read(&after) - read(&before)) / lands as f64)
+            let (before, after) = pages?;
+            (metric(after, "leep_meta_statements_total") > 0.0 && lands > 0)
+                .then(|| (read(after) - read(before)) / lands as f64)
         };
         rows.push(Row {
             servers: servers.len(),
@@ -501,8 +508,11 @@ async fn main() -> Result<()> {
             p99_ms: pct(&t.latencies_us, 0.99),
             create_p99_ms: pct(&t.create_us, 0.99),
             retried_409: t.retried_409,
+            metrics_unread: !args.metrics.is_empty() && pages.is_none(),
             cas_losses: d("leep_land_cas_losses_total"),
-            batch_mean: (batches > 0.0).then(|| d("leep_land_batch_size_sum") / batches),
+            batch_mean: d("leep_land_batch_size_sum")
+                .filter(|_| batches > 0.0)
+                .map(|sum| sum / batches),
             stalled_agents: stalled,
             statements_per_land: statements(None),
             land_pool_statements_per_land: statements(Some("pool=\"land\"")),
@@ -512,4 +522,19 @@ async fn main() -> Result<()> {
         std::fs::write(p, serde_json::to_vec_pretty(&rows)?)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A metrics page that cannot be read, or none to read, makes the
+    /// scrape `None`, so the counts are unknown rather than zero.
+    #[tokio::test]
+    async fn a_failed_scrape_is_none_not_an_empty_page() {
+        let client = Client::new();
+        assert_eq!(scrape(&client, &[]).await, None);
+        let dead = vec!["http://127.0.0.1:9".to_string()];
+        assert_eq!(scrape(&client, &dead).await, None);
+    }
 }

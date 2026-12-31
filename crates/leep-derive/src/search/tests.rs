@@ -200,6 +200,29 @@ async fn path_prefix_and_glob_restrict_the_search() {
     );
     assert!(paths(r.search(c, &with("sr", None)).await.unwrap()).is_empty());
     assert!(paths(r.search(c, &with("nope/x", None)).await.unwrap()).is_empty());
+    // Empty and `.` components name nothing more; `..` finds nothing.
+    for path in ["./src", "src//", "/./src/.", ".//src"] {
+        assert_eq!(
+            paths(r.search(c, &with(path, None)).await.unwrap()),
+            ["src/a.rs", "src/c.md", "src/deep/b.rs"],
+            "{path}"
+        );
+    }
+    for path in ["src//deep", "src/./deep/", "./src//deep/b.rs"] {
+        assert_eq!(
+            paths(r.search(c, &with(path, None)).await.unwrap()),
+            ["src/deep/b.rs"],
+            "{path}"
+        );
+    }
+    assert_eq!(
+        paths(r.search(c, &with(".", None)).await.unwrap()).len(),
+        5,
+        "the root"
+    );
+    for path in ["..", "src/..", "src/../e.rs"] {
+        assert!(paths(r.search(c, &with(path, None)).await.unwrap()).is_empty());
+    }
     assert_eq!(
         paths(r.search(c, &with("", Some("**/*.rs"))).await.unwrap()),
         ["docs/d.rs", "e.rs", "src/a.rs", "src/deep/b.rs"]

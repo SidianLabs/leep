@@ -182,6 +182,26 @@ fn commit_land_and_read_back() {
         lines[1].starts_with(&second_id[..12]) && lines[1].ends_with(": TWO"),
         "{b}"
     );
+
+    // Blame takes the path forms the other path reads take, and answers as
+    // for the plain path; `..` stays refused.
+    let plain = text(&call(&s, "leep_blame", json!({ "path": "src/run.sh" })));
+    assert!(plain.starts_with("blame of src/run.sh at "), "{plain}");
+    for form in ["./src/run.sh", "src//run.sh", "/src/./run.sh/"] {
+        let b = text(&call(&s, "leep_blame", json!({ "path": form })));
+        assert_eq!(b, plain, "{form}");
+    }
+    let r = call(&s, "leep_blame", json!({ "path": "src/../a.txt" }));
+    assert_eq!(r["isError"], true);
+    assert!(text(&r).contains("relative component"), "{}", text(&r));
+    let plain = text(&call(&s, "leep_read_file", json!({ "path": "src/run.sh" })));
+    for form in ["./src/run.sh", "src//run.sh", "/src/./run.sh/"] {
+        let r = text(&call(&s, "leep_read_file", json!({ "path": form })));
+        assert_eq!(r, plain, "{form}");
+    }
+    let r = call(&s, "leep_read_file", json!({ "path": "src/../a.txt" }));
+    assert_eq!(r["isError"], true);
+    assert!(text(&r).contains("relative component"), "{}", text(&r));
 }
 
 #[test]
@@ -1491,7 +1511,7 @@ fn landing_onto_a_missing_ref_needs_create_ref() {
     // Asked for, the ref is created.
     let r = commit(
         &s,
-        json!({ "message": "topic", "target_ref": "topic", "create_ref": true,
+        json!({ "message": "topic", "target_ref": "topic", "create_ref": true, "base": "main",
                 "changes": [{ "path": "b.txt", "content": "b\n" }] }),
     );
     let landed = data(&r)["landed"].as_str().unwrap().to_string();
@@ -1664,6 +1684,7 @@ fn request_id_of_a_failed_land_does_not_swallow_new_changes() {
             "changes": [{ "path": "a.txt", "content": "old\n" }],
             "request_id": "step-2",
             "target_ref": "review/y",
+            "base": "main",
         }),
     );
     assert_eq!(r["isError"], true);
@@ -1674,6 +1695,7 @@ fn request_id_of_a_failed_land_does_not_swallow_new_changes() {
             "changes": [{ "path": "a.txt", "content": "new\n" }],
             "request_id": "step-2",
             "target_ref": "review/y",
+            "base": "main",
             "create_ref": true,
         }),
     ));
@@ -1906,6 +1928,7 @@ fn request_id_lands_once_across_mcp_restarts() {
             "request_id": "req-restart",
             "target_ref": "side",
             "create_ref": true,
+            "base": "main",
         }),
     ));
     assert_eq!(elsewhere["status"], "landed");
@@ -2228,7 +2251,7 @@ fn reflog_lists_moves_with_land_ids_and_pages() {
     data(&commit(
         &s,
         json!({ "message": "side", "changes": [{ "path": "b.txt", "content": "b\n" }],
-                "target_ref": "side", "create_ref": true }),
+                "target_ref": "side", "create_ref": true, "base": "main" }),
     ));
 
     let log = data(&call(&s, "leep_reflog", json!({})));
@@ -4053,7 +4076,7 @@ fn preflight_lands_a_stopped_changeset_on_its_own_ref() {
     let r = commit(
         &a,
         json!({ "message": "branch", "changes": [{ "path": "f.rs", "content": "f\n" }],
-                "target_ref": "feature", "create_ref": true }),
+                "target_ref": "feature", "create_ref": true, "base": "main" }),
     );
     assert_eq!(r["isError"], false, "{r}");
     let r = call(
@@ -4386,7 +4409,7 @@ fn notes_anchor_where_the_agent_last_landed() {
     );
     let r = commit(
         &s,
-        json!({ "message": "new", "target_ref": "review/w8", "create_ref": true,
+        json!({ "message": "new", "target_ref": "review/w8", "create_ref": true, "base": "main",
                 "changes": [{ "path": "src/only_here.rs", "content": "x\n" }] }),
     );
     let landed = data(&r)["landed"].as_str().unwrap().to_string();
@@ -4501,7 +4524,7 @@ fn review_requests_and_notes_reach_their_reader() {
 
     let topic = data(&commit(
         &b,
-        json!({ "message": "topic", "target_ref": "topic", "create_ref": true,
+        json!({ "message": "topic", "target_ref": "topic", "create_ref": true, "base": "main",
                 "changes": [{ "path": "src/y.rs", "content": "y\n" }] }),
     ));
     let rev = topic["landed"].as_str().unwrap().to_string();
@@ -5489,4 +5512,245 @@ fn a_refused_merge_is_told_a_way_that_keeps_both_parents() {
         parents.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
         [ours, theirs]
     );
+}
+
+/// A commit onto a ref that does not exist, without `base`, in a repository
+/// that has `main`, is refused before anything is stored: it would start a
+/// history holding only the listed files. The refusal names main's head.
+#[test]
+fn a_new_ref_without_base_is_refused_when_main_exists() {
+    let s = Server::new(config(&start_server()));
+    let seed = data(&commit(
+        &s,
+        json!({ "message": "seed", "changes": [
+            { "path": "a.txt", "content": "a\n" }, { "path": "b.txt", "content": "b\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = commit(
+        &s,
+        json!({ "message": "edit", "target_ref": "review/x", "create_ref": true,
+                "changes": [{ "path": "a.txt", "content": "A\n" }] }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    let t = text(&r);
+    for want in [
+        "nothing was stored or landed: ref `review/x` does not exist yet and no `base` was given"
+            .to_string(),
+        format!("Read the files at {seed} (the head of `main`)"),
+        format!("call again with base \"{seed}\" and create_ref: true"),
+    ] {
+        assert!(t.contains(&want), "{want:?} in {t}");
+    }
+    let refs = data(&call(&s, "leep_refs", json!({})));
+    assert!(refs["refs"].get("review/x").is_none(), "{refs}");
+    // Without create_ref the name may be a typo: that comes first.
+    let r = commit(
+        &s,
+        json!({ "message": "edit", "target_ref": "reveiw/x",
+                "changes": [{ "path": "a.txt", "content": "A\n" }] }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    assert!(
+        text(&r).contains(
+            "nothing was stored or landed: ref `reveiw/x` does not exist. Check the name with \
+             leep_refs. To create it: Read the files at"
+        ),
+        "{}",
+        text(&r)
+    );
+
+    // With the base it names, the ref holds the whole tree.
+    let r = commit(
+        &s,
+        json!({ "message": "edit", "target_ref": "review/x", "create_ref": true, "base": seed,
+                "changes": [{ "path": "a.txt", "content": "A\n" }] }),
+    );
+    assert_eq!(data(&r)["status"], "landed");
+    let b = call(
+        &s,
+        "leep_read_file",
+        json!({ "rev": "review/x", "path": "b.txt" }),
+    );
+    assert_eq!(b["isError"], false, "{}", text(&b));
+    assert!(text(&b).contains('b'), "{}", text(&b));
+}
+
+/// An agent whose session recorded a base (task_start on a ref not made
+/// yet) is pointed at that base, the version it read, even after main moved.
+#[test]
+fn a_new_ref_without_base_names_the_sessions_base() {
+    let tokens = json!({ "tokens": [
+        { "name": "ana", "role": "write", "hash": auth::hash_token("ana-t") }] });
+    let url = serve(leep_server::router_with_auth(
+        common::repo(),
+        leep_server::DEFAULT_MAX_BODY_BYTES,
+        Some(Auth::parse(&tokens.to_string()).unwrap()),
+    ));
+    let mut c = config(&url);
+    c.token = Some("ana-t".into());
+    c.agent_session = Some("s-ana".into());
+    let s = Server::new(c);
+    let first = data(&commit(
+        &s,
+        json!({ "message": "seed", "changes": [{ "path": "a.txt", "content": "a\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = call(
+        &s,
+        "leep_task_start",
+        json!({ "task": "docs: say more", "ref": "review/docs" }),
+    );
+    assert_eq!(r["isError"], false, "{}", text(&r));
+    let moved = data(&commit(
+        &s,
+        json!({ "message": "more", "base": first,
+                "changes": [{ "path": "b.txt", "content": "b\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(moved, first);
+    let r = commit(
+        &s,
+        json!({ "message": "docs", "target_ref": "review/docs", "create_ref": true,
+                "changes": [{ "path": "a.txt", "content": "A\n" }] }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    let t = text(&r);
+    assert!(
+        t.contains(&format!(
+            "Read the files at {first} (the base your session recorded)"
+        )),
+        "{t}"
+    );
+    assert!(!t.contains(&moved), "{t}");
+}
+
+/// In an empty repository a new ref may start without a base, as an import
+/// into `main` does.
+#[test]
+fn a_new_ref_in_an_empty_repository_needs_no_base() {
+    let s = Server::new(config(&start_server()));
+    let r = commit(
+        &s,
+        json!({ "message": "import", "target_ref": "topic", "create_ref": true,
+                "changes": [{ "path": "a.txt", "content": "a\n" }] }),
+    );
+    assert_eq!(data(&r)["status"], "landed");
+}
+
+/// A changeset without a parent that is already stored (an older version
+/// made such roots) does not create a ref through `changeset` once the
+/// repository has history: the ref would hold only its files.
+#[test]
+fn a_stored_root_does_not_create_a_ref_through_changeset() {
+    let s = Server::new(config(&start_server()));
+    let root = data(&commit(
+        &s,
+        json!({ "message": "topic", "target_ref": "topic", "create_ref": true,
+                "changes": [{ "path": "t.txt", "content": "t\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let main = data(&commit(
+        &s,
+        json!({ "message": "main", "create_ref": true,
+                "changes": [{ "path": "a.txt", "content": "a\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = commit(
+        &s,
+        json!({ "changeset": root, "target_ref": "review/r", "create_ref": true }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    let t = text(&r);
+    for want in [
+        format!("this call landed nothing. Changeset {root} has no parent, so it has no history in common with this repository, and landing it would create `review/r` holding only its own files"),
+        format!("read the files at {main} (the head of `main`)"),
+    ] {
+        assert!(t.contains(&want), "{want:?} in {t}");
+    }
+    let refs = data(&call(&s, "leep_refs", json!({})));
+    assert!(refs["refs"].get("review/r").is_none(), "{refs}");
+}
+
+/// A repository with history on other refs and no `main` is not empty: a
+/// new ref without a base is refused, naming no head, and so is a stored
+/// root onto a new ref. The first land onto `main` stays free (with
+/// create_ref, as other refs exist).
+#[test]
+fn refs_without_main_are_not_an_empty_repository() {
+    let s = Server::new(config(&start_server()));
+    let root = data(&commit(
+        &s,
+        json!({ "message": "topic", "target_ref": "topic", "create_ref": true,
+                "changes": [{ "path": "t.txt", "content": "t\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = commit(
+        &s,
+        json!({ "message": "x", "target_ref": "review/x", "create_ref": true,
+                "changes": [{ "path": "x.txt", "content": "x\n" }] }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    let t = text(&r);
+    assert!(
+        t.contains("The repository has refs but no `main`: leep_refs lists them."),
+        "{t}"
+    );
+    assert!(!t.contains(&root), "{t}");
+    let r = commit(
+        &s,
+        json!({ "changeset": root, "target_ref": "review/q", "create_ref": true }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    assert!(text(&r).contains("leep_refs lists them"), "{}", text(&r));
+    let r = commit(
+        &s,
+        json!({ "message": "main", "create_ref": true,
+                "changes": [{ "path": "a.txt", "content": "a\n" }] }),
+    );
+    assert_eq!(data(&r)["status"], "landed");
+}
+
+/// A root refused for review, made while the repository was empty, is
+/// checked again when the same request comes back: by then `main` exists,
+/// so the repeat does not create the ref holding only the root's files,
+/// even once approved, and says that this call landed nothing.
+#[test]
+fn a_repeated_request_refused_for_review_does_not_create_a_ref_from_a_root() {
+    let (agent, approve, _) = reviewed(r#"{"refs":["review/x"]}"#);
+    let args = json!({ "message": "alone", "target_ref": "review/x", "create_ref": true,
+                       "request_id": "r1",
+                       "changes": [{ "path": "x.txt", "content": "x\n" }] });
+    let root = refused_for_review(&commit(&agent, args.clone()));
+    approve(&root);
+    let r = commit(
+        &agent,
+        json!({ "message": "main", "create_ref": true,
+                "changes": [{ "path": "a.txt", "content": "a\n" }] }),
+    );
+    assert_eq!(data(&r)["status"], "landed", "{}", text(&r));
+    let r = commit(&agent, args);
+    let t = text(&r);
+    assert_eq!(r["isError"], true, "{t}");
+    assert!(
+        t.contains(&format!(
+            "this call landed nothing. Changeset {root} has no parent, so it has no history in \
+             common with this repository, and landing it would create `review/x` holding only \
+             its own files."
+        )),
+        "{t}"
+    );
+    let refs = data(&call(&agent, "leep_refs", json!({})));
+    assert!(refs["refs"].get("review/x").is_none(), "{refs}");
 }

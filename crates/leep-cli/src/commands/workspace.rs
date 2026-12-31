@@ -416,6 +416,10 @@ struct Added {
     /// Other working copies of the same clone already on the branch.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     others_on_ref: Vec<PathBuf>,
+    /// The ref the new branch is stacked on: it started at the base of
+    /// this working copy, which is on that ref, not on `main`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stacked_on: Option<String>,
 }
 
 fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
@@ -667,6 +671,16 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
         ));
     }
     let base = new_base(&root, head);
+    let stacked = created
+        .then(|| {
+            super::branch::stacked_on(
+                &ctx.client,
+                &src.config.target_ref,
+                &target_ref,
+                args.at.is_some(),
+            )
+        })
+        .flatten();
     let sharing = if created {
         Vec::new()
     } else {
@@ -687,6 +701,7 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
             config_token_not_copied: src.config.token.is_some(),
             warnings,
             others_on_ref: sharing,
+            stacked_on: stacked,
         })?;
         return Ok(0);
     }
@@ -708,6 +723,16 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
             root.display()
         ),
     }
+    if let Some(on) = &stacked {
+        let how = format!(
+            "`leep workspace remove {}`, `leep branch -d {}`, then `leep workspace add -c {} --at {}`",
+            shell_dir(&root),
+            super::log_lines::shell_word(&target_ref),
+            super::log_lines::shell_word(&target_ref),
+            super::clone::DEFAULT_REF
+        );
+        eprintln!("{}", super::branch::stacked_note(on, &target_ref, &how));
+    }
     if private {
         outln!("It is private, as this checkout is (`leep private`).");
     }
@@ -728,16 +753,23 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
 /// The command to run next, as one line a POSIX shell runs as printed:
 /// declare the session the folder's key names.
 fn next_step(root: &Path) -> String {
+    format!(
+        "Next: cd {} && leep session start -t \"what you will do there\"",
+        shell_dir(root)
+    )
+}
+
+/// `root` as a shell word to paste.
+fn shell_dir(root: &Path) -> String {
     let p = root.display().to_string();
     let safe = p
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '\\'));
-    let dir = if safe {
+    if safe {
         p
     } else {
         format!("'{}'", p.replace('\'', r"'\''"))
-    };
-    format!("Next: cd {dir} && leep session start -t \"what you will do there\"")
+    }
 }
 
 fn new_base(root: &Path, head: Option<ChangesetId>) -> Option<ChangesetId> {

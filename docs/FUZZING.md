@@ -84,8 +84,9 @@ cargo +nightly fuzz run server_router /tmp/corpus/server_router corpus/server_ro
 
 CI does this (`.github/workflows/fuzz.yml`): every night and on demand, it
 runs each target for a bounded time (`seconds` input, default 60; `targets`
-input to pick some) and uploads `fuzz/artifacts` if anything crashes. It
-never runs on pull requests.
+input to pick some) and uploads `fuzz/artifacts` if anything crashes. With
+no target to run it fails rather than pass having fuzzed nothing. It never
+runs on pull requests.
 
 ## Reproducing and fixing a crash
 

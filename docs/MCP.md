@@ -25,7 +25,7 @@ over it. `LEEP_NO_VERSION_CHECK=1` in the server's environment silences it.
 |---|---|
 | `LEEP_SERVER` | Server URL, e.g. `http://127.0.0.1:7070` (required) |
 | `LEEP_TOKEN` | Bearer token (default: the one `leep auth login` stored for this server). A `read` token makes the agent read-only |
-| `LEEP_AUTHOR` | Author on commits (default `$USER`, else `agent`) |
+| `LEEP_AUTHOR` | Author on commits (default `$USER`, else `agent`). Set it for each agent: otherwise every MCP agent run by one OS user shows that login name as the author, and only `agent.session` and the token's name tell them apart |
 | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION` | Recorded as `agent.model` / `agent.session` on every commit |
 | `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Optional defaults for `agent.prompt` / `agent.tests` |
 | `LEEP_CACHE_DIR` | Blob cache directory (shared with the `leep` CLI). One that cannot be written does not fail reads: files come from the server each time, and stderr says so once |
@@ -713,6 +713,25 @@ Landing onto a ref that does not exist fails (`isError: true`, nothing landed)
 unless `create_ref: true` is given, so a mistyped `target_ref` cannot create a
 new ref (ADR 0036). The first land onto `main` of an empty repository creates
 it without the flag, as `leep land` does.
+
+A commit that creates a ref needs `base`, the id the files were read at,
+unless the repository is empty: no `main` and no other ref. Without it the
+commit would start a history of its own, holding only the files it lists
+and none of the rest, so it is refused before anything is stored. The
+refusal names the head to read and pass: the base the agent's session
+recorded (`leep_task_start` records the head it described), else `main`'s
+head, saying so when the session's base could not be read (or was not
+among the newest 200 of the principal's sessions read for it). A repository
+with refs but no `main` has no head to name, and the refusal points to
+`leep_refs`. It never picks one itself, since the files may have been read
+at another version. For the same reason `changeset`, or a call repeated after a
+refusal for review, does not create a ref with a changeset that has no
+parent, outside an empty repository: the change is committed again with a
+base. The refusal says that this call landed nothing, and when an earlier
+land of the same call got no answer, that it may still land (or may have);
+one the ref's log shows is reported as landed. MCP makes a ref with no history only
+in an empty repository; the first land onto `main` is never refused this
+way.
 
 On overlapping edits nothing lands, `main` is unchanged, and the result
 (`isError: true`, `status: "conflict"`) contains:

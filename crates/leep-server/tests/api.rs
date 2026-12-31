@@ -853,6 +853,11 @@ async fn tree_files_file() {
     let t: TreeResponse = c.get(&format!("/v1/tree/{a}?path=src")).await.json();
     assert_eq!(t.path, "src");
     assert_eq!(t.entries.keys().collect::<Vec<_>>(), ["a.rs", "deep"]);
+    // The path it answers is the one a dotted spelling names.
+    for p in ["./src", "src//", "/./src/."] {
+        let d: TreeResponse = c.get(&format!("/v1/tree/{a}?path={p}")).await.json();
+        assert_eq!(d, t, "{p}");
+    }
     assert_eq!(
         c.get(&format!("/v1/tree/{a}?path=nope")).await.status,
         StatusCode::NOT_FOUND
@@ -932,7 +937,14 @@ async fn last_change_and_indexed_path_log() {
     let r: LastChangeResponse = get(&c, "doc/g/").await.json();
     assert_eq!((r.path.as_str(), r.changeset.id), ("doc/g", d));
     assert_eq!(get(&c, "nope").await.status, StatusCode::NOT_FOUND);
-    assert_eq!(get(&c, "").await.status, StatusCode::BAD_REQUEST);
+    for p in ["./src/f", "src//f", "src/./f"] {
+        let r: LastChangeResponse = get(&c, p).await.json();
+        assert_eq!((r.path.as_str(), r.changeset.id), ("src/f", b), "{p}");
+    }
+    // A path that names the root is still not a path.
+    for p in ["", ".", "./", "/./"] {
+        assert_eq!(get(&c, p).await.status, StatusCode::BAD_REQUEST, "{p:?}");
+    }
     assert_eq!(get(&c, "a/../b").await.status, StatusCode::BAD_REQUEST);
     let missing = ChangesetId(Hash::of_blob(b"nope"));
     assert_eq!(
@@ -951,6 +963,38 @@ async fn last_change_and_indexed_path_log() {
     assert_eq!(l.entries.iter().map(|e| e.id).collect::<Vec<_>>(), [d, a]);
     let l: LogResponse = c.get(&format!("/v1/log/{d}?path=src&limit=1")).await.json();
     assert_eq!(l.entries.iter().map(|e| e.id).collect::<Vec<_>>(), [b]);
+}
+
+/// Blame, the file read and the line log read a path as the other path
+/// reads do: `./src/f` and `src//f` answer as `src/f`, and a path that
+/// names the root or holds `..` is still refused.
+#[tokio::test]
+async fn file_reads_take_the_path_forms_the_other_reads_take() {
+    let c = Client::new();
+    let a = c.commit(&[], &[("src/f", Some("1\n2\n"))], "a").await;
+    let b = c.commit(&[a], &[("src/f", Some("1\nTWO\n"))], "b").await;
+    let reads = [
+        format!("/v1/blame/{b}?path="),
+        format!("/v1/file/{b}?path="),
+        format!("/v1/log/{b}/lines?start=2&end=2&path="),
+    ];
+    for read in &reads {
+        let get = |p: &str| {
+            let url = format!("{read}{p}");
+            let c = Client(c.0.clone());
+            async move { c.get(&url).await }
+        };
+        let plain = get("src/f").await;
+        assert_eq!(plain.status, StatusCode::OK, "{read}");
+        for p in ["./src/f", "src//f", "src/./f", "/src/f/"] {
+            let r = get(p).await;
+            assert_eq!(r.status, StatusCode::OK, "{read}{p}");
+            assert_eq!(r.body, plain.body, "{read}{p}");
+        }
+        for p in ["", ".", "./", "src/../src/f"] {
+            assert_eq!(get(p).await.status, StatusCode::BAD_REQUEST, "{read}{p:?}");
+        }
+    }
 }
 
 /// A long log is encoded in chunks and streamed; the body is the same JSON,

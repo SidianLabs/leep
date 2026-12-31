@@ -145,6 +145,20 @@ impl Server {
         self
     }
 
+    /// [`Server::handle_line`] of a line as read, without its newline: one
+    /// that is not UTF-8 is a parse error like any other line that is not
+    /// JSON, answered to the session, which goes on.
+    pub fn handle_bytes(&self, line: &[u8]) -> Option<String> {
+        match std::str::from_utf8(line) {
+            Ok(line) => self.handle_line(line),
+            Err(e) => Some(error(
+                Value::Null,
+                PARSE_ERROR,
+                &format!("parse error: the line is not UTF-8 ({e})"),
+            )),
+        }
+    }
+
     /// Handle one newline-delimited message. `None` means no reply is due
     /// (a notification or a stray response).
     pub fn handle_line(&self, line: &str) -> Option<String> {

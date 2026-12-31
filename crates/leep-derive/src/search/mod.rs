@@ -661,7 +661,7 @@ impl Repo {
                 q.pattern.as_str(),
                 q.regex,
                 q.case_insensitive,
-                q.path.trim_matches('/'),
+                leep_core::path::normalize(&q.path),
                 q.glob.as_deref(),
             ),
         )
@@ -753,7 +753,8 @@ impl Repo {
         let pred = self.search_pred_cached(parent);
         let walk = async {
             let root = self.root_tree(id).await?;
-            let start = q.path.trim_matches('/');
+            let start = leep_core::path::normalize(&q.path);
+            let start = start.as_ref();
             let mut walk = Walk {
                 opener: Arc::new(Opener {
                     repo: self.clone(),

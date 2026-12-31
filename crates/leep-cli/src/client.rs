@@ -397,7 +397,22 @@ fn pages<E>(
         if out.0.len() >= want || out.1.is_none() {
             return Ok((out, resolved));
         }
+        moved_on(q.after.as_deref(), out.1.as_deref())?;
         q.after = out.1.clone();
+    }
+}
+
+/// A page's `next` must differ from the cursor that asked for it: one that
+/// answered the same cursor again would be asked for ever. A page with no
+/// entries and a new cursor is fine (a filtered walk that stopped at a work
+/// limit answers that).
+pub(crate) fn moved_on(asked: Option<&str>, next: Option<&str>) -> Result<()> {
+    match next {
+        Some(n) if asked == Some(n) => Err(CliError::server(format!(
+            "the server answered the cursor it was asked with ({n}) as the next one; \
+             stopped rather than ask again"
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -473,7 +488,9 @@ fn all_pages<P>(
     loop {
         match fetch(Some(MAX_PATHS_LIMIT), after.as_deref()) {
             Ok(p) => {
-                after = next_of(&p);
+                let next = next_of(&p);
+                moved_on(after.as_deref(), next.as_deref())?;
+                after = next;
                 pages.push(p);
                 if after.is_none() {
                     return Ok(pages);
@@ -842,10 +859,12 @@ impl Client {
 
     /// While `req` has no answer, a line on stderr every [`WAIT_NOTE_EVERY`]:
     /// a server that accepted the request and hangs is otherwise silent
-    /// until the timeout. Only where busy notes are said (never `--json`),
-    /// only on a terminal, and not for blob transfers, which show progress.
-    /// A request that asks the server to hold it (`wait`, a long poll) is
-    /// meant to wait that long: its lines start only after that.
+    /// until the timeout. Where stderr is not a terminal (a script, an
+    /// agent, a log), only once per command, so a log shows why it paused
+    /// without filling up. Only where busy notes are said (never `--json`),
+    /// and not for blob transfers, which show progress. A request that asks
+    /// the server to hold it (`wait`, a long poll) is meant to wait that
+    /// long: its lines start only after that.
     fn wait_note(&self, req: &reqwest::blocking::Request) -> Option<WaitNote> {
         use std::io::IsTerminal;
         self.wait_note_on(req, std::io::stderr().is_terminal())
@@ -853,7 +872,10 @@ impl Client {
 
     /// [`Client::wait_note`] with whether stderr is a terminal.
     fn wait_note_on(&self, req: &reqwest::blocking::Request, terminal: bool) -> Option<WaitNote> {
-        if !self.busy_notes || req.url().path().contains("/v1/blobs") || !terminal {
+        if !self.busy_notes || req.url().path().contains("/v1/blobs") {
+            return None;
+        }
+        if !terminal && self.wait_said.lock().unwrap().is_some() {
             return None;
         }
         let shown = self.shown.clone();
@@ -862,6 +884,7 @@ impl Client {
             asked_hold(req.url()),
             WAIT_NOTE_EVERY,
             self.wait_said.clone(),
+            !terminal,
             move |waited| eprintln!("{}", wait_line(&shown, waited, limit)),
         ))
     }
@@ -2955,6 +2978,7 @@ impl Client {
             if out.matches.len() >= want || out.next.is_none() {
                 return Ok(out);
             }
+            moved_on(q.after.as_deref(), out.next.as_deref())?;
             q.after = out.next.clone();
         }
     }
@@ -3611,7 +3635,8 @@ fn wait_line(server: &str, waited: Duration, limit: Duration) -> String {
 }
 
 /// After `hold`, calls `say` with the time waited every `every` until
-/// dropped, at most once an interval among all notes sharing `said`.
+/// dropped, at most once an interval among all notes sharing `said`; with
+/// `once`, only the first time, and not at all once `said` has been used.
 struct WaitNote {
     stop: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -3622,6 +3647,7 @@ impl WaitNote {
         hold: Duration,
         every: Duration,
         said: Arc<Mutex<Option<std::time::Instant>>>,
+        once: bool,
         say: impl Fn(Duration) + Send + 'static,
     ) -> WaitNote {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
@@ -3639,12 +3665,18 @@ impl WaitNote {
             {
                 let now = std::time::Instant::now();
                 let mut last = said.lock().unwrap();
+                if once && last.is_some() {
+                    return;
+                }
                 if last.is_some_and(|t| now.duration_since(t) < every / 2) {
                     continue;
                 }
                 *last = Some(now);
                 drop(last);
                 say(started.elapsed());
+                if once {
+                    return;
+                }
             }
         });
         WaitNote {
@@ -4515,6 +4547,58 @@ fn foreign_error(status: StatusCode, text: Option<String>, stated_wait: Option<u
 
 #[cfg(test)]
 mod tests {
+
+    /// A page answering the cursor it was asked with stops paging; empty
+    /// pages that move the cursor on are followed to the end.
+    #[test]
+    fn paging_stops_on_a_cursor_that_does_not_move() {
+        let calls = std::cell::Cell::new(0);
+        let stuck = |_: &str, q: &LogQuery| -> Result<(LogPageParts<u32>, Option<ChangesetId>)> {
+            calls.set(calls.get() + 1);
+            assert!(calls.get() < 10, "asked for ever");
+            let _ = q;
+            Ok(((vec![], Some("c1".into()), None, None), None))
+        };
+        let err = pages("main", &LogQuery::default(), 50, stuck).unwrap_err();
+        assert!(err.to_string().contains("(c1)"), "{err}");
+        assert_eq!(calls.get(), 2);
+
+        // Empty pages with new cursors (a filter stopped at a work limit).
+        let moving = |_: &str, q: &LogQuery| -> Result<(LogPageParts<u32>, Option<ChangesetId>)> {
+            Ok(match q.after.as_deref() {
+                None => ((vec![], Some("c1".into()), None, None), None),
+                Some("c1") => ((vec![], Some("c2".into()), None, None), None),
+                _ => ((vec![7], None, None, None), None),
+            })
+        };
+        let ((entries, next, _, _), _) = pages("main", &LogQuery::default(), 50, moving).unwrap();
+        assert_eq!((entries, next), (vec![7], None));
+
+        let n = std::cell::Cell::new(0);
+        let err = all_pages(
+            |_, after| {
+                n.set(n.get() + 1);
+                assert!(n.get() < 10, "asked for ever");
+                Ok(after.map_or("a", |_| "b").to_string())
+            },
+            |p: &String| Some(p.clone()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("(b)"), "{err}");
+        let got = all_pages(
+            |_, after| {
+                Ok(match after {
+                    None => "a",
+                    Some("a") => "b",
+                    _ => "end",
+                }
+                .to_string())
+            },
+            |p: &String| (p != "end").then(|| p.clone()),
+        )
+        .unwrap();
+        assert_eq!(got, ["a", "b", "end"]);
+    }
 
     #[test]
     fn event_waits_keep_their_milliseconds() {
@@ -5459,7 +5543,7 @@ mod tests {
         let every = Duration::from_millis(100);
         let note = |lines: &Arc<Mutex<Vec<Duration>>>| {
             let lines = lines.clone();
-            WaitNote::start(Duration::ZERO, every, said.clone(), move |w| {
+            WaitNote::start(Duration::ZERO, every, said.clone(), false, move |w| {
                 lines.lock().unwrap().push(w)
             })
         };
@@ -5471,6 +5555,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_secs(60),
             Arc::default(),
+            false,
             move |w| seen.lock().unwrap().push(w),
         ));
         assert!(early.lock().unwrap().is_empty());
@@ -5491,6 +5576,35 @@ mod tests {
         );
     }
 
+    /// Off a terminal the line is said once for the whole command: not
+    /// again by the same request, nor by a later one.
+    #[test]
+    fn off_a_terminal_a_wait_is_said_once() {
+        let said: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
+        let lines: Arc<Mutex<Vec<Duration>>> = Arc::default();
+        let every = Duration::from_millis(20);
+        let note = |lines: &Arc<Mutex<Vec<Duration>>>| {
+            let lines = lines.clone();
+            WaitNote::start(Duration::ZERO, every, said.clone(), true, move |w| {
+                lines.lock().unwrap().push(w)
+            })
+        };
+        let first = note(&lines);
+        first_line(&lines);
+        std::thread::sleep(every * 5);
+        drop(first);
+        let later = note(&lines);
+        std::thread::sleep(every * 5);
+        drop(later);
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        // A client that said it starts no more notes off a terminal.
+        let client = Client::new("http://127.0.0.1:1").with_busy_notes(true);
+        let get = |path: &str| client.http.get(client.url(path)).build().unwrap();
+        *client.wait_said.lock().unwrap() = Some(std::time::Instant::now());
+        assert!(client.wait_note_on(&get("/v1/refs"), false).is_none());
+        assert!(client.wait_note_on(&get("/v1/refs"), true).is_some());
+    }
+
     /// A long poll asks the server to hold it: nothing is said while it
     /// waits as asked, and only after that.
     #[test]
@@ -5505,7 +5619,7 @@ mod tests {
         let every = Duration::from_millis(50);
         let hold = Duration::from_millis(300);
         let seen = lines.clone();
-        let note = WaitNote::start(hold, every, Arc::default(), move |w| {
+        let note = WaitNote::start(hold, every, Arc::default(), false, move |w| {
             seen.lock().unwrap().push(w)
         });
         first_line(&lines);
@@ -5513,11 +5627,11 @@ mod tests {
         let lines = lines.lock().unwrap();
         assert!(!lines.is_empty(), "never said after the hold");
         assert!(lines[0] >= hold + every, "{:?}", lines[0]);
-        // Where stderr is not a terminal, or under `--json` (no busy
-        // notes), or for a blob, no note is started at all.
+        // Under `--json` (no busy notes), or for a blob, no note is
+        // started at all; off a terminal one is, said once.
         let client = Client::new("http://127.0.0.1:1").with_busy_notes(true);
         let get = |path: &str| client.http.get(client.url(path)).build().unwrap();
-        assert!(client.wait_note_on(&get("/v1/refs"), false).is_none());
+        assert!(client.wait_note_on(&get("/v1/refs"), false).is_some());
         assert!(client.wait_note_on(&get("/v1/blobs/x"), true).is_none());
         assert!(client.wait_note_on(&get("/v1/refs"), true).is_some());
         let quiet_client = Client::new("http://127.0.0.1:1");
@@ -5530,6 +5644,7 @@ mod tests {
             Duration::from_secs(30),
             every,
             Arc::default(),
+            false,
             move |w| seen.lock().unwrap().push(w),
         ));
         assert!(quiet.lock().unwrap().is_empty());

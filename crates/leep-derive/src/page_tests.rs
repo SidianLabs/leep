@@ -381,6 +381,27 @@ async fn bad_log_cursors_are_invalid() {
         let got = r.log_page(tip, &plain, 5, Some(&c)).await;
         assert!(is_invalid(got), "{c}");
     }
+    // A bound naming an unknown changeset, as its stop or its first parent,
+    // on the indexed walk a filter cursor may carry.
+    let ffp = log_fingerprint(tip, &filtered);
+    let g = r.generation(tip).await.unwrap();
+    for bound in [(g, unknown, tip), (g, tip, unknown)] {
+        let entries = vec![FrontierEntry {
+            bound: Some(bound),
+            ..FrontierEntry::id(tip)
+        }];
+        let c = cursor::encode(
+            CursorKind::Log,
+            ffp,
+            &LogResume::Frontier {
+                entries,
+                indexed: true,
+            },
+        )
+        .unwrap();
+        let got = r.log_page(tip, &filtered, 5, Some(&c)).await;
+        assert!(is_invalid(got), "{bound:?}");
+    }
     // A cursor for a different fingerprint, made by hand.
     let other = Fingerprint::of(CursorKind::Log, &"other");
     let c = cursor::encode(

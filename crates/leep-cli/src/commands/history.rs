@@ -422,6 +422,55 @@ fn say_no_path_history(
         if filtered { " with these filters" } else { "" },
         crate::fmt::one_line(rev)
     );
+    let flag = if args.follow.is_some() {
+        "--follow"
+    } else {
+        "--path"
+    };
+    if let Some(note) = from_here_note(path, Some(flag)) {
+        eprintln!("{note}");
+    }
+}
+
+/// `path`, which `--path` and `last-change` read from the repository's
+/// root, as read from the current directory: `None` unless that is another
+/// path and it exists there. An empty answer in a subdirectory most often
+/// means the path was typed from where the user is. Compared as the server
+/// reads `path`, so `./a.txt` at the root is the same path as `a.txt`.
+fn path_from_here(path: &str) -> Option<String> {
+    repo_relative(path, true).filter(|here| *here != leep_core::path::normalize(path))
+}
+
+/// What to say when `path` from the root found nothing but names a file
+/// or directory from here: the argument to give instead, not a whole
+/// command, so the revision and filters the user gave still apply. With
+/// `flag`, as `flag=PATH`; else the path alone, after `--` if it starts
+/// with `-` (a server older than this one takes no `./` before a path).
+fn from_here_note(path: &str, flag: Option<&str>) -> Option<String> {
+    let here = path_from_here(path)?;
+    let word = crate::commands::log_lines::shell_word;
+    let arg = match flag {
+        Some(flag) => word(&format!("{flag}={here}")),
+        None if here.starts_with('-') => format!("-- {}", word(&here)),
+        None => word(&here),
+    };
+    Some(format!(
+        "from this directory, {} is {} from the root: give it as `{arg}`",
+        crate::fmt::one_line(path),
+        crate::fmt::one_line(&here),
+    ))
+}
+
+/// A 404 for `path`, which names a file from the current directory: say the
+/// path is read from the root, and the one to give. Only a hint; the
+/// command never reads the other file itself.
+fn from_the_root(e: CliError, path: &str) -> CliError {
+    match from_here_note(path, None) {
+        Some(note) if e.kind() == ErrorKind::NotFound && e.hint().is_none() => {
+            e.with_hint(format!("the path is from the repository's root; {note}"))
+        }
+        _ => e,
+    }
 }
 
 /// `arg`, a path from the current directory, as `--path` takes it: from
@@ -544,7 +593,9 @@ fn log_of(r: &Remote, args: &LogArgs) -> Result<i32> {
 pub fn last_change(r: &Remote, args: &LastChangeArgs) -> Result<i32> {
     let id = r.resolve_default(args.rev.as_deref())?;
     let client = r.client.clone().with_stale_ok(args.stale_ok);
-    let resp = client.last_change(&id, &args.path)?;
+    let resp = client
+        .last_change(&id, &args.path)
+        .map_err(|e| from_the_root(e, &args.path))?;
     note_stale(resp.answered_at, resp.behind);
     if r.json {
         print_json(&resp)?;
@@ -674,7 +725,10 @@ pub fn signature_lines(resp: &SignaturesResponse) -> Vec<String> {
 
 pub fn cat(r: &Remote, args: &CatArgs) -> Result<i32> {
     let (id, path) = cat_target(r, &args.rev, args.path.as_deref())?;
-    let (data, _) = r.client.file(&id, &path)?;
+    let (data, _) = r
+        .client
+        .file(&id, &path)
+        .map_err(|e| from_the_root(e, &path))?;
     // Only a terminal: cat prints no colour, so `--color` and
     // CLICOLOR_FORCE change nothing, and `--json` keeps the bytes.
     let terminal = term::stdout_tty() && !r.json && !args.raw;
@@ -789,7 +843,7 @@ pub fn blame(r: &Remote, args: &BlameArgs) -> Result<i32> {
     let client = r.client.clone().with_stale_ok(args.stale_ok);
     let resp = client
         .blame(&id, path)
-        .map_err(|e| missing_blame_path(e, &id))?;
+        .map_err(|e| missing_blame_path(e, &id, path))?;
     note_stale(resp.answered_at, resp.behind);
     if let Some(cut) = &resp.cut {
         eprintln!("({})", cut.note());
@@ -806,14 +860,22 @@ pub fn blame(r: &Remote, args: &BlameArgs) -> Result<i32> {
 
 /// A path the server has no file for at `id`: its message names the full
 /// 64-hex id, which people and agents cannot read or retype. Say it with the
-/// short id, and say where blame looks.
-fn missing_blame_path(e: CliError, id: &leep_core::ChangesetId) -> CliError {
+/// short id, and say where blame looks: from the root, naming the path to
+/// give when `path` names a file from the current directory.
+fn missing_blame_path(e: CliError, id: &leep_core::ChangesetId, path: &str) -> CliError {
     let full = id.to_string();
     if e.kind() != crate::error::ErrorKind::NotFound || !e.message().contains(&full) {
         return e;
     }
     let at = short(id);
-    e.map_message(|m| m.replace(&full, &at)).with_hint(format!(
+    let e = e.map_message(|m| m.replace(&full, &at));
+    if let Some(note) = from_here_note(path, None) {
+        return e.with_hint(format!(
+            "blame reads the file as {at} has it on the server, from the repository's \
+             root; {note}"
+        ));
+    }
+    e.with_hint(format!(
         "blame reads the file as {at} has it on the server, not your working copy: \
          give PATH relative to the repository root, and a revision that has it \
          (`leep log` lists them; commit a new file before blaming it)"
@@ -901,6 +963,15 @@ pub fn provenance(r: &Remote, args: &ProvenanceArgs) -> Result<i32> {
         return Ok(0);
     }
     out!("{}", provenance_table(&resp));
+    if resp.agents.is_empty() && resp.humans.is_empty() {
+        let note = args
+            .path
+            .as_deref()
+            .and_then(|p| from_here_note(p, Some("--path")));
+        if let Some(note) = note {
+            eprintln!("--path is from the repository's root; {note}");
+        }
+    }
     Ok(0)
 }
 
@@ -1323,7 +1394,7 @@ mod tests {
         let server = CliError::not_found(format!(
             "server: not found: file no/such.rs at {id} (404 Not Found)"
         ));
-        let e = missing_blame_path(server, &id);
+        let e = missing_blame_path(server, &id, "no/such.rs");
         assert_eq!(e.exit_code(), 4);
         assert!(!e.message().contains(&id.to_string()), "{}", e.message());
         assert!(e.message().contains(&short(id)), "{}", e.message());
@@ -1332,7 +1403,7 @@ mod tests {
             .unwrap()
             .contains("relative to the repository root"));
         // Other errors pass untouched.
-        let other = missing_blame_path(CliError::user("x"), &id);
+        let other = missing_blame_path(CliError::user("x"), &id, "x");
         assert_eq!((other.message(), other.hint()), ("x", None));
     }
 
