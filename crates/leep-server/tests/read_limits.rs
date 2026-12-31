@@ -392,7 +392,17 @@ async fn the_permit_is_released_when_a_search_times_out() {
 
     assert_eq!(stalled.await.unwrap().status, StatusCode::REQUEST_TIMEOUT);
     r.gate.open();
-    assert_eq!(get(&r.app, SEARCH).await.status, StatusCode::OK);
+    // The permit is free again: a search is let in. The 300 ms timeout
+    // still applies to it, and a slow runner can run past it (408), which
+    // is no refusal; a permit still held is refused at once (503).
+    let mut reply = get(&r.app, SEARCH).await;
+    for _ in 0..20 {
+        if reply.status != StatusCode::REQUEST_TIMEOUT {
+            break;
+        }
+        reply = get(&r.app, SEARCH).await;
+    }
+    assert_eq!(reply.status, StatusCode::OK);
 }
 
 #[tokio::test]

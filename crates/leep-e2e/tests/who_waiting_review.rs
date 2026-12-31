@@ -182,14 +182,22 @@ fn who_lists_work_waiting_for_review_until_it_lands_or_the_request_closes() {
         "{who}"
     );
 
-    // Landed on main: the request is closed, and it leaves the list.
+    // Landed on main: the request is closed, and it leaves the list. The
+    // server ends the session and closes the request just after the land's
+    // answer, so wait for both, for a while.
     one.ok(&wc_one, &["land", "--ref", "main"]);
-    let who = alice.ok(root, &["who"]);
-    assert!(!who.contains("agent-one"), "{who}");
-    assert!(
-        who.contains("waiting for review (landed, and the review request is open): 1 session"),
-        "{who}"
-    );
+    let left = |who: &str| {
+        !who.contains("agent-one")
+            && who
+                .contains("waiting for review (landed, and the review request is open): 1 session")
+    };
+    let mut who = alice.ok(root, &["who"]);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !left(&who) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        who = alice.ok(root, &["who"]);
+    }
+    assert!(left(&who), "{who}");
 
     // The request withdrawn: nothing waits any more, and the session,
     // still live, is listed as a live one.
