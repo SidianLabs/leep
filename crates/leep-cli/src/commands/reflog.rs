@@ -14,6 +14,7 @@ use leep_core::{ChangesetId, RefLogEntry};
 
 use super::{print_json, Remote};
 use crate::error::{CliError, ErrorKind, Result};
+use crate::client::moved_on;
 use crate::fmt::{one_line, plural, short, utc_time};
 
 /// Most entries one server request returns.
@@ -92,8 +93,14 @@ pub fn reflog(r: &Remote, args: &ReflogArgs) -> Result<i32> {
         // Follow the server's cursor; a server without cursors pages by
         // `seq`, and a full page from it may have more behind it.
         match (page.next, last) {
-            (Some(next), _) => (before, after) = (None, Some(next)),
-            (None, Some(last)) if full && after.is_none() => before = Some(last),
+            (Some(next), _) => {
+                moved_on(after.as_deref(), Some(&next))?;
+                (before, after) = (None, Some(next));
+            }
+            (None, Some(last)) if full && after.is_none() => {
+                seq_moved_on(before, last)?;
+                before = Some(last);
+            }
             _ => break,
         }
     }
@@ -192,11 +199,30 @@ fn entries_down_to(r: &Remote, name: &str, seq: u64) -> Result<Option<Vec<RefLog
             }
         }
         match (page.next, last) {
-            (Some(next), _) => (before, after) = (None, Some(next)),
-            (None, Some(last)) if full && after.is_none() => before = Some(last),
+            (Some(next), _) => {
+                moved_on(after.as_deref(), Some(&next))?;
+                (before, after) = (None, Some(next));
+            }
+            (None, Some(last)) if full && after.is_none() => {
+                seq_moved_on(before, last)?;
+                before = Some(last);
+            }
             _ => return Err(not_logged(name, seq)),
         }
     }
+}
+
+/// A server without cursors pages by `seq`: the next full page must end
+/// below the one before, else it would be asked for ever.
+fn seq_moved_on(before: Option<u64>, last: u64) -> Result<()> {
+    if before.is_some_and(|b| last >= b) {
+        return Err(CliError::server(format!(
+            "the server answered a page ending at seq {last} when asked for those before {}; \
+             stopped rather than ask again",
+            before.unwrap_or(last)
+        )));
+    }
+    Ok(())
 }
 
 fn too_many(name: &str, seq: u64) -> CliError {
@@ -576,6 +602,14 @@ pub fn undo(r: &Remote, args: &UndoArgs) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_seq_page_must_end_below_the_one_before() {
+        assert!(seq_moved_on(None, 500).is_ok());
+        assert!(seq_moved_on(Some(500), 400).is_ok());
+        assert!(seq_moved_on(Some(500), 500).is_err());
+        assert!(seq_moved_on(Some(500), 600).is_err());
+    }
+
     use leep_core::Hash;
 
     use super::*;
