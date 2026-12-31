@@ -1293,6 +1293,13 @@ impl PublishedObjectPack {
         self.from_loose.iter().map(|(h, _)| h)
     }
 
+    /// Whether a sweep with `fence` would delete the packs this repack
+    /// replaced now; see
+    /// [`PublishedPack::swept_now`](crate::PublishedPack::swept_now).
+    pub fn swept_now(&self, fence: Duration) -> bool {
+        !self.replaced.is_empty() && past_fence(self.retired_at, fence, now_secs())
+    }
+
     /// Take the lease again after [`unlock`](Self::unlock); `Conflict`
     /// while another repack holds it, and this one is kept for a retry.
     pub async fn relock(&mut self) -> Result<()> {

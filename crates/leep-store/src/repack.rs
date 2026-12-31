@@ -20,7 +20,7 @@ use std::fs::File;
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use leep_core::intern::{PackHints, NO_ID};
 use leep_core::{Error, Hash, Result};
@@ -338,6 +338,18 @@ impl PublishedPack {
     /// [`finish`](Self::finish).
     pub fn packed_loose(&self) -> impl Iterator<Item = &Hash> {
         self.from_loose.iter().map(|(h, _)| h)
+    }
+
+    /// Whether a sweep with `fence` would delete the packs this repack
+    /// replaced now, judged as the sweep judges, on the wall clock. A caller
+    /// that holds this cleanup lets its sweep wait until the cleanup is
+    /// done, so the sweep does not delete this repack's own new pack first
+    /// (merged since) and leave the loose copies it packed to be packed
+    /// again. Not a reason to run the cleanup sooner: its fence for the
+    /// loose copies runs on a steady clock from the publish.
+    pub fn swept_now(&self, fence: Duration) -> bool {
+        !self.replaced.is_empty()
+            && crate::retire::past_fence(self.retired_at, fence, crate::retire::now_secs())
     }
 
     /// Take the repack lock again after [`unlock`](Self::unlock); `Conflict`

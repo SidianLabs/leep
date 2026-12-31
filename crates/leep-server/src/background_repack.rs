@@ -25,8 +25,9 @@
 //! are deleted a fence later, as `leep-server repack` deletes what it
 //! replaced, so other processes reading them meanwhile (backups, a second
 //! server) keep finding every object: by the merge's cleanup while this
-//! process lives, and otherwise by the sweep that runs at start and at the
-//! start of every tick. Each step holds the store's repack lock or lease,
+//! process lives, and otherwise by the sweep that runs at start and in
+//! every tick, after the cleanups due then (so a cleanup finds the packs it
+//! checks against still there). Each step holds the store's repack lock or lease,
 //! so a `leep-server repack` run beside it is refused or refuses this, and
 //! neither deletes what the other still needs.
 //!
@@ -466,6 +467,15 @@ impl Pending {
             Pending::Object(p) => p.finish().await,
         }
     }
+
+    /// Whether the sweep would delete the packs this repack replaced now:
+    /// then it waits for this cleanup.
+    fn swept_now(&self, fence: Duration) -> bool {
+        match self {
+            Pending::Fs(p) => p.swept_now(fence),
+            Pending::Object(p) => p.swept_now(fence),
+        }
+    }
 }
 
 /// Run `f` on a new thread at the lowest CPU priority.
@@ -698,8 +708,9 @@ pub struct TickReport {
     pub merged: Vec<RepackReport>,
     /// Cleanups of earlier merges finished.
     pub finished: usize,
-    /// What the sweep the tick began with did; `None` if it was skipped
-    /// (another repack held the store) or failed.
+    /// What the tick's sweep, after its cleanups, did; `None` if it was
+    /// skipped (another repack held the store, or a due cleanup waits for
+    /// the lock) or failed.
     pub swept: Option<SweepReport>,
     /// Packs reads search after the tick.
     pub packs: usize,
@@ -803,23 +814,49 @@ impl BackgroundRepack {
         })
     }
 
-    /// Finish the cleanups whose fence has passed, run the delta repack if
-    /// it is due, then merge while more than `trigger_packs` packs are
-    /// searched and a class has `fanout`.
+    /// Finish the cleanups whose fence has passed, sweep, run the delta
+    /// repack if it is due, then merge while more than `trigger_packs` packs
+    /// are searched and a class has `fanout`.
+    ///
+    /// The cleanups go before the sweep. A sweep first would delete the
+    /// packs a due cleanup replaced, among them a delta run's new pack that
+    /// a consolidation merged; that run's cleanup, its pack gone, would keep
+    /// the loose copies it packed, and the next run would pack them again.
+    /// So the sweep also waits while a due cleanup is put back for the lock,
+    /// which could come free in between, and while it would delete what a
+    /// pending cleanup replaced: its whole seconds on the wall clock can
+    /// pass before that cleanup's fence on `Instant`, which starts a moment
+    /// later (or later still, after the clock jumps). Every cleanup comes
+    /// due on `Instant`, so the wait ends. A cleanup that fails does not
+    /// hold the sweep up: one that fails to finish is dropped, and on any
+    /// other error the sweep runs, then the tick returns the error.
     pub async fn tick(&mut self) -> Result<TickReport> {
-        let swept = match self.store.sweep(self.opts.fence, false).await {
-            Ok(s) => s,
-            // The merges need no sweep; the next tick tries again.
-            Err(e) => {
-                tracing::warn!(error = %e, "sweep of retired packs failed");
-                None
+        let finished = self.finish_due(false).await;
+        let fence = self.opts.fence;
+        let waits = match &finished {
+            Ok((_, deferred)) => {
+                *deferred || self.pending.iter().any(|w| w.pending.swept_now(fence))
+            }
+            Err(_) => false,
+        };
+        let swept = if waits {
+            tracing::debug!("sweep of retired packs waits for a pending cleanup");
+            None
+        } else {
+            match self.store.sweep(self.opts.fence, false).await {
+                Ok(s) => s,
+                // The merges need no sweep; the next tick tries again.
+                Err(e) => {
+                    tracing::warn!(error = %e, "sweep of retired packs failed");
+                    None
+                }
             }
         };
         if let Some(s) = swept.as_ref().filter(|s| s.retired_removed > 0) {
             metrics::counter!("leep_repack_retired_removed_total").increment(s.retired_removed);
         }
         let mut report = TickReport {
-            finished: self.finish_due(false).await?,
+            finished: finished?.0,
             swept,
             ..TickReport::default()
         };
@@ -879,10 +916,13 @@ impl BackgroundRepack {
     /// Finish every pending cleanup now, fence or not: for tests, and for a
     /// caller that knows no other process reads the store.
     pub async fn finish_all(&mut self) -> Result<usize> {
-        self.finish_due(true).await
+        Ok(self.finish_due(true).await?.0)
     }
 
-    async fn finish_due(&mut self, all: bool) -> Result<usize> {
+    /// Finish the cleanups that are due, a fence after their publish on
+    /// `Instant`. How many finished, and whether a due one was put back for
+    /// the lock.
+    async fn finish_due(&mut self, all: bool) -> Result<(usize, bool)> {
         let mut n = 0;
         while let Some(w) = self.pending.front() {
             if !all && w.due > Instant::now() {
@@ -896,7 +936,7 @@ impl BackgroundRepack {
                 Err(Error::Conflict(m)) => {
                     tracing::debug!(reason = %m, "background repack cleanup deferred");
                     self.pending.push_front(w);
-                    break;
+                    return Ok((n, true));
                 }
                 Err(e) => {
                     self.pending.push_front(w);
@@ -915,6 +955,8 @@ impl BackgroundRepack {
                     tracing::debug!(
                         old_packs_removed = r.old_packs_removed,
                         loose_removed = r.loose_removed,
+                        old_packs_kept = r.old_packs_kept,
+                        loose_kept = r.loose_kept,
                         "background repack cleaned up"
                     );
                 }
@@ -925,7 +967,7 @@ impl BackgroundRepack {
                 }
             }
         }
-        Ok(n)
+        Ok((n, false))
     }
 
     /// Whether cleanups already wait on as many bytes as a store of
