@@ -611,7 +611,10 @@ check is best effort, so the runbook step is still the guarantee.
 - `leep_gc_changesets_rescued_total{by=create|land|ref|attest|mirror}`;
 - `leep_gc_tombstone_rows_deleted_total`;
 - `leep_gc_blame_rows_of_deleted_estimate`;
-- `leep_gc_unreachable_last_run_timestamp_seconds`;
+- `leep_gc_unreachable_last_run_timestamp_seconds`; *amended 2026-12-31:*
+  the cron wrapper writes it, per job, as
+  `leep_gc_unreachable_condemn_last_run_timestamp_seconds` and
+  `leep_gc_unreachable_collect_last_run_timestamp_seconds` (see section 11);
 - `leep_land_answered_from_record_total{original=missing}`;
 - `leep_land_batch_deadline_total`.
 
@@ -908,7 +911,14 @@ run").
 - **The sweep.** It is a cron job with no scrape endpoint, so
   `--metrics-file` writes a Prometheus textfile of the last run (when it
   ran, `leep_gc_unreachable_last_run_timestamp_seconds`, is the cron
-  wrapper's to write since 2026-12-17: two files may not carry one metric):
+  wrapper's to write since 2026-12-17: two files may not carry one metric).
+  *Amended 2026-12-31:* the condemn and the collect run under their own
+  wrapper names, so the wrapper writes `leep_gc_unreachable_condemn_*` and
+  `leep_gc_unreachable_collect_*`. Under one name, a condemn that succeeded
+  kept fresh the last success a failing collect left alone.
+  `LeepUnreachableGcStale` fires when either job has not succeeded in 3
+  days, and reads the old shared name only where the collect's series is
+  missing. The textfile of the last run holds:
   - `leep_gc_changesets_condemned`, `leep_gc_changesets_deleted` and
     `leep_gc_changeset_bytes_deleted`;
   - `leep_gc_changesets_abandoned` and
