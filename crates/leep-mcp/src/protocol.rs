@@ -92,6 +92,15 @@ pub struct Server {
     pub(crate) addressed: Mutex<leep_cli::notices::Memory>,
     /// How much a conflict report returns.
     pub(crate) report_limits: tools::ReportLimits,
+    /// Path → the versions of the file this process served or sent, which
+    /// a land without `base` is checked against (`tools::known`). This
+    /// process talks to one server, so the path alone is the key.
+    pub(crate) known: Mutex<Recent<String, tools::Known, { tools::MAX_KNOWN }>>,
+    /// Changesets this process made, with what each gives its paths, until
+    /// an answer says one landed and `known` takes its versions. One
+    /// dropped before that lands unrecorded: its files are then as never
+    /// sent.
+    pub(crate) made: Mutex<Recent<ChangesetId, tools::Gives, 256>>,
 }
 
 impl Server {
@@ -126,6 +135,8 @@ impl Server {
             position: Mutex::default(),
             addressed: Mutex::default(),
             report_limits: tools::ReportLimits::default(),
+            known: Mutex::default(),
+            made: Mutex::default(),
         }
     }
 

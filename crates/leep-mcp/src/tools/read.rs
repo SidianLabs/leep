@@ -315,6 +315,9 @@ impl Server {
         let a: PathArgs = parse_args(args)?;
         let id = self.resolve_rev(a.rev.as_deref())?;
         let (bytes, kind) = self.client.file(&id, &a.path)?;
+        // Cut or binary, the file was still served at this version: a land
+        // without `base` is checked against it (`known`).
+        self.served(&a.path, id, leep_core::Hash::of_blob(&bytes));
         let Some(text) = as_text(&bytes) else {
             return Ok(ToolOutput::text(format!(
                 "{} is a binary file ({} bytes); its content is not returned.",

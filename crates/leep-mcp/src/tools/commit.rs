@@ -804,8 +804,22 @@ impl Server {
                 }
             },
         };
+        // Without `base` the head is the base, and a whole file read before
+        // it moved would undo what changed since: refused before anything
+        // is stored, force or not (`known`).
+        let unseen = match (based, parent) {
+            (false, Some(head)) => Some(
+                self.check_unseen(head, &target_ref, &changes)
+                    .map_err(told)??,
+            ),
+            _ => None,
+        };
         for path in inherit_kind {
-            if let Some(kind) = self.existing_kind(parent, &path).map_err(told)? {
+            let kind = match unseen.as_ref().and_then(|c| c.at_head.get(&path)) {
+                Some(info) => info.as_ref().map(|f| f.kind),
+                None => self.existing_kind(parent, &path).map_err(told)?,
+            };
+            if let Some(kind) = kind {
                 if let Some(FileChange::Modify { kind: k, .. }) = changes.get_mut(&path) {
                     *k = kind;
                 }
@@ -838,6 +852,7 @@ impl Server {
             extra,
         };
         let key = refusal_key(&cs, given, based);
+        self.made(cs.id(), &cs.changes);
         let onecall = self.submit(
             &cs,
             &key,
@@ -881,8 +896,8 @@ impl Server {
                 .insert(r.clone(), (created, target_ref.clone()));
         }
         let files = cs.changes.len();
-        if first.is_some() {
-            return self.report_land(
+        let out = if first.is_some() {
+            self.report_land(
                 created,
                 &target_ref,
                 a.create_ref,
@@ -891,20 +906,23 @@ impl Server {
                 Some(&key),
                 first,
                 WayOn::Commit,
-            );
-        }
-        self.check_and_land(
-            created,
-            &target_ref,
-            made.then_some(&cs),
-            a.force,
-            request_id.as_deref(),
-            a.create_ref,
-            files,
-            Some(&key),
-            WayOn::Commit,
-            Some(cs.parents.is_empty()),
-        )
+            )
+        } else {
+            self.check_and_land(
+                created,
+                &target_ref,
+                made.then_some(&cs),
+                a.force,
+                request_id.as_deref(),
+                a.create_ref,
+                files,
+                Some(&key),
+                WayOn::Commit,
+                Some(cs.parents.is_empty()),
+            )
+        };
+        let unread = unseen.map(|c| c.unread).unwrap_or_default();
+        out.map(|o| super::known::with_unread(o, &unread))
     }
 
     /// The pre-flight check, then the land. A land sent before and not

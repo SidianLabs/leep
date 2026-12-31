@@ -513,6 +513,7 @@ impl Server {
             extra,
         };
         let key = timeless(&cs);
+        self.made(cs.id(), &cs.changes);
         let (created, made) = self
             .create_or_reuse(&cs, &key, &pending.target_ref, false)
             .map_err(|e| self.told_of(e, &pending))?;
@@ -674,6 +675,13 @@ impl Server {
             extra: m.extra.clone(),
         };
         let key = timeless(&cs);
+        // Only the resolutions: the rest of the merge is `from`'s work,
+        // which this client did not read.
+        let sent: BTreeMap<RepoPath, FileChange> = (cs.changes.iter())
+            .filter(|(p, _)| resolved.contains(*p))
+            .map(|(p, c)| (p.clone(), c.clone()))
+            .collect();
+        self.made(cs.id(), &sent);
         let (created, made) = self
             .create_or_reuse(&cs, &key, target, true)
             .map_err(|e| self.told_of(e, pending))?;
