@@ -20,7 +20,7 @@ use leep_core::api::{Notice, REVIEW_REF_NOTICE, REVIEW_REF_PATHS};
 use leep_core::ChangesetId;
 use serde::{Deserialize, Serialize};
 
-use crate::state::atomic_write;
+use crate::state::atomic_write_cache;
 
 /// The memory's file in `.leep/`.
 pub const FILE: &str = "notices.json";
@@ -310,7 +310,7 @@ impl Memory {
     /// Best effort: a lost write shows a notice again, nothing worse.
     pub fn save(&self, dir: &Path) {
         if let Ok(b) = serde_json::to_vec(self) {
-            let _ = atomic_write(&dir.join(FILE), &b);
+            let _ = atomic_write_cache(&dir.join(FILE), &b);
         }
     }
 
