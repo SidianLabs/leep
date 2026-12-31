@@ -536,11 +536,7 @@ fn restore_drill_with_a_manifest_ahead_of_the_blob_copy() {
     // restore is refused before any metadata is loaded.
     let out = restore(&[]);
     assert!(!out.status.success(), "{}", stdout(&out));
-    assert!(
-        stderr(&out).contains("fewer than the"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(stderr(&out).contains("fewer than the"), "{}", stderr(&out));
     rt().block_on(async {
         let meta = leep_meta::open_meta_store(&dest.meta).await.unwrap();
         assert!(meta.list_refs().await.unwrap().is_empty());
