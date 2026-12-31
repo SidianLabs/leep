@@ -1502,9 +1502,32 @@ fn a_review_covers_the_whole_stack_and_merged_branch_a_land_adds() {
         assert!(show.contains(file), "{file}: {show}");
     }
 
+    // The merge needs no verdict of its own (its one path is unchanged
+    // from a merge parent), so it reads as approved; the page leads with
+    // the three the land still needs.
+    assert!(
+        show.starts_with(
+            "To land on main: 3 of the 4 changesets (1 merge) it adds still need review \
+             (listed below).\n"
+        ),
+        "{show}"
+    );
+    assert!(
+        show.contains(": approved (this changeset alone; a land adds 4 changesets (1 merge))"),
+        "{show}"
+    );
+
     // The tip alone is not enough: the land judges every changeset.
     let out = bob.ok(root, &["review", "approve", "#2", "--tip-only"]);
     assert!(!out.contains("Also approved"), "{out}");
+    let show = bob.ok(root, &["review", "show", "#2"]);
+    assert!(
+        show.starts_with(
+            "To land on main: 3 of the 4 changesets (1 merge) it adds still need review \
+             (listed below).\n"
+        ),
+        "{show}"
+    );
     let out = alice.run(&wc_a, &["land"]);
     assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(stderr(&out).contains("needs review"), "{}", stderr(&out));
@@ -1520,6 +1543,11 @@ fn a_review_covers_the_whole_stack_and_merged_branch_a_land_adds() {
         again["range"]["already"].as_array().unwrap().len(),
         3,
         "{again}"
+    );
+    let show = bob.ok(root, &["review", "show", "#2"]);
+    assert!(
+        show.starts_with("To land on main: all 4 changesets (1 merge) it adds are approved.\n"),
+        "{show}"
     );
     let landed = alice.ok(&wc_a, &["land"]);
     assert!(
