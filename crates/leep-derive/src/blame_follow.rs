@@ -429,8 +429,7 @@ pub(crate) enum Replayed {
 /// A replayed version's credits, kept for the versions made from it. Its
 /// text is kept apart, within a budget ([`ReplayLimits::texts`]).
 struct Held {
-    /// The credit of each line, or the path of a version on its first-parent
-    /// line that is not UTF-8.
+    /// The credit of each line, or its path if it is not UTF-8.
     state: std::result::Result<Vec<Credit>, RepoPath>,
     /// Versions still to be made from it.
     left: usize,
@@ -446,20 +445,9 @@ impl Held {
     }
 }
 
-/// Whether version `d`, replayed before the one being judged, is good, or
-/// why it fails.
-fn source(
-    bad: &HashMap<usize, RepoPath>,
-    held: &HashMap<usize, Held>,
-    d: usize,
-) -> std::result::Result<(), RepoPath> {
-    if let Some(p) = bad.get(&d) {
-        return Err(p.clone());
-    }
-    match &held[&d].state {
-        Err(p) => Err(p.clone()),
-        Ok(_) => Ok(()),
-    }
+/// Whether version `d`, replayed before the one being judged, is UTF-8.
+fn good(bad: &HashMap<usize, RepoPath>, held: &HashMap<usize, Held>, d: usize) -> bool {
+    !bad.contains_key(&d) && held[&d].state.is_ok()
 }
 
 impl Repo {
@@ -789,9 +777,9 @@ impl Repo {
     /// from the top version at the end. The versions are read
     /// [`CONTENT_BATCH`] (and at most [`CONTENT_BYTES`]) at a time, each
     /// window while the one before is diffed on several threads. A version
-    /// that is not UTF-8 makes the versions descending from it by first
-    /// parents fail, and is not followed into from a merge or rename (the
-    /// merge keeps those lines).
+    /// that is not UTF-8 is not followed into, by first parent, rename or
+    /// merge: the first good version above it owns its lines (a merge keeps
+    /// them). Only the top's own text failing fails the blame.
     ///
     /// Each other parent of a merge is folded into the merge when it is
     /// replayed (ADR 0065):
@@ -989,19 +977,14 @@ impl Repo {
                 if !cached[i] {
                     // A version past the limits is not followed: this one's
                     // lines are its own.
+                    // Nor is one that is not UTF-8, by first parent as by
+                    // rename: this one's lines are its own, as they are
+                    // wherever a blame of it starts.
                     if let Some(d) = node.base.filter(|d| !large.contains(d)) {
-                        match source(&bad, &held, d) {
-                            Ok(()) => {
-                                let t = text(d).expect("a good version has its text");
-                                base_pair[j] = Some(pairs.len());
-                                pairs.push((text_of(d, t, &mut arena), own_at));
-                            }
-                            // A rename source that fails is not followed.
-                            Err(_) if node.renamed => {}
-                            Err(p) => {
-                                bad.insert(i, p);
-                                continue;
-                            }
+                        if good(&bad, &held, d) {
+                            let t = text(d).expect("a good version has its text");
+                            base_pair[j] = Some(pairs.len());
+                            pairs.push((text_of(d, t, &mut arena), own_at));
                         }
                     }
                 }

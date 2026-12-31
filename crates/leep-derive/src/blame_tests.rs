@@ -2594,6 +2594,96 @@ async fn a_side_that_is_not_text_is_not_followed() {
     }
 }
 
+/// A version on the first-parent line that is not UTF-8 is not followed,
+/// as a rename source or a side is not: the first good version above it
+/// owns its lines. The answer is the same wherever a blame starts or is cut
+/// (stretches, cached rows, checkpoints), and the line log ends the same
+/// lines at the same version. A top version that is not UTF-8 still fails.
+#[tokio::test]
+async fn a_base_that_is_not_text_is_not_followed() {
+    use crate::blame::{cache_key, KIND};
+    use crate::line_log::LineLogQuery;
+    let r = repo_in_memory();
+    let f = rp("f");
+    let c0 = commit(&r, &[], &[("f", Some("a\nb\n"))]).await;
+    let c1 = commit_bytes(&r, &[c0], &[("f", Some(&b"a\n\xff\xfe\n"[..]))]).await;
+    let c2 = commit(&r, &[c1], &[("f", Some("a\nb\nc\n"))]).await;
+    let c3 = commit(&r, &[c2], &[("g", Some("g\n"))]).await;
+    let c4 = commit(&r, &[c3], &[("f", Some("a\nb\nc\nd\n"))]).await;
+    let c5 = commit(&r, &[c4], &[("f", Some("a\nB\nc\nd\n"))]).await;
+    let want = [(c2, 1), (c2, 2), (c2, 3), (c4, 4)];
+    let lines = |b: &crate::blame::CachedBlame| -> Vec<(ChangesetId, u32)> {
+        b.1.iter().map(|l| (l.changeset, l.origin_line)).collect()
+    };
+    for limits in replay_limits() {
+        let mut lr = r.clone();
+        lr.blame_replay = limits;
+        let got = lr.blame_walk_in(c4, &f, None, false).await;
+        assert_eq!(lines(&got.unwrap().0), want, "{limits:?}");
+        let top = lr.blame_walk_in(c1, &f, None, false).await;
+        assert!(matches!(top, Err(Error::Invalid(_))), "{:?}", top.err());
+        for span in [1, 2, 3] {
+            assert!(agree(&lr, c4, "f", span, false).await);
+            assert!(agree(&lr, c5, "f", span, false).await);
+        }
+    }
+
+    // Cached rows and checkpoints: started at c2, at c4 or at c5, with a
+    // checkpoint after every version, each row is the cold blame there.
+    for start in [c2, c4, c5] {
+        let mut cr = repo_in_memory();
+        cr.blame_checkpoint_every = 1;
+        for (id, files) in [
+            (c0, vec![("f", Some(&b"a\nb\n"[..]))]),
+            (c1, vec![("f", Some(&b"a\n\xff\xfe\n"[..]))]),
+            (c2, vec![("f", Some(&b"a\nb\nc\n"[..]))]),
+            (c3, vec![("g", Some(&b"g\n"[..]))]),
+            (c4, vec![("f", Some(&b"a\nb\nc\nd\n"[..]))]),
+            (c5, vec![("f", Some(&b"a\nB\nc\nd\n"[..]))]),
+        ] {
+            let parents: Vec<ChangesetId> = r.get_changeset(id).await.unwrap().parents;
+            assert_eq!(commit_bytes(&cr, &parents, &files).await, id);
+        }
+        cr.blame_walk(start, &f, true, true).await.unwrap();
+        for at in [c5, c4, c2] {
+            let (cold, _) = r.blame_walk_in(at, &f, None, false).await.unwrap();
+            let (warm, _) = cr.blame_walk(at, &f, true, true).await.unwrap();
+            assert_eq!(warm, cold, "{at} after {start}");
+        }
+        for at in [c2, c4, c5] {
+            let (cold, _) = r.blame_walk_in(at, &f, None, false).await.unwrap();
+            let row = cr
+                .meta()
+                .get_derived(KIND, &cache_key(at, &f))
+                .await
+                .unwrap();
+            let row = row.expect("a complete blame is cached");
+            assert_eq!(&row[..], &postcard::to_stdvec(&cold).unwrap()[..], "{at}");
+        }
+        let bad = cr
+            .meta()
+            .get_derived(KIND, &cache_key(c1, &f))
+            .await
+            .unwrap();
+        assert!(bad.is_none());
+    }
+
+    // The line log of the same lines goes back to c2 and stops at c1.
+    let q = LineLogQuery {
+        path: &f,
+        start: 1,
+        end: 4,
+        limit: None,
+        cursor: None,
+        principal: None,
+    };
+    let log = r.line_log(c4, &q).await.unwrap();
+    let ids: Vec<ChangesetId> = log.entries.iter().map(|e| e.changeset.id).collect();
+    assert_eq!(ids, [c4, c2]);
+    assert_eq!(log.stops.len(), 1);
+    assert_eq!(log.stops[0].changeset, c1);
+}
+
 /// A merge of 200 other parents, replayed in windows of 8 in an order
 /// unlike their parent order: each is folded in its own window, so few
 /// versions are kept from one window to the next, and each parent's line
@@ -3128,15 +3218,16 @@ async fn an_inline_blame_is_refused_rather_than_wait() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memory_is_given_back_on_failure_and_drop() {
     let r = repo_in_memory().with_blame_memory(256 << 20);
-    let c0 = commit_bytes(&r, &[], &[("f", Some(&b"\xff\xfe\n"[..]))]).await;
-    let c1 = commit(&r, &[c0], &[("f", Some(&short_lines("a", 200_000)))]).await;
+    // A top version that is not UTF-8 fails once its base is replayed.
+    let c0 = commit(&r, &[], &[("f", Some(&short_lines("a", 200_000)))]).await;
+    let c1 = commit_bytes(&r, &[c0], &[("f", Some(&b"\xff\xfe\n"[..]))]).await;
     let got = r
         .blame_run(c1, &rp("f"), None, false, crate::blame_follow::FOLLOW_WALKS)
         .await;
     assert!(matches!(got, Err(Error::Invalid(_))), "{:?}", got.err());
     assert_eq!(memory(&r).reserved(), 0);
     // Dropped while it holds memory: held there by the test's gate. The
-    // file is another one, as a replay down to `c0` fails.
+    // file is another one, as a replay of `f` at `c1` fails.
     let g0 = commit(&r, &[c1], &[("g", Some(&short_lines("a", 200_000)))]).await;
     let g1 = commit(&r, &[g0], &[("g", Some(&short_lines("b", 200_000)))]).await;
     let gate = memory(&r).after_reserve.lock().await;

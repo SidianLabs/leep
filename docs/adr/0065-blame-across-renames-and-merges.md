@@ -241,7 +241,14 @@ answers computed the old way must not be served for the new semantics.
   exits 0; the MCP tool `leep_blame` puts it above the lines.
 - **Non-UTF-8 versions.** One on the blamed file's first-parent line fails
   the blame (`Invalid`), as before. One reached through a merge or rename
-  is not followed: the merge keeps those lines.
+  is not followed: the merge keeps those lines. *Amended 2026-12-31:* only
+  the blamed version itself failing fails the blame. One below it on the
+  first-parent line is not followed either, like a rename source: the
+  first good version above it owns its lines, as `log -L` (ADR 0144) ends
+  them there. That version's blame is the same wherever a request starts,
+  so it is cached and checkpointed like any other. It adds nothing to
+  `cut`, whose reasons name the server's limits; as for a rename source or
+  merge side that is not text, no new reason is added.
 - **Derived data.** The cache moves from `blame` to `blame-v2` (same key and
   encoding, new meaning). `blame` is listed as a retired kind:
   `repair drop --kind blame` and `upgrade-index --drop-retired` delete its
