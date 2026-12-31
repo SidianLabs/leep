@@ -125,13 +125,16 @@ fn numbered(name: &str, prefix: &str) -> bool {
         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// A stray `.leep` a cut-off run parked beside the folder's `.leep`.
+/// A stray `.leep` a cut-off run parked beside the folder's `.leep`. A
+/// run parks only a file or a link: a real folder of that name is the
+/// user's.
 fn parked_stray(root: &Path) -> Option<PathBuf> {
     let prefix = format!("{DIR}.{REPLACED}");
     fs::read_dir(root)
         .ok()?
         .flatten()
-        .find(|e| numbered(&e.file_name().to_string_lossy(), &prefix))
+        .filter(|e| numbered(&e.file_name().to_string_lossy(), &prefix))
+        .find(|e| fs::symlink_metadata(e.path()).is_ok_and(|m| !m.is_dir()))
         .map(|e| e.path())
 }
 
@@ -530,7 +533,9 @@ pub fn run(
         _ => None,
     };
     let old = match (&records, &where_) {
-        (Some(r), Place::Resumed(m)) => Old::read(r, (!m.writing).then_some(leep.as_path())),
+        // Also while writing: a move back that failed part-way leaves some
+        // old entries at the top, a state.json among them perhaps.
+        (Some(r), Place::Resumed(_)) => Old::read(r, Some(leep.as_path())),
         (Some(r), _) => Old::read(r, None),
         _ => Old::default(),
     };
@@ -719,6 +724,25 @@ pub mod fault {
         false
     }
 
+    /// With `LEEP_TEST_KEEP_FILES_PAUSE=STEP:PATH`, at `step` write
+    /// `PATH.reached` and wait (up to 60 s) until `PATH` exists, so a test
+    /// can act between two steps.
+    pub fn pause(step: &str) {
+        #[cfg(debug_assertions)]
+        if let Some(path) = std::env::var("LEEP_TEST_KEEP_FILES_PAUSE")
+            .ok()
+            .and_then(|v| v.strip_prefix(&format!("{step}:")).map(String::from))
+        {
+            let _ = std::fs::write(format!("{path}.reached"), "");
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !std::path::Path::new(&path).exists() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = step;
+    }
+
     /// Fail at `step` when [`on`] names it; with
     /// `LEEP_TEST_KEEP_FILES_ABORT=STEP`, end the process there, as a kill
     /// would.
@@ -772,8 +796,18 @@ fn write_records(
         };
         match where_ {
             Place::None | Place::StrayParked(_) => {
-                fs::create_dir(&leep)?;
-                made_leep = true;
+                fault::pause("before-create");
+                match fs::create_dir(&leep) {
+                    Ok(()) => made_leep = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(CliError::user(format!(
+                            "another run made {} meanwhile; nothing here was changed",
+                            leep.display()
+                        ))
+                        .with_hint("run `leep init --keep-files` again once that run is done"))
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
             Place::Stray => {
                 let p = root.join(format!("{DIR}.{name}"));
@@ -801,13 +835,23 @@ fn write_records(
             }
             set_mark(true)?;
         } else if writing {
-            // config.json and state.json at the top are a cut-off run's
-            // own; a state.json is never deleted: both move in, under free
-            // names.
-            for f in ["config.json", "state.json"] {
-                if fs::symlink_metadata(leep.join(f)).is_ok() {
-                    fs::rename(leep.join(f), free_in(&records, &format!("{f}.unfinished")))?;
-                }
+            // Whatever does not stay is at the top either because a move
+            // back failed part-way (then its name is free in the records
+            // folder, and it goes back there) or because a cut-off run
+            // wrote it (then it goes in as NAME.unfinished). Nothing is
+            // deleted.
+            let top: Vec<_> = fs::read_dir(&leep)?
+                .flatten()
+                .map(|e| e.file_name())
+                .filter(|n| !stays(&n.to_string_lossy()))
+                .collect();
+            for n in top {
+                let n = n.to_string_lossy().into_owned();
+                let to = match fs::symlink_metadata(records.join(&n)) {
+                    Err(_) => records.join(&n),
+                    Ok(_) => free_in(&records, &format!("{n}.unfinished")),
+                };
+                fs::rename(leep.join(&n), to)?;
             }
             if let Some(p) = &parked {
                 fs::rename(p, free_in(&records, STRAY))?;
@@ -838,6 +882,8 @@ fn write_records(
         }
     }
     match where_ {
+        // Only a run that made `.leep` clears it.
+        Place::None if !made_leep => Err(e),
         Place::None => {
             *lock = None;
             for f in fs::read_dir(&leep).into_iter().flatten().flatten() {
@@ -920,13 +966,17 @@ fn move_back(leep: &Path, records: &Path) -> std::result::Result<(), String> {
     if fs::symlink_metadata(records).is_err() {
         return Ok(());
     }
-    let entries = fs::read_dir(records).map_err(|e| format!("{}: {e}", records.display()))?;
+    let mut entries: Vec<_> = fs::read_dir(records)
+        .map_err(|e| format!("{}: {e}", records.display()))?
+        .flatten()
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
     let mut failed = Vec::new();
-    for e in entries.flatten() {
+    for (i, e) in entries.iter().enumerate() {
         let to = leep.join(e.file_name());
         let res = if fs::symlink_metadata(&to).is_ok() {
             Err(std::io::Error::other("a file of that name is in the way"))
-        } else if fault::on("move-back") {
+        } else if fault::on("move-back") || (i % 2 == 1 && fault::on("move-back-half")) {
             Err(std::io::Error::other("test fault at move-back"))
         } else {
             fs::rename(e.path(), &to)
@@ -1011,7 +1061,7 @@ fn report(
 
 #[cfg(test)]
 mod tests {
-    use super::{fate, free_in, numbered, stays, string_field, Fate, ENTRIES};
+    use super::{fate, free_in, numbered, parked_stray, stays, string_field, Fate, ENTRIES};
 
     #[test]
     fn only_a_whole_value_is_read_from_cut_off_json() {
@@ -1054,6 +1104,19 @@ mod tests {
 
     #[test]
     fn only_a_numbered_stray_is_taken_as_parked() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        std::fs::create_dir(r.join(".leep.replaced-1")).unwrap();
+        std::fs::write(r.join(".leep.replaced-x"), "").unwrap();
+        assert_eq!(parked_stray(r), None, "a folder is the user's");
+        std::fs::write(r.join(".leep.replaced-2"), "stray").unwrap();
+        assert_eq!(parked_stray(r), Some(r.join(".leep.replaced-2")));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(r.join(".leep.replaced-2")).unwrap();
+            std::os::unix::fs::symlink("nowhere", r.join(".leep.replaced-3")).unwrap();
+            assert_eq!(parked_stray(r), Some(r.join(".leep.replaced-3")));
+        }
         assert!(numbered(".leep.replaced-12", ".leep.replaced-"));
         assert!(!numbered(".leep.replaced-", ".leep.replaced-"));
         assert!(!numbered(".leep.replaced-1x", ".leep.replaced-"));

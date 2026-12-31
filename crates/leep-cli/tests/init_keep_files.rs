@@ -886,3 +886,107 @@ fn an_unusable_session_beside_the_state_base_is_noted() {
         "{e}"
     );
 }
+
+/// A run that makes `.leep` while another found none: the other says so
+/// and leaves what the first made, its lock too.
+#[test]
+fn a_leep_made_meanwhile_is_left_alone() {
+    let env = Env::new();
+    let leep = env.repo().join(".leep");
+    std::fs::remove_dir_all(&leep).unwrap();
+    let go = env.top.path().join("go");
+    let reached = env.top.path().join("go.reached");
+    let url = env.mock.url.clone();
+    let id = env.base.to_string();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_leep"))
+        .current_dir(env.repo())
+        .env("HOME", env.home.path())
+        .env_remove("LEEP_SERVER")
+        .env_remove("LEEP_TOKEN")
+        .env_remove("LEEP_AGENT_SESSION")
+        .env(
+            "LEEP_TEST_KEEP_FILES_PAUSE",
+            format!("before-create:{}", go.display()),
+        )
+        .args(["--server", &url, "init", "--keep-files", "--at", &id, "."])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !reached.exists() {
+        assert!(std::time::Instant::now() < until, "the run never paused");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::fs::create_dir(&leep).unwrap();
+    std::fs::write(leep.join("lock"), "").unwrap();
+    std::fs::write(leep.join("lock.holder"), "the other run").unwrap();
+    std::fs::write(&go, "").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = env.refused(out);
+    assert!(err.contains("another run made"), "{err}");
+    assert!(leep.join("lock").exists());
+    assert_eq!(
+        std::fs::read_to_string(leep.join("lock.holder")).unwrap(),
+        "the other run"
+    );
+}
+
+/// After a failed write whose move back failed part-way, old entries are
+/// at the top and the marker says writing: the next run takes the base
+/// from a state.json that came back, and puts every old entry back with
+/// the old records; none is lost and none stays at the top.
+#[test]
+fn a_move_back_that_failed_part_way_loses_nothing() {
+    let env = Env::new();
+    env.cut_after_base();
+    let leep = env.repo().join(".leep");
+    let old: Vec<(&str, &str)> = vec![
+        ("abort-progress", "old abort"),
+        ("bisect.json", "old bisect"),
+        ("notices.json", "old notices"),
+    ];
+    for (n, t) in &old {
+        std::fs::write(leep.join(n), t).unwrap();
+    }
+    std::fs::create_dir(leep.join("saved")).unwrap();
+    std::fs::write(leep.join("saved/a.txt"), "saved copy").unwrap();
+    let (old_state, old_config) = env.snapshot();
+    let err = env.refused(env.keep_env(
+        &[],
+        &[("LEEP_TEST_KEEP_FILES_FAIL", "before-state,move-back-half")],
+    ));
+    assert!(
+        err.contains("the old records were not all put back"),
+        "{err}"
+    );
+    // Some came back, some did not: state.json is among those back.
+    assert!(leep.join("state.json").exists(), "{err}");
+    assert!(!leep.join("config.json").exists(), "{err}");
+    let o = env.kept(&[]);
+    assert!(o.contains("(from the old .leep/state.json)"), "{o}");
+    assert!(
+        o.contains("an abort in progress") && o.contains("a bisect"),
+        "{o}"
+    );
+    let r = env.replaced();
+    assert_eq!(r.len(), 1, "{o}");
+    let r = &r[0];
+    assert_eq!(std::fs::read(r.join("state.json")).unwrap(), old_state);
+    assert_eq!(std::fs::read(r.join("config.json")).unwrap(), old_config);
+    for (n, t) in &old {
+        assert_eq!(std::fs::read_to_string(r.join(n)).unwrap(), *t, "{n}");
+        let top = std::fs::read_to_string(leep.join(n)).unwrap_or_default();
+        assert_ne!(top, *t, "{n} stayed at the top");
+    }
+    assert_eq!(
+        std::fs::read_to_string(r.join("saved/a.txt")).unwrap(),
+        "saved copy"
+    );
+    assert!(!leep.join("saved").exists());
+    assert!(!leep.join("abort-progress").exists());
+    assert!(!leep.join("bisect.json").exists());
+    assert!(!leep.join("keep-files.json").exists());
+    let (st, _) = env.ok(&env.repo(), &["status"]);
+    assert!(st.contains("a.txt") && !st.contains("b.txt"), "{st}");
+}

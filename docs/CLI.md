@@ -634,8 +634,11 @@ checkout, so, without `--server`
     and the step: a run cut off part-way, or ended by a kill, is finished
     by the next `leep init --keep-files`, which never deletes a config.json
     or state.json it finds but moves them in with the old records. A marker
-    naming anything but a real `replaced-N` folder in `.leep` (a link, say)
-    is not followed, and one left in a copy that can be read is removed.
+    is followed only to a real `replaced-N` folder in `.leep`, or, while
+    the old records are still moving, to one not made yet; one naming
+    anything else (a link, say) is not followed, and one left in a copy
+    that can be read is removed. A run that finds `.leep` made by another
+    meanwhile stops and leaves it alone.
     On a failure, only what the run wrote is removed and the old records
     are moved back; if that fails too, the error says where they are.
   - **A session whose base cannot be one**, beside a usable base from the
