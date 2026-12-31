@@ -2059,8 +2059,10 @@ grows by the hour; a disaster now loses everything since.
      the metadata);
    - blob copy errors (S3 credentials, permissions on `--out`, a full disk).
 4. Free space and permissions where `--out` lives: `df -h /backups`.
-5. The newest sealed snapshot: `ls /backups/leep/snapshots | tail -3` and `jq
-   '{name, created_at, snapshot_taken_at, check, elapsed_secs}'
+5. The newest sealed snapshots, by the time their manifests record (names
+   given with `--name` need not sort by time): `jq -r '"\(.snapshot_taken_at)
+   \(.name)"' /backups/leep/snapshots/*/manifest.json | sort -n | tail -3`, and
+   `jq '{name, created_at, snapshot_taken_at, check, elapsed_secs}'
    /backups/leep/snapshots/NAME/manifest.json`. A snapshot directory without a
    `manifest.json` is an interrupted run; ignore or delete it.
 

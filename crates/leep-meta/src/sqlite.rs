@@ -136,7 +136,7 @@ pub struct SqliteMetaStore {
 
 /// How every connection that may write is opened: with the collations the
 /// write guards name (ADR 0128), which is how this process passes them.
-fn connect_options(url: &str) -> Result<SqliteConnectOptions> {
+pub(crate) fn connect_options(url: &str) -> Result<SqliteConnectOptions> {
     let mut opts = SqliteConnectOptions::from_str(&sqlite_url(url)).map_err(storage)?;
     for (_, name) in GUARDED_KINDS {
         opts = opts.collation(format!("leep_{name}"), |a, b| a.cmp(b));
@@ -391,6 +391,13 @@ pub(crate) fn is_busy(e: &sqlx::Error) -> bool {
     };
     let code = d.code().and_then(|c| c.parse::<i32>().ok());
     code.is_some_and(|c| c & 0xff == 5)
+}
+
+/// What the database `conn` is open on needs from the migrations, read
+/// without writing: the checks `connect_with` makes before it migrates, so
+/// a schema it would refuse is refused with the same error.
+pub(crate) async fn schema_report(conn: &mut SqliteConnection) -> Result<MigrationReport> {
+    migrate::drive(&mut SqliteSession(conn), MIGRATIONS, false).await
 }
 
 struct SqliteSession<'a>(&'a mut SqliteConnection);
