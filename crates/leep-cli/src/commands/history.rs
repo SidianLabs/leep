@@ -435,9 +435,10 @@ fn say_no_path_history(
 /// `path`, which `--path` and `last-change` read from the repository's
 /// root, as read from the current directory: `None` unless that is another
 /// path and it exists there. An empty answer in a subdirectory most often
-/// means the path was typed from where the user is.
+/// means the path was typed from where the user is. Compared as the server
+/// reads `path`, so `./a.txt` at the root is the same path as `a.txt`.
 fn path_from_here(path: &str) -> Option<String> {
-    repo_relative(path, true).filter(|here| here != path.trim_matches('/'))
+    repo_relative(path, true).filter(|here| *here != leep_core::path::normalize(path))
 }
 
 /// What to say when `path` from the root found nothing but names a file

@@ -1508,6 +1508,24 @@ fn blame_and_cat_from_a_subdirectory_name_the_path_from_the_root() {
             );
         }
     }
+    // `./new.txt` at the root names the path the server reads, so there is
+    // nothing to suggest: no note, and blame's usual hint for a file that
+    // is not committed.
+    std::fs::write(wc.path().join("new.txt"), "draft\n").unwrap();
+    for args in [
+        &["blame", "main", "./new.txt"][..],
+        &["cat", "main", "./new.txt"],
+        &["last-change", "--rev", "main", "./new.txt"],
+        &["log", "main", "--path", "./new.txt"],
+    ] {
+        let out = leep.run(wc.path(), args);
+        let err = text(&out.stderr);
+        assert!(!err.contains("from this directory"), "{args:?}: {err}");
+        if args[0] == "blame" {
+            assert_eq!(out.status.code(), Some(4), "{err}");
+            assert!(err.contains("commit a new file before blaming it"), "{err}");
+        }
+    }
 }
 
 /// `log --path` of a path no changeset changed says so on stderr, which a
