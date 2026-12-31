@@ -17,14 +17,23 @@ below() {
   return 1
 }
 
+# Read first, not through a process substitution: `set -e` does not see
+# its status, so a failing `cargo metadata` or a missing `jq` would leave
+# nothing to check and print "ok".
+crates=$(cargo metadata --no-deps --format-version 1 |
+  jq -r '.packages[] | "\(.name) \(.version)"')
+if [ -z "$crates" ]; then
+  echo "error: cargo metadata listed no workspace crates" >&2
+  exit 1
+fi
+
 status=0
 while read -r name version; do
   if ! below "$version" "$CEILING"; then
     echo "error: $name is at $version; versions must stay below $CEILING (see docs/ROADMAP.md)" >&2
     status=1
   fi
-done < <(cargo metadata --no-deps --format-version 1 |
-  jq -r '.packages[] | "\(.name) \(.version)"')
+done <<<"$crates"
 
 if [ "$status" -eq 0 ]; then
   echo "ok: every workspace crate is below $CEILING"
