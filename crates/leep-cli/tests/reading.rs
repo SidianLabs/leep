@@ -1475,7 +1475,6 @@ fn blame_and_cat_from_a_subdirectory_name_the_path_from_the_root() {
     mock.data.lock().unwrap().blame_checks_paths = true;
     let wc = init(&leep, &mock);
     let sub = wc.path().join("sub");
-    let note = "from this directory, a.txt is sub/a.txt from the root: give it as `sub/a.txt`";
     let leads = [
         (
             "blame",
@@ -1484,11 +1483,17 @@ fn blame_and_cat_from_a_subdirectory_name_the_path_from_the_root() {
         ("cat", "the path is from the repository's root; "),
     ];
     for (cmd, lead) in leads {
-        let out = leep.run(&sub, &[cmd, "main", "a.txt"]);
-        assert_eq!(out.status.code(), Some(4), "{cmd}: {}", text(&out.stderr));
-        let err = text(&out.stderr);
-        assert!(err.contains(&format!("{lead}{note}")), "{cmd}: {err}");
-        assert!(out.stdout.is_empty(), "{cmd} read another file");
+        for typed in ["a.txt", "./a.txt"] {
+            let out = leep.run(&sub, &[cmd, "main", typed]);
+            assert_eq!(out.status.code(), Some(4), "{cmd}: {}", text(&out.stderr));
+            let err = text(&out.stderr);
+            let note = format!(
+                "{lead}from this directory, {typed} is sub/a.txt from the root: \
+                 give it as `sub/a.txt`"
+            );
+            assert!(err.contains(&note), "{cmd} {typed}: {err}");
+            assert!(out.stdout.is_empty(), "{cmd} read another file");
+        }
         let out = leep.run(&sub, &[cmd, "main", "sub/a.txt"]);
         assert!(out.status.success(), "{cmd}: {}", text(&out.stderr));
         assert!(!text(&out.stderr).contains("from this directory"), "{cmd}");

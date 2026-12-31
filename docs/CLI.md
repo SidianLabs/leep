@@ -1488,8 +1488,9 @@ changeset, from the server's message; `@` when it names none) and this.
 `leep blame [REV] PATH` credits each line to the changeset that wrote it,
 across renames and merged branches (ADR 0065). PATH is from the
 repository's root, and its empty and `.` parts are dropped, so
-`./src/x.rs` and `src//x.rs` blame `src/x.rs`; the MCP tool `leep_blame`
-reads it the same way. When the server did not
+`./src/x.rs` and `src//x.rs` blame `src/x.rs`. `leep cat` and `leep log
+-L` read a file's path the same way, as do the MCP tools `leep_blame` and
+`leep_read_file`. When the server did not
 follow part of the file's history, it prints a note on stderr and still
 exits 0: `too_large` names versions past the server's blame limits
 (`--blame-max-bytes`, `--blame-max-lines`), whose lines are credited to

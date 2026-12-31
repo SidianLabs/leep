@@ -1854,7 +1854,7 @@ async fn file(
     Path(id): Path<String>,
     Query(q): Query<PathQuery>,
 ) -> ApiResult<Response> {
-    let path = RepoPath::new(q.path)?;
+    let path = RepoPath::new(leep_core::path::normalize(&q.path))?;
     let (info, data) = repo
         .read_file(cid(&id)?, &path)
         .await?
@@ -2167,7 +2167,7 @@ async fn log_lines(
     auth::MaybePrincipal(who): auth::MaybePrincipal,
     Query(q): Query<LinesQuery>,
 ) -> ApiResult<Response> {
-    let path = RepoPath::new(q.path)?;
+    let path = RepoPath::new(leep_core::path::normalize(&q.path))?;
     let query = leep_derive::line_log::LineLogQuery {
         path: &path,
         start: q.start,

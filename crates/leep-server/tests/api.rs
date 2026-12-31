@@ -965,28 +965,35 @@ async fn last_change_and_indexed_path_log() {
     assert_eq!(l.entries.iter().map(|e| e.id).collect::<Vec<_>>(), [b]);
 }
 
-/// Blame reads a path as the other path reads do: `./src/f` and `src//f`
-/// answer as `src/f`, and a path that names the root or holds `..` is
-/// still refused.
+/// Blame, the file read and the line log read a path as the other path
+/// reads do: `./src/f` and `src//f` answer as `src/f`, and a path that
+/// names the root or holds `..` is still refused.
 #[tokio::test]
-async fn blame_takes_the_path_forms_the_other_reads_take() {
+async fn file_reads_take_the_path_forms_the_other_reads_take() {
     let c = Client::new();
     let a = c.commit(&[], &[("src/f", Some("1\n2\n"))], "a").await;
     let b = c.commit(&[a], &[("src/f", Some("1\nTWO\n"))], "b").await;
-    let blame = |p: &str| {
-        let url = format!("/v1/blame/{b}?path={p}");
-        let c = Client(c.0.clone());
-        async move { c.get(&url).await }
-    };
-    let plain: serde_json::Value = blame("src/f").await.json();
-    assert_eq!(plain["lines"].as_array().map(Vec::len), Some(2), "{plain}");
-    for p in ["./src/f", "src//f", "src/./f", "/src/f/"] {
-        let r = blame(p).await;
-        assert_eq!(r.status, StatusCode::OK, "{p}");
-        assert_eq!(r.json::<serde_json::Value>(), plain, "{p}");
-    }
-    for p in ["", ".", "./", "src/../src/f"] {
-        assert_eq!(blame(p).await.status, StatusCode::BAD_REQUEST, "{p:?}");
+    let reads = [
+        format!("/v1/blame/{b}?path="),
+        format!("/v1/file/{b}?path="),
+        format!("/v1/log/{b}/lines?start=2&end=2&path="),
+    ];
+    for read in &reads {
+        let get = |p: &str| {
+            let url = format!("{read}{p}");
+            let c = Client(c.0.clone());
+            async move { c.get(&url).await }
+        };
+        let plain = get("src/f").await;
+        assert_eq!(plain.status, StatusCode::OK, "{read}");
+        for p in ["./src/f", "src//f", "src/./f", "/src/f/"] {
+            let r = get(p).await;
+            assert_eq!(r.status, StatusCode::OK, "{read}{p}");
+            assert_eq!(r.body, plain.body, "{read}{p}");
+        }
+        for p in ["", ".", "./", "src/../src/f"] {
+            assert_eq!(get(p).await.status, StatusCode::BAD_REQUEST, "{read}{p:?}");
+        }
     }
 }
 

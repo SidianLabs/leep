@@ -194,6 +194,14 @@ fn commit_land_and_read_back() {
     let r = call(&s, "leep_blame", json!({ "path": "src/../a.txt" }));
     assert_eq!(r["isError"], true);
     assert!(text(&r).contains("relative component"), "{}", text(&r));
+    let plain = text(&call(&s, "leep_read_file", json!({ "path": "src/run.sh" })));
+    for form in ["./src/run.sh", "src//run.sh", "/src/./run.sh/"] {
+        let r = text(&call(&s, "leep_read_file", json!({ "path": form })));
+        assert_eq!(r, plain, "{form}");
+    }
+    let r = call(&s, "leep_read_file", json!({ "path": "src/../a.txt" }));
+    assert_eq!(r["isError"], true);
+    assert!(text(&r).contains("relative component"), "{}", text(&r));
 }
 
 #[test]

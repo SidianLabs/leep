@@ -444,7 +444,7 @@ fn path_from_here(path: &str) -> Option<String> {
 /// or directory from here: the argument to give instead, not a whole
 /// command, so the revision and filters the user gave still apply. With
 /// `flag`, as `flag=PATH`; else the path alone, after `--` if it starts
-/// with `-` (the server takes no `./` before a path).
+/// with `-` (a server older than this one takes no `./` before a path).
 fn from_here_note(path: &str, flag: Option<&str>) -> Option<String> {
     let here = path_from_here(path)?;
     let word = crate::commands::log_lines::shell_word;
