@@ -151,13 +151,35 @@ pub struct PlanOptions {
     pub exact_counts: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct UpgradeOptions {
     /// Changesets derived at once (ADR 0050).
     pub jobs: usize,
-    /// Drop retired kinds once the current ones are complete. The caller
+    /// Drop retired kinds once their replacements are complete. The caller
     /// must know no older server reads them.
     pub drop_retired: bool,
+    /// Look the replacements of the retired kinds up after deriving, as a
+    /// drop needs, also when the retired rows were dropped first.
+    pub check_replacements: bool,
+    /// Replacements this run may derive where reachable changesets lack a
+    /// row: the caller holds their leases. The kinds the plan derives need
+    /// no entry; any other replacement is only looked up.
+    pub may_fill: Vec<&'static str>,
+    /// Replacements the caller has just looked up ([`replacement_gaps`])
+    /// and found complete, so not looked up again.
+    pub complete: Vec<&'static str>,
+}
+
+/// A replacement of a retired kind that still lacks rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ShortKind {
+    pub kind: &'static str,
+    /// Changesets reachable when the run started without a row.
+    pub missing: u64,
+    pub reachable: u64,
+    /// The run tried to derive them; false when it was not allowed to (its
+    /// lease is another process's).
+    pub filled: bool,
 }
 
 /// A retired kind kept because its replacement was not complete.
@@ -179,6 +201,9 @@ pub struct UpgradeReport {
     /// Retired kinds not dropped because their replacement still lacks
     /// rows; the run did not finish.
     pub held: Vec<HeldKind>,
+    /// Replacements of retired kinds that still lack rows, whether or not
+    /// the retired rows were kept (`--drop-first` drops them before).
+    pub short: Vec<ShortKind>,
     /// The counts once it finished.
     pub after: UpgradePlan,
     pub elapsed_secs: f64,
@@ -249,10 +274,28 @@ async fn rows_missing(meta: &dyn MetaStore, kind: &str, ids: &[ChangesetId]) -> 
     let mut missing = 0u64;
     for chunk in ids.chunks(PAGE) {
         let keys: Vec<Hash> = chunk.iter().map(|id| id.0).collect();
-        let have = meta.get_derived_many(kind, &keys).await?;
-        missing += have.iter().filter(|v| v.is_none()).count() as u64;
+        let have = meta.derived_present(kind, &keys).await?;
+        missing += have.iter().filter(|p| !**p).count() as u64;
     }
     Ok(missing)
+}
+
+/// For each replacement of a retired kind that the plan does not derive,
+/// how many changesets reachable when the plan was made lack a row. Reads
+/// keys only and takes no lease, so a caller can see whether a drop needs
+/// to derive anything before it asks for the index's lease.
+pub async fn replacement_gaps(
+    repo: &Repo,
+    plan: &UpgradePlan,
+) -> Result<BTreeMap<&'static str, u64>> {
+    let derived = plan.to_derive();
+    let mut gaps = BTreeMap::new();
+    for kind in plan.to_check_before_drop() {
+        if !derived.contains(&kind) {
+            gaps.insert(kind, rows_missing(&**repo.meta(), kind, &plan.order).await?);
+        }
+    }
+    Ok(gaps)
 }
 
 /// Derive `kind` wherever a changeset reachable when the plan was made
@@ -484,18 +527,38 @@ pub async fn run_upgrade(
         left.insert(k.kind, still);
         derived.insert(k.kind.to_string(), n);
     }
-    let (go, held) = if opts.drop_retired {
+    let mut short = Vec::new();
+    if opts.check_replacements || opts.drop_retired {
         // A kind counted complete can still lack rows: rows of changesets
         // no ref reaches make up the totals.
         for new in plan.to_check_before_drop() {
-            if !left.contains_key(new) {
+            let filled = if left.contains_key(new) {
+                true
+            } else if opts.complete.contains(&new) {
+                left.insert(new, 0);
+                true
+            } else if opts.may_fill.contains(&new) {
                 let (n, still) = fill_gaps(&derive_repo, new, plan, progress).await?;
                 if n > 0 {
                     *derived.entry(new.to_string()).or_default() += n;
                 }
                 left.insert(new, still);
+                true
+            } else {
+                left.insert(new, rows_missing(&*meta, new, &plan.order).await?);
+                false
+            };
+            if left[new] > 0 {
+                short.push(ShortKind {
+                    kind: new,
+                    missing: left[new],
+                    reachable: plan.reachable,
+                    filled,
+                });
             }
         }
+    }
+    let (go, held) = if opts.drop_retired {
         split_drop(&to_drop, &left, plan.reachable)
     } else {
         (Vec::new(), Vec::new())
@@ -527,6 +590,7 @@ pub async fn run_upgrade(
         derived,
         dropped,
         held,
+        short,
         after,
         elapsed_secs: started.elapsed().as_secs_f64(),
     })
