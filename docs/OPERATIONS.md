@@ -3754,8 +3754,8 @@ PATH=/usr/local/bin:/usr/bin:/bin
 Each job has its own wrapper name, so each has its own file
 (`leep_gc_unreachable_condemn.prom`, `leep_gc_unreachable_collect.prom`)
 with when it last ran and succeeded and its exit code.
-[LeepUnreachableGcStale](RUNBOOKS.md#leepunreachablegcstale) reads the
-collect's: under one name, a condemn that succeeds every night refreshed
+[LeepUnreachableGcStale](RUNBOOKS.md#leepunreachablegcstale) reads both,
+each on its own: under one name, a condemn that succeeds every night refreshed
 the last success that a collect failing every night left alone. The sweep's
 metrics file must not be one of the wrapper's files.
 

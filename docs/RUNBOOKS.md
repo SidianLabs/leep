@@ -60,7 +60,7 @@ every runbook.
 | [LeepBackupVerifyFailed](#leepbackupverifyfailed) | ticket | the weekly `backup-verify` failed or has not passed in 9 days |
 | [LeepRestoreDrillOverdue](#leeprestoredrilloverdue) | ticket | no passing restore drill in 35 days |
 | [LeepGcStale](#leepgcstale) | ticket | `leep-server gc` has not succeeded in 3 days |
-| [LeepUnreachableGcStale](#leepunreachablegcstale) | ticket | the changeset sweep has not succeeded in 3 days (once it has run) |
+| [LeepUnreachableGcStale](#leepunreachablegcstale) | ticket | the changeset sweep's condemn or collect has not succeeded in 3 days (once it has run) |
 | [LeepChangesetRescueBurst](#leepchangesetrescueburst) | ticket | writers rescue more than one condemned changeset a second for 15 minutes |
 | [LeepChangesetDoomStuck](#leepchangesetdoomstuck) | ticket | writers get 409 on a changeset delete announced and never settled |
 | [LeepGcFenceFlagStuck](#leepgcfenceflagstuck) | ticket | the changeset fence flag has been up for a day |
@@ -2371,7 +2371,10 @@ sweep, ADR 0059) has not exited successfully in 3 days, by the
 `leep_gc_unreachable_collect_last_success_timestamp_seconds`; on a crontab
 not yet changed to [the two job names](OPERATIONS.md#changeset-garbage-collection),
 by `leep_gc_unreachable_last_success_timestamp_seconds`, which a condemn
-that succeeds keeps fresh, so change it. **Ticket.**
+that succeeds keeps fresh, so change it. It also fires when the condemn
+has not succeeded in 3 days, by
+`leep_gc_unreachable_condemn_last_success_timestamp_seconds`: a collect
+with nothing condemned succeeds and deletes nothing. **Ticket.**
 
 **Impact.** Unreachable changesets accumulate as before the sweep existed.
 If a condemn ran and no collect finished since, the fence flag stays up
