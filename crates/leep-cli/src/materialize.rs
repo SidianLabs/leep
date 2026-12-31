@@ -2952,10 +2952,7 @@ mod tests {
         let link = d.path().join("link");
         super::stage(&link, b"t\xff/x", leep_core::FileKind::Symlink).unwrap();
         let md = std::fs::symlink_metadata(&link).unwrap();
-        assert_eq!(
-            crate::status::read_content(&link, &md).unwrap(),
-            b"t\xff/x"
-        );
+        assert_eq!(crate::status::read_content(&link, &md).unwrap(), b"t\xff/x");
     }
 
     /// Removing and pruning stay below the root, whatever path they get.

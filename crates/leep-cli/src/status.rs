@@ -1762,7 +1762,10 @@ mod tests {
         fs::write(d.path().join("a.txt"), b"\xe9t\xe9\nsummer\n").unwrap();
         assert!(!still_conflicted(&wc, "a.txt"));
         fs::write(d.path().join("a.txt"), b"Title\r\n=======\r\n\xff\r\n").unwrap();
-        assert!(!still_conflicted(&wc, "a.txt"), "a heading underline is no marker");
+        assert!(
+            !still_conflicted(&wc, "a.txt"),
+            "a heading underline is no marker"
+        );
     }
 
     /// A link target that is not UTF-8 is read as its bytes: two such
