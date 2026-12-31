@@ -1070,15 +1070,6 @@ fn run_locked(
     }
 }
 
-/// Whether `cmd`'s answer or write depends on the working copy it runs in:
-/// its ref, base or session key. Outside one these take `main`, the
-/// server's default or no session; in one that cannot be read that would
-/// stand in silently. The server-only commands all count (they were
-/// decided as a group); of the others, those that take the ref, base or
-/// session from the working copy when no flag or `LEEP_AGENT_SESSION`
-/// gives it. `whoami`, `watch`, `session list`, `who` without
-/// `--overlaps` and notes by id take only extras from it
-/// ([`takes_extras_from_working_copy`]) and go on with a warning.
 /// The commands of the session group, and `whoami`, that read extras from
 /// the working copy (its ref, base or session) when there is one: in one
 /// that cannot be read they go on without them, with a warning, unless
@@ -1096,6 +1087,15 @@ fn takes_extras_from_working_copy(cmd: &Command) -> bool {
     )
 }
 
+/// Whether `cmd`'s answer or write depends on the working copy it runs in:
+/// its ref, base or session key. Outside one these take `main`, the
+/// server's default or no session; in one that cannot be read that would
+/// stand in silently. The server-only commands all count (they were
+/// decided as a group); of the others, those that take the ref, base or
+/// session from the working copy when no flag or `LEEP_AGENT_SESSION`
+/// gives it. `whoami`, `watch`, `session list`, `who` without
+/// `--overlaps` and notes by id take only extras from it
+/// ([`takes_extras_from_working_copy`]) and go on with a warning.
 fn depends_on_working_copy(cmd: &Command) -> bool {
     use crate::commands::note::NoteCmd;
     use crate::commands::session::SessionCmd;
