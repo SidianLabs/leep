@@ -56,7 +56,7 @@ impl Setup {
         c.cmd(cwd)
             .env("LEEP_LIST_BY_DIFF", if listed { "0" } else { "1" })
             .args(args)
-            .output()
+            .output_locked()
             .unwrap()
     }
 

@@ -14,7 +14,7 @@ use common::*;
 fn gen_token(name: &str, role: &str) -> (String, serde_json::Value) {
     let out = std::process::Command::new(bin("leep-server"))
         .args(["gen-token", "--name", name, "--role", role])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&out, "leep-server gen-token");
     let text = stdout(&out);

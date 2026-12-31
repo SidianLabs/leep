@@ -297,7 +297,7 @@ fn killed_repack_loses_nothing() {
             .env("RUST_LOG", "warn")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_locked()
             .unwrap()
     };
     let published = || pack_files(&stores).iter().any(|f| f.ends_with(".idx"));

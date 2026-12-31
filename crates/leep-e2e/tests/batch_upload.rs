@@ -56,7 +56,7 @@ fn commits_in_batches(stores: &Stores, tmp: &std::path::Path) {
         .cmd(&wc)
         .env("LEEP_SUBMIT", "0")
         .args(["commit", "-m", "one file"])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&out, "commit without a submit");
     assert_eq!((uploads("/v1/blobs/upload"), puts()), (1, 2));
@@ -70,7 +70,7 @@ fn commits_in_batches(stores: &Stores, tmp: &std::path::Path) {
         .env("LEEP_SUBMIT", "0")
         .env("LEEP_BLOB_UPLOAD_BATCH", "0")
         .args(["commit", "-m", "two files"])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&out, "commit without batches");
     assert_eq!((uploads("/v1/blobs/upload"), puts()), (1, 4));

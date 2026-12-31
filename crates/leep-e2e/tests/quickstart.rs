@@ -26,7 +26,7 @@ fn human_token(dir: &Path, name: &str) -> (String, serde_json::Value) {
             "--kind",
             "human",
         ])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&out, "leep-server gen-token");
     let text = stdout(&out);
@@ -82,7 +82,7 @@ impl QuickServer {
             .stdin(Stdio::null())
             .stdout(out.try_clone().unwrap())
             .stderr(out)
-            .spawn()
+            .spawn_locked()
             .expect("spawn leep-server");
         let addr = wait_listening(&mut child, &log, 0, LISTENING);
         let mut s = QuickServer {
@@ -149,7 +149,7 @@ impl Person {
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {
         let t = Instant::now();
-        let out = self.cmd(cwd, args).output().unwrap();
+        let out = self.cmd(cwd, args).output_locked().unwrap();
         // Shown with a failure: which step of the first hour is slow.
         if t.elapsed() > Duration::from_secs(2) {
             eprintln!("slow: leep {args:?} took {:?}", t.elapsed());
@@ -172,7 +172,7 @@ impl Person {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .unwrap();
         child
             .stdin
@@ -426,7 +426,7 @@ fn a_protected_main_is_created_by_its_first_land_and_cannot_be_undone() {
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log)
-        .spawn()
+        .spawn_locked()
         .unwrap();
     let addr = wait_listening(&mut child, &root.join("server.log"), 0, LISTENING);
     let server = QuickServer {

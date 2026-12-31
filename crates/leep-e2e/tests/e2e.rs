@@ -702,7 +702,7 @@ fn server_gc(stores: &Stores, args: &[&str]) -> String {
         .args(["--meta", &stores.meta, "--blobs", &stores.blobs, "gc"])
         .args(args)
         .env("RUST_LOG", "warn")
-        .output()
+        .output_locked()
         .expect("spawn leep-server gc");
     assert_ok(&out, &format!("leep-server gc {args:?}"));
     stdout(&out)
@@ -927,7 +927,7 @@ fn fenced_gc_removes_orphans_and_keeps_live_data() {
     let refused = std::process::Command::new(bin("leep-server"))
         .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
         .args(["gc", "--grace", "0", "--fence", "0s"])
-        .output()
+        .output_locked()
         .unwrap();
     assert!(!refused.status.success());
     assert!(orphan_c.exists());
@@ -1035,7 +1035,7 @@ fn signed_changesets_gate_landing_on_a_protected_ref() {
     let mut cmd = client.cmd(&wc2);
     cmd.args(["commit", "-m", "signed"])
         .env("LEEP_SIGNING_KEY", &keyfile);
-    let out = cmd.output().unwrap();
+    let out = cmd.output_locked().unwrap();
     assert_ok(&out, "leep commit with LEEP_SIGNING_KEY");
     assert!(stderr(&out).contains("signed as alice"), "{}", stderr(&out));
     let landed = client.ok(&wc2, &["land"]);
@@ -1067,7 +1067,7 @@ impl User<'_> {
             .cmd(cwd)
             .env("LEEP_TOKEN", &self.token)
             .args(args)
-            .output()
+            .output_locked()
             .unwrap_or_else(|e| panic!("spawn leep {args:?}: {e}"))
     }
 
@@ -1097,7 +1097,7 @@ impl User<'_> {
 fn gen_token(name: &str, role: &str) -> (String, serde_json::Value) {
     let out = std::process::Command::new(bin("leep-server"))
         .args(["gen-token", "--name", name, "--role", role])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&out, "leep-server gen-token");
     let text = stdout(&out);
@@ -1534,7 +1534,7 @@ fn server_derive_search(stores: &Stores, rev: &str) -> String {
         .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
         .args(["derive-search", rev])
         .env("RUST_LOG", "warn")
-        .output()
+        .output_locked()
         .expect("spawn leep-server derive-search");
     assert_ok(&out, &format!("leep-server derive-search {rev}"));
     stdout(&out)
@@ -2906,7 +2906,7 @@ fn author_falls_back_to_the_token_name_when_nothing_local_names_one() {
         if let Some(a) = author {
             c.env("LEEP_AUTHOR", a);
         }
-        let out = c.args(args).output().unwrap();
+        let out = c.args(args).output_locked().unwrap();
         assert_ok(&out, &format!("leep {args:?}"));
         stdout(&out)
     };
@@ -2953,7 +2953,7 @@ fn land_coordination_checks_the_advertise_url_at_startup() {
             .args(["--land-coordination", "on", "--advertise-url", &advertise])
             .args(["--peer-url-prefix", prefix])
             .env("RUST_LOG", "warn")
-            .output()
+            .output_locked()
             .expect("run leep-server");
         assert!(!out.status.success(), "started with {advertise}");
         format!("{}{}", stdout(&out), stderr(&out))
@@ -3344,7 +3344,7 @@ fn run_two_agents_sessions(stores: &Stores, root: &Path) {
             .env("LEEP_AGENT_SESSION", "b-1")
             .env("LEEP_AGENT_MODEL", "model-b")
             .args(args)
-            .output()
+            .output_locked()
             .unwrap();
         assert_ok(&out, &format!("leep {args:?}"));
         stdout(&out)
@@ -3414,7 +3414,7 @@ fn run_two_agents_sessions(stores: &Stores, root: &Path) {
     let typo = client
         .cmd(&a)
         .args(["session", "update", "--unclaim", "src/nope.rs"])
-        .output()
+        .output_locked()
         .unwrap();
     assert_eq!(typo.status.code(), Some(1), "{typo:?}");
 
@@ -3540,7 +3540,7 @@ fn run_two_agents_notices(stores: &Stores, root: &Path) {
             .cmd(wc)
             .env("LEEP_TOKEN", t)
             .args(args)
-            .output()
+            .output_locked()
             .unwrap();
         assert_ok(&out, &format!("leep {args:?}"));
         stderr(&out)
@@ -3662,7 +3662,7 @@ fn review_requests_and_notes_reach_their_reader_unasked() {
             .cmd(wc)
             .env("LEEP_TOKEN", t)
             .args(args)
-            .output()
+            .output_locked()
             .unwrap();
         assert_ok(&out, &format!("leep {args:?}"));
         (stdout(&out), stderr(&out))
@@ -3785,7 +3785,7 @@ fn an_undeclared_agent_hears_of_a_land_on_its_file() {
             .cmd(&b)
             .env("LEEP_AGENT_SESSION", "b-1")
             .args(args)
-            .output()
+            .output_locked()
             .unwrap();
         assert_ok(&out, &format!("leep {args:?}"));
         stderr(&out)
@@ -3875,7 +3875,7 @@ fn run_two_agents_context(stores: &Stores, root: &Path) {
                 },
             )
             .args(args)
-            .output()
+            .output_locked()
             .unwrap();
         assert_ok(&out, &format!("leep {args:?}"));
         let text = stdout(&out);
@@ -3949,7 +3949,7 @@ fn run_two_agents_context(stores: &Stores, root: &Path) {
                 "Make `parse_token` faster",
                 "src/auth/token.rs",
             ])
-            .output()
+            .output_locked()
             .unwrap();
         assert_ok(&out, "leep --json context");
         serde_json::from_str::<serde_json::Value>(&stdout(&out)).unwrap()
@@ -3999,7 +3999,7 @@ fn run_two_agents_context(stores: &Stores, root: &Path) {
         .cmd(&b)
         .env("LEEP_TOKEN", &bo_t)
         .args(["work", "start", "-t", "Port it", "--ref", "nope"])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&out, "leep work start --ref nope");
     assert!(stdout(&out).contains("already active,"), "{}", stdout(&out));
@@ -4091,7 +4091,7 @@ fn merge_and_revert_record_the_agent_and_hint_the_other_side() {
             .cmd(cwd)
             .env("LEEP_AGENT_MODEL", "test-model")
             .args(args)
-            .output()
+            .output_locked()
             .unwrap();
         assert_ok(&out, &format!("leep {args:?}"));
         stdout(&out)

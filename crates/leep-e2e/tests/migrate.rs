@@ -16,7 +16,7 @@ fn server(stores: &Stores, args: &[&str]) -> std::process::Output {
         .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
         .args(args)
         .env("RUST_LOG", "warn")
-        .output()
+        .output_locked()
         .expect("spawn leep-server")
 }
 
@@ -95,7 +95,7 @@ fn migrate_adopts_an_unversioned_database() {
         .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
         .args(["gc", "--dry-run"])
         .env("LEEP_NO_MIGRATE", "1")
-        .output()
+        .output_locked()
         .unwrap();
     assert!(!out.status.success());
 

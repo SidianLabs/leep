@@ -121,7 +121,7 @@ impl Mirror {
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
-            .spawn()
+            .spawn_locked()
             .expect("spawn leep-git mirror");
         Mirror {
             child: Some(child),
@@ -165,7 +165,7 @@ impl Mirror {
         let out = Command::new(bin("leep-git"))
             .args(["mirror", "status", "--json", "--work-dir"])
             .arg(&self.work)
-            .output()
+            .output_locked()
             .unwrap();
         let v = serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
         (out.status.code().unwrap_or(-1), v)
@@ -386,7 +386,7 @@ impl Person {
             .env("GIT_AUTHOR_EMAIL", "person@example.com")
             .env("GIT_COMMITTER_NAME", "Person")
             .env("GIT_COMMITTER_EMAIL", "person@example.com")
-            .output()
+            .output_locked()
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
@@ -512,7 +512,7 @@ fn assert_remote_only_fast_forwarded(remote: &Path) {
         let ok = Command::new("git")
             .current_dir(remote)
             .args(["merge-base", "--is-ancestor", old, new])
-            .status()
+            .status_locked()
             .unwrap()
             .success();
         assert!(
@@ -1347,7 +1347,7 @@ fn merging_mirror_merges_clean_divergence_and_lands_land_branches() {
     let out = Command::new(bin("leep-git"))
         .args(["mirror", "status", "--work-dir"])
         .arg(&work)
-        .output()
+        .output_locked()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -2103,7 +2103,7 @@ fn mirror_once(server: &Server, remote: &Path, work: &Path, extra: &[&str]) -> (
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdin(Stdio::null())
-        .output()
+        .output_locked()
         .expect("spawn leep-git mirror");
     (
         out.status.code().unwrap_or(-1),

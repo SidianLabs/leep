@@ -29,7 +29,7 @@ fn ready_on_sqlite_without_a_token_even_when_tokens_are_required() {
     let tokens = tmp.path().join("tokens.json");
     let out = std::process::Command::new(bin("leep-server"))
         .args(["gen-token", "--name", "ci", "--role", "write"])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&out, "leep-server gen-token");
     let entry = stdout(&out)
@@ -101,7 +101,7 @@ fn the_metrics_port_says_not_ready_while_the_server_shuts_down() {
     let pid = server.pid().unwrap().to_string();
     let told = std::process::Command::new("kill")
         .args(["-TERM", &pid])
-        .status();
+        .status_locked();
     assert!(told.unwrap().success());
     let body = leep_testkit::wait::wait_for(
         "a 503 on the metrics port",
@@ -122,7 +122,7 @@ fn a_zero_ready_timeout_is_refused_at_startup() {
     let _g = serial();
     let out = std::process::Command::new(bin("leep-server"))
         .args(["--ready-timeout", "0"])
-        .output()
+        .output_locked()
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("greater than zero"));
@@ -166,7 +166,7 @@ fn the_fingerprint_survives_a_restart_and_follows_the_content() {
     let entry = |name: &str| {
         let out = std::process::Command::new(bin("leep-server"))
             .args(["gen-token", "--name", name, "--role", "write"])
-            .output()
+            .output_locked()
             .unwrap();
         assert_ok(&out, "leep-server gen-token");
         let e = stdout(&out)
