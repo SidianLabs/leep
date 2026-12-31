@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use leep_core::api::{
     NoteEntry, Notice, RenameEntry, ReviewOverlapsResponse, FEATURE_REVIEW_OVERLAPS,
 };
-use leep_core::coord::{ancestors, normalize_path, MAX_NOTE_FILTER_ANCHORS, MAX_NOTE_FILTER_PATHS};
+use leep_core::coord::{ancestors, declared_path, MAX_NOTE_FILTER_ANCHORS, MAX_NOTE_FILTER_PATHS};
 use leep_core::outln;
 use leep_core::rename::RenameOptions;
 use leep_core::ChangesetId;
@@ -221,7 +221,7 @@ struct AskedNotes {
 /// above them). Past either the request would be refused whole.
 fn notes_paths<'a>(changed: impl Iterator<Item = &'a str>) -> AskedNotes {
     let mut all: Vec<String> = changed
-        .map(normalize_path)
+        .map(declared_path)
         .filter(|p| !p.is_empty())
         .collect();
     all.sort_unstable();

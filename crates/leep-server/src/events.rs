@@ -24,7 +24,7 @@ use leep_core::api::{
     error_code, event_cursor, parse_event_cursor, CursorExpiredResponse, ErrorResponse,
     EventCursor, EventsResponse, REFUSED_EVENTS,
 };
-use leep_core::coord::{normalize_path, EventKind};
+use leep_core::coord::{declared_path, EventKind};
 use leep_core::Error;
 use leep_derive::events::{
     entry, task_digest, EventFilter, EventsAnswer, SessionScope, Waiter, MAX_FILTER_PATHS, MAX_WAIT,
@@ -108,7 +108,7 @@ fn parse(q: &[(String, String)], headers: &HeaderMap) -> ApiResult<Ask> {
             "after" if !v.is_empty() => ask.after = Some(cursor(v)?),
             "session" if !v.trim().is_empty() => ask.session = Some(v.trim().to_string()),
             "paths" | "path" => {
-                for p in v.split(',').map(normalize_path).filter(|p| !p.is_empty()) {
+                for p in v.split(',').map(declared_path).filter(|p| !p.is_empty()) {
                     leep_core::RepoPath::new(p.clone())?;
                     ask.filter.paths.push(p);
                 }
@@ -429,7 +429,7 @@ mod tests {
             &[("wait", "-1")],
             &[("wait", "soon")],
             &[("kinds", "session.everything")],
-            &[("paths", "/abs")],
+            &[("paths", "a/../b")],
         ] {
             assert!(parse(&q(bad), &h).is_err(), "{bad:?}");
         }
@@ -446,5 +446,25 @@ mod tests {
                 .map(|c| c.seq),
             Some(40)
         );
+    }
+
+    /// A path filter reads empty and `.` components as the other path reads
+    /// do. The forms that name the root keep what they did: the empty ones
+    /// drop out of the list, as an empty path always has, and `.` is still
+    /// refused, so none of them turns a filtered watch into an unfiltered
+    /// one.
+    #[test]
+    fn path_filters_take_the_path_forms_and_the_root_forms_keep_their_answer() {
+        let h = HeaderMap::new();
+        let ask = |v: &str| parse(&[("paths".to_string(), v.to_string())], &h);
+        let a = ask("src//a,/b/./c/,./d").unwrap();
+        assert_eq!(a.filter.paths, ["src/a", "b/c", "d"]);
+        for dropped in ["", "/", "./", "//", " ./ "] {
+            let a = ask(&format!("src,{dropped}")).unwrap();
+            assert_eq!(a.filter.paths, ["src"], "{dropped:?}");
+        }
+        for refused in [".", "/.", "/./", "./.", "src,."] {
+            assert!(ask(refused).is_err(), "{refused:?}");
+        }
     }
 }

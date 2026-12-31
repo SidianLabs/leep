@@ -2484,8 +2484,9 @@ digits and `/._-+,:@%=` is single-quoted, so the hint can be pasted:
 note's own anchor, with no title or body. Staleness is judged at the
 base.
 
-Paths are sent as the server reads them, with surrounding spaces and a
-leading `./` dropped, so a file named ` a.rs` shows the notes on `a.rs`.
+Paths are sent as the server reads them, with surrounding spaces and
+empty and `.` components dropped, so a file named ` a.rs` shows the notes
+on `a.rs`.
 One request takes at most 100 paths and 384 anchors (the paths and the
 directories above them); past either, status asks about the first changed
 paths in sorted order that fit and says so:

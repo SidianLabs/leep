@@ -16,7 +16,7 @@ use leep_core::api::{
 };
 use leep_core::changeset::{EXTRA_AGENT_MODEL, EXTRA_AGENT_SESSION};
 use leep_core::coord::{
-    bound_paths, check_key, check_principal, clean_path, normalize_path, Beat, CoordStore, Session,
+    bound_paths, check_key, check_principal, clean_path, declared_path, Beat, CoordStore, Session,
     SessionEnd, SessionFilter, SessionOrigin, SessionState, SessionUpdate, SweepReport,
     EXPIRE_AFTER_SECS, IDLE_AFTER_SECS, MAX_ACTIVE_PER_PRINCIPAL, MAX_KEY_BYTES, MAX_TITLE_BYTES,
     MAX_TOUCHED_PATHS, TOO_MANY_SESSIONS_MARKER,
@@ -371,7 +371,7 @@ impl Repo {
         u.base = req.base;
         let paths = |v: Option<Vec<String>>| {
             v.map(|v| {
-                let mut v: Vec<String> = v.iter().map(|p| normalize_path(p)).collect();
+                let mut v: Vec<String> = v.iter().map(|p| declared_path(p)).collect();
                 v.sort();
                 v.dedup();
                 v
@@ -420,7 +420,7 @@ impl Repo {
             .clamp(1, MAX_LIST_LIMIT);
         let path = match &q.path {
             Some(p) => {
-                let p = normalize_path(p);
+                let p = declared_path(p);
                 if p.is_empty() {
                     None
                 } else {
