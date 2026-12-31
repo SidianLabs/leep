@@ -5622,3 +5622,82 @@ fn a_new_ref_in_an_empty_repository_needs_no_base() {
     );
     assert_eq!(data(&r)["status"], "landed");
 }
+
+/// A changeset without a parent that is already stored (an older version
+/// made such roots) does not create a ref through `changeset` once the
+/// repository has history: the ref would hold only its files.
+#[test]
+fn a_stored_root_does_not_create_a_ref_through_changeset() {
+    let s = Server::new(config(&start_server()));
+    let root = data(&commit(
+        &s,
+        json!({ "message": "topic", "target_ref": "topic", "create_ref": true,
+                "changes": [{ "path": "t.txt", "content": "t\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let main = data(&commit(
+        &s,
+        json!({ "message": "main", "create_ref": true,
+                "changes": [{ "path": "a.txt", "content": "a\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = commit(
+        &s,
+        json!({ "changeset": root, "target_ref": "review/r", "create_ref": true }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    let t = text(&r);
+    for want in [
+        format!("nothing was landed: changeset {root} has no parent, so it has no history in common with this repository, and landing it would create `review/r` holding only its own files"),
+        format!("read the files at {main} (the head of `main`)"),
+    ] {
+        assert!(t.contains(&want), "{want:?} in {t}");
+    }
+    let refs = data(&call(&s, "leep_refs", json!({})));
+    assert!(refs["refs"].get("review/r").is_none(), "{refs}");
+}
+
+/// A repository with history on other refs and no `main` is not empty: a
+/// new ref without a base is refused, naming no head, and so is a stored
+/// root onto a new ref. The first land onto `main` stays free (with
+/// create_ref, as other refs exist).
+#[test]
+fn refs_without_main_are_not_an_empty_repository() {
+    let s = Server::new(config(&start_server()));
+    let root = data(&commit(
+        &s,
+        json!({ "message": "topic", "target_ref": "topic", "create_ref": true,
+                "changes": [{ "path": "t.txt", "content": "t\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = commit(
+        &s,
+        json!({ "message": "x", "target_ref": "review/x", "create_ref": true,
+                "changes": [{ "path": "x.txt", "content": "x\n" }] }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    let t = text(&r);
+    assert!(
+        t.contains("The repository has refs but no `main`: leep_refs lists them."),
+        "{t}"
+    );
+    assert!(!t.contains(&root), "{t}");
+    let r = commit(
+        &s,
+        json!({ "changeset": root, "target_ref": "review/q", "create_ref": true }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    assert!(text(&r).contains("leep_refs lists them"), "{}", text(&r));
+    let r = commit(
+        &s,
+        json!({ "message": "main", "create_ref": true,
+                "changes": [{ "path": "a.txt", "content": "a\n" }] }),
+    );
+    assert_eq!(data(&r)["status"], "landed");
+}
