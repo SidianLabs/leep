@@ -27,18 +27,26 @@ fn main() -> ExitCode {
     );
     let server = Server::new(cfg);
     let mut out = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
-        let line = match line {
-            Ok(l) => l,
+    let mut input = io::stdin().lock();
+    let mut buf = Vec::new();
+    loop {
+        // Bytes, not `lines()`: a line that is not UTF-8 is answered as a
+        // parse error instead of ending the session.
+        buf.clear();
+        match input.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
             Err(e) => {
                 eprintln!("leep-mcp: stdin error: {e}");
                 return ExitCode::from(1);
             }
-        };
-        if line.trim().is_empty() {
+        }
+        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if std::str::from_utf8(line).is_ok_and(|l| l.trim().is_empty()) {
             continue;
         }
-        if let Some(reply) = server.handle_line(&line) {
+        if let Some(reply) = server.handle_bytes(line) {
             if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() {
                 return ExitCode::from(1);
             }
