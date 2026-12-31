@@ -362,6 +362,49 @@ async fn tombstones_hide_packed_objects_and_a_full_repack_drops_them() {
     assert_eq!(index_of(dir.path()).len(), 8);
 }
 
+/// The first repack makes `packs/` and deletes the loose copies it packed:
+/// the store root, which holds the new directory's entry, is synced before
+/// the first loose copy is removed.
+#[tokio::test]
+async fn the_first_repack_syncs_the_store_root_before_removing_loose_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let writer = FsBlobStore::new(&root);
+    let vs = versions(3);
+    let mut hashes = Vec::new();
+    for v in &vs {
+        hashes.push(writer.put(v.clone()).await.unwrap());
+    }
+    assert!(!root.join("packs").exists() || pack_ids(&root).is_empty());
+    let before = crate::packset::synced::count(&root);
+    let at_removal = Arc::new(Mutex::new(None));
+    let seen = at_removal.clone();
+    let root2 = root.clone();
+    let opts = RepackOptions {
+        hook: Some(Arc::new(move |s| {
+            if s == RepackStep::RemovingLoose(1) {
+                *seen.lock().unwrap() = Some(crate::packset::synced::count(&root2));
+            }
+            Ok(())
+        })),
+        ..RepackOptions::default()
+    };
+    let store = FsBlobStore::new(&root);
+    let report = store
+        .repack_publish(chain_hints(&hashes), opts)
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(report.loose_removed, 3);
+    let synced = at_removal.lock().unwrap().expect("loose copies removed");
+    assert!(
+        synced > before,
+        "the root was not synced before a loose copy went"
+    );
+}
+
 #[tokio::test]
 async fn a_corrupt_pack_entry_is_a_storage_error_not_wrong_bytes() {
     let dir = tempfile::tempdir().unwrap();
@@ -507,6 +550,45 @@ async fn hand_written_pack_reads() {
         let idx = index_of(dir.path());
         assert_eq!(idx.magic(), pack::IDX_MAGIC);
         assert_eq!(idx.find(&hd).unwrap().modified, 2_000);
+    }
+}
+
+/// A pack whose index names a wrong length for an object reads as a
+/// storage error, in either index layout, not a panic or an abort.
+#[tokio::test]
+async fn a_wrong_length_in_the_index_is_a_storage_error() {
+    let base = b"the quick brown fox jumps over the lazy dog".repeat(4);
+    let whole = pack::compress_whole(&base, 3).unwrap();
+    let mut packfile = b"LEEPPAK1".to_vec();
+    packfile.extend_from_slice(&whole);
+    let hb = Hash::of_blob(&base);
+    let pack_len = packfile.len() as u64;
+    let pack_hash = *blake3::hash(&packfile).as_bytes();
+    for len in [u64::MAX, base.len() as u64 + 1] {
+        let entries = vec![IdxEntry {
+            hash: hb,
+            offset: 8,
+            stored_len: whole.len() as u64,
+            len,
+            base: None,
+            modified: 1_000,
+        }];
+        for idx in [
+            pack::encode_idx1(pack_len, pack_hash, &entries),
+            PackIndex::encode(pack_len, pack_hash, &entries).unwrap(),
+        ] {
+            let id = pack::pack_id(&idx);
+            let dir = tempfile::tempdir().unwrap();
+            let packs = dir.path().join("packs");
+            std::fs::create_dir_all(&packs).unwrap();
+            std::fs::write(packs.join(format!("{id}.pack")), &packfile).unwrap();
+            std::fs::write(packs.join(format!("{id}.idx")), &idx).unwrap();
+            let store = FsBlobStore::with_decoded_cache(dir.path(), 0);
+            match store.get(&hb).await {
+                Err(Error::Storage(msg)) => assert!(msg.contains("corrupt"), "{msg}"),
+                other => panic!("expected a storage error, got {other:?}"),
+            }
+        }
     }
 }
 

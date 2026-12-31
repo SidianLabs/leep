@@ -941,6 +941,9 @@ impl FsBlobStore {
             garbage_removed: remove_unpublished(&dir)?,
             ..RepackReport::default()
         };
+        // The first repack makes `packs/`: the loose copies it deletes are
+        // only as safe as the directory's own entry.
+        self.sync_packs_entry()?;
         step(&opts, RepackStep::Started)?;
 
         let view = self.packs.rescan(ScanReason::Repack)?;

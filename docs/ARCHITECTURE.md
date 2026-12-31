@@ -1149,7 +1149,11 @@ land_coordinated(cs, ref):  loop until answered (at most 30 s, then 409):
 ```
 A lease lives 2 s (the TTL) from its last renewal, and only then may another
 server take it; a holder trusts it until the store-reported time left, less
-one renew interval (500 ms), counted from when it sent that renewal. Lease
+one renew interval (500 ms), counted from when it sent that renewal. A
+holder releases a lease 30 s after its last land routed or attempt started,
+or 120 s while the ref has a leader running, so one long attempt keeps it
+and a hung one does not. The 30 s count starts again when the leader
+stops. Lease
 calls use connections of their own, so a renewal never waits behind data
 traffic. So do batch leaders
 ([ADR 0067](adr/0067-reserved-land-connections.md)): the leader runs in
