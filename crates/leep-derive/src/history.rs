@@ -748,6 +748,10 @@ mod read_ahead_tests {
         /// Reads out now, and the most there were at once.
         out: AtomicUsize,
         most_out: AtomicUsize,
+        /// A changeset whose row reads as damaged: any read of it fails.
+        damaged: std::sync::Mutex<Option<ChangesetId>>,
+        /// Reads that failed on it.
+        damaged_reads: AtomicUsize,
     }
 
     /// A read that is out.
@@ -764,6 +768,15 @@ mod read_ahead_tests {
             let now = self.out.fetch_add(1, Ordering::Relaxed) + 1;
             self.most_out.fetch_max(now, Ordering::Relaxed);
             Out(self)
+        }
+
+        fn damaged(&self, ids: &[ChangesetId]) -> Result<()> {
+            let bad = *self.damaged.lock().unwrap();
+            if bad.is_some_and(|b| ids.contains(&b)) {
+                self.damaged_reads.fetch_add(1, Ordering::Relaxed);
+                return Err(Error::Storage("damaged changeset row".into()));
+            }
+            Ok(())
         }
 
         async fn refuse_nth(&self) -> Result<()> {
@@ -793,6 +806,7 @@ mod read_ahead_tests {
             let _out = self.out();
             self.singles.fetch_add(1, Ordering::Relaxed);
             self.changesets.fetch_add(1, Ordering::Relaxed);
+            self.damaged(std::slice::from_ref(id))?;
             self.inner.get_changeset(id).await
         }
         async fn get_changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>> {
@@ -804,6 +818,7 @@ mod read_ahead_tests {
                 return Err(Error::Storage("no batches".into()));
             }
             self.refuse_nth().await?;
+            self.damaged(ids)?;
             self.inner.get_changesets(ids).await
         }
         async fn list_changesets(
@@ -891,6 +906,8 @@ mod read_ahead_tests {
             refused: AtomicUsize::new(0),
             out: AtomicUsize::new(0),
             most_out: AtomicUsize::new(0),
+            damaged: std::sync::Mutex::new(None),
+            damaged_reads: AtomicUsize::new(0),
         });
         (Repo::new(Arc::new(MemoryBlobStore::new()), p.clone()), p)
     }
@@ -1400,6 +1417,62 @@ mod read_ahead_tests {
             batches <= 4 * (2 * chain.len().div_ceil(per) + 2),
             "{batches} reads of {per}"
         );
+    }
+
+    /// A damaged row past where a read's answer ends can fail the whole
+    /// batched read (the default reads every id; SQLite and Postgres when
+    /// they decode it in a part side by side). The read-ahead then leaves
+    /// the walk to read singly, and a walk that stops before the damaged
+    /// changeset answers everything before it.
+    #[tokio::test]
+    async fn a_damaged_changeset_read_ahead_fails_no_step_before_it() {
+        let (r, p) = probe(false);
+        let mut chain: Vec<ChangesetId> = Vec::new();
+        for n in 0..400 {
+            let ps: Vec<ChangesetId> = chain.last().copied().into_iter().collect();
+            let body = n.to_string();
+            chain.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], "m").await);
+        }
+        let tip = *chain.last().unwrap();
+        *p.damaged.lock().unwrap() = Some(chain[chain.len() - 111]);
+        let want: Vec<ChangesetId> = chain.iter().rev().take(100).copied().collect();
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let mut walk = Walk::start(&cold, tip, false, chain.len()).await.unwrap();
+        let mut seen = Vec::new();
+        while seen.len() < want.len() {
+            let step = walk.next(&cold, chain.len() - seen.len()).await.unwrap();
+            seen.push(step.expect("a step").id);
+        }
+        assert_eq!(seen, want);
+        assert!(
+            p.damaged_reads.load(Ordering::Relaxed) > 0,
+            "a batch read ahead to the damaged changeset"
+        );
+    }
+
+    /// The same for range derivation's reads: when the read within its
+    /// budget fails on a damaged row past the budget, the changesets up to
+    /// the budget are read singly, and the damaged one is not.
+    #[tokio::test]
+    async fn a_read_within_falls_back_to_single_reads_up_to_its_budget() {
+        let (r, p) = probe(false);
+        let mut chain: Vec<ChangesetId> = Vec::new();
+        for n in 0..10 {
+            let ps: Vec<ChangesetId> = chain.last().copied().into_iter().collect();
+            let body = n.to_string();
+            chain.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], "m").await);
+        }
+        let mut first = Vec::new();
+        for &id in &chain[..3] {
+            first.push(r.get_changeset(id).await.unwrap());
+        }
+        let budget: usize = first.iter().map(leep_core::heap_size::changeset_held).sum();
+        *p.damaged.lock().unwrap() = Some(chain[7]);
+        let got = crate::derived::get_changesets_within(&r, &chain, budget)
+            .await
+            .unwrap();
+        assert_eq!(got, first);
+        assert_eq!(p.damaged_reads.load(Ordering::Relaxed), 1, "the batch only");
     }
 
     #[tokio::test]

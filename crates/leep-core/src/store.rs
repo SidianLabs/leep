@@ -695,6 +695,12 @@ pub trait MetaStore: Send + Sync + 'static {
     /// budget: what one call holds decoded is at most twice the budget and
     /// one changeset per part it decodes side by side.
     ///
+    /// A damaged row past where the answer ends can still fail the whole
+    /// call: always with the default, and on SQLite and Postgres when a
+    /// part decoded side by side reaches it. Callers then read one by one
+    /// (the log's read-ahead and range derivation both do), so their
+    /// answers stay right.
+    ///
     /// The default reads them all with one
     /// [`get_changesets`](Self::get_changesets) and answers the prefix, so
     /// a wrapper that counts or fails those calls sees one; it bounds
