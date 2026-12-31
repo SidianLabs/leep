@@ -704,10 +704,12 @@ impl Decoder<'_> {
                 Ok(Slot::Name(name))
             }
             d => {
-                let p = *prev_pos + d as i64;
-                if p > u32::MAX as i64 {
+                // Checked as read: `prev_pos` is at most `u32::MAX`, so the
+                // room left fits, and a larger `d` cannot wrap or go negative.
+                if d > (u32::MAX as i64 - *prev_pos) as u64 {
                     return Err(bad("position out of range"));
                 }
+                let p = *prev_pos + d as i64;
                 *prev_pos = p;
                 Ok(Slot::Pos(p as u32))
             }
@@ -1162,5 +1164,56 @@ impl RawNode {
             (_, Some(_)) => Err("is a patch on a row of another shape".into()),
             (_, None) => Err("is a patch without its base".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    use leep_core::Hash;
+
+    /// Decode one slot from `d`, after a slot at `prev`.
+    fn pos_after(prev: i64, d: u64) -> Result<Slot> {
+        let mut b = Vec::new();
+        put_varint(&mut b, d);
+        let mut dec = Decoder {
+            r: Reader { b: &b, pos: 0 },
+            cs: ChangesetId(Hash([1; 32])),
+            part: 0,
+            table: &[],
+            node: None,
+        };
+        let (mut prev_pos, mut prev_new) = (prev, String::new());
+        dec.slot(&mut prev_pos, &mut prev_new)
+    }
+
+    /// A step past `u32::MAX` is refused, however large, and never wraps
+    /// into a valid or earlier position.
+    #[test]
+    fn a_position_past_u32_max_is_refused() {
+        let max = u32::MAX as u64;
+        for (prev, d) in [
+            (-1, i64::MAX as u64),
+            (-1, i64::MAX as u64 + 1),
+            (-1, u64::MAX),
+            (-1, max + 2),
+            (0, max + 1),
+            (5, i64::MAX as u64),
+            (max as i64, 1),
+        ] {
+            let e = pos_after(prev, d).err();
+            assert!(
+                e.as_ref()
+                    .is_some_and(|e| e.to_string().contains("position out of range")),
+                "{prev} + {d}: {e:?}"
+            );
+        }
+        assert!(matches!(pos_after(-1, 1), Ok(Slot::Pos(0))));
+        assert!(matches!(pos_after(-1, max + 1), Ok(Slot::Pos(u32::MAX))));
+        assert!(matches!(pos_after(0, max), Ok(Slot::Pos(u32::MAX))));
+        assert!(matches!(
+            pos_after(max as i64 - 1, 1),
+            Ok(Slot::Pos(u32::MAX))
+        ));
     }
 }

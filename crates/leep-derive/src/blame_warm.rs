@@ -254,7 +254,8 @@ impl Repo {
             .into_iter()
             .map(|b| b.and_then(|b| String::from_utf8(b.to_vec()).ok()));
         let (Some(Some(old_text)), Some(Some(new_text))) = (texts.next(), texts.next()) else {
-            // A request's blame fails on a version that is not UTF-8.
+            // A request's blame fails on a new version that is not UTF-8,
+            // and an old one has no cached row.
             return Ok(Extended::Skipped);
         };
         let past = |size: u64, text: &str| {

@@ -2389,7 +2389,14 @@ could credit lines to a merged branch's changesets that never had them. It
 needs no warming: blames are cached when asked for, so the first blame of
 each file after the upgrade computes it again, and `repair drop --kind blame`
 and `--kind blame-v2` (or `upgrade-index --drop-retired`) delete the old rows
-once no old server runs. The warmer derives the new
+once no old server runs. A server that ran a build of main from 29 December
+2026 until blame went on past versions that are not UTF-8 (ADR 0065,
+amended 2026-12-31) may hold `blame-v3` rows with the old credits for a
+merge's side or a rename's source above such a version: run
+`leep-server repair drop --kind blame-v3` once, after no older server runs;
+blames are cached again when asked for.
+
+The warmer derives the new
 index in the background after the new servers start; on a long history,
 rederive first if path queries must not wait for it:
 
@@ -3747,12 +3754,31 @@ leep-server gc --unreachable --collect-only \
 ```cron
 # `sudo crontab -u leep -e`
 PATH=/usr/local/bin:/usr/bin:/bin
-13 2 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc_unreachable leep-env leep-server gc --unreachable --condemn-only
-43 2 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc_unreachable leep-env leep-server gc --unreachable --collect-only --metrics-file /var/lib/node_exporter/textfile/leep_gc_sweep.prom
+13 2 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc_unreachable_condemn leep-env leep-server gc --unreachable --condemn-only
+43 2 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc_unreachable_collect leep-env leep-server gc --unreachable --collect-only --metrics-file /var/lib/node_exporter/textfile/leep_gc_sweep.prom
 ```
 
-The sweep's metrics file must not be `leep_gc_unreachable.prom`: the wrapper
-writes that one, with when the job last ran and succeeded.
+Each job has its own wrapper name, so each has its own file
+(`leep_gc_unreachable_condemn.prom`, `leep_gc_unreachable_collect.prom`)
+with when it last ran and succeeded and its exit code.
+[LeepUnreachableGcStale](RUNBOOKS.md#leepunreachablegcstale) reads both,
+each on its own: under one name, a condemn that succeeds every night refreshed
+the last success that a collect failing every night left alone. The sweep's
+metrics file must not be one of the wrapper's files.
+
+**A crontab that runs both jobs as `gc_unreachable`**, as these lines did
+before, is not protected from that masking until it is changed: a condemn
+that succeeds keeps the shared name fresh. Change it to the lines above,
+then, once the new collect has succeeded (its
+`leep_gc_unreachable_collect_last_success_timestamp_seconds` line is in
+`leep_gc_unreachable_collect.prom`), delete the old file from the wrapper's
+text-file directory (`LEEP_TEXTFILE_DIR`, by default
+`/var/lib/node_exporter/textfile`):
+`rm /var/lib/node_exporter/textfile/leep_gc_unreachable.prom`. The rule falls
+back to the old name only where the collect's series is missing, so the
+old file left on disk hides nothing while the collect writes its own, but
+it would answer for the collect if that file went missing, and its exit
+code would stay reported.
 
 Defaults: `--changeset-grace 7d`, `--fence 15m`, `--batch 500`,
 `--rate 500` (changesets deleted a second), `--max-delete 100000` (the rest
@@ -4731,7 +4757,7 @@ PATH=/usr/local/bin:/usr/bin:/bin
 ### Restoring
 
 ```sh
-leep-server restore --from /backups/leep                     # the newest sealed snapshot
+leep-server restore --from /backups/leep                     # the newest sealed snapshot, by its manifest's time
 leep-server restore --from /backups/leep --snapshot 20261016T021000Z
 leep-server restore --from /backups/leep --blobs-from s3://my-backups?region=us-east-1
 ```
@@ -4780,12 +4806,15 @@ Refusals, which are the point:
 
 | Message | Meaning | What to do |
 |---|---|---|
-| `destination metadata store is not empty` | The target database has data | Restore into a fresh database; `--force` deletes what is there, in the same transaction, only after you have stopped every server that uses it |
+| `destination metadata store is not empty` | The target database has data; it is found out without migrating it or creating a schema, so a database of an older version is not migrated (an SQLite file in WAL mode may still get its side files or a checkpoint from being opened) | Restore into a fresh database; `--force` deletes what is there, in the same transaction, only after you have stopped every server that uses it |
 | `destination blob store is not empty` | Blobs already there | `--resume` continues an interrupted restore (metadata must still be empty); `--force` allows it anyway |
 | `newer than this server (vN)` | The backup's schema is newer than this binary | Restore with the newer `leep-server` (ADR 0023); never edit the backup |
 | `does not match its manifest` | `meta.db` was damaged or replaced | Use another snapshot |
 | `closure check failed` / `was skipped` | The backup was sealed with problems, or without a check, and no `backup-verify` of it against these blobs passed since | Run `backup-verify` with the same `--from`, `--snapshot` and `--blobs-from`, then restore again; use another snapshot; or `--accept-failed-check` after reading the problems |
 | `manifest format N` | Written by a newer Leep | Use a newer `leep-server` |
+| `snapshot manifest(s) that cannot be read` | A sealed snapshot's `manifest.json` is damaged, so which snapshot is newest is not known; the newest readable one is named | Pass `--snapshot` with the one to restore, after looking at the damaged one |
+| `holds no blobs` | The blob source (the pool, or `--blobs-from`) is empty or does not exist, but the backup copied blobs; nothing was restored | Pass `--blobs-from` with the store that holds the blobs |
+| `fewer than the N it held` | The pool lists fewer objects than it held when the snapshot was taken; it keeps every object it was given (packs may be pruned, their objects are kept in other packs), so objects were lost from it | Restore with `--blobs-from` from another copy; or `--accept-failed-check` to load the metadata anyway, and read the check that follows |
 
 An older schema is not a refusal: it is migrated on a scratch copy and loaded
 (ADR 0023), so a backup from before an upgrade restores into the new version.

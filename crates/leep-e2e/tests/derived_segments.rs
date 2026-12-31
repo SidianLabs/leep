@@ -519,17 +519,33 @@ fn restore_drill_with_a_manifest_ahead_of_the_blob_copy() {
     drop(repo);
 
     let dest = Stores::sqlite(&root.join("restored"));
-    let out = server_cmd(
-        &dest,
-        &[
+    let restore = |more: &[&str]| {
+        let mut args = vec![
             "restore",
             "--from",
             out_dir.to_str().unwrap(),
             "--snapshot",
             &name,
             "--json",
-        ],
-    );
+        ];
+        args.extend_from_slice(more);
+        server_cmd(&dest, &args)
+    };
+    // The pool now holds fewer objects than the snapshot found in it, which
+    // a real pool never does (it keeps every object it was given), so the
+    // restore is refused before any metadata is loaded.
+    let out = restore(&[]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("fewer than the"), "{}", stderr(&out));
+    rt().block_on(async {
+        let meta = leep_meta::open_meta_store(&dest.meta).await.unwrap();
+        assert!(meta.list_refs().await.unwrap().is_empty());
+        assert!(meta.list_changesets(None, 1).await.unwrap().is_empty());
+    });
+    // This drill removes the blobs by hand to stand for a manifest ahead of
+    // the blob copy, so the operator's override is what lets it go on. The
+    // refused try left its blobs in the target, hence --resume.
+    let out = restore(&["--accept-failed-check", "--resume"]);
     assert_ok(&out, "restore");
     // Rows of the lost segment's keys read as missing: noted, not damage.
     let got = values(&dest, &made);

@@ -241,7 +241,28 @@ answers computed the old way must not be served for the new semantics.
   exits 0; the MCP tool `leep_blame` puts it above the lines.
 - **Non-UTF-8 versions.** One on the blamed file's first-parent line fails
   the blame (`Invalid`), as before. One reached through a merge or rename
-  is not followed: the merge keeps those lines.
+  is not followed: the merge keeps those lines. *Amended 2026-12-31:* only
+  the blamed version itself failing fails the blame. One below it on the
+  first-parent line is not followed either, like a rename source: the
+  version made from it is credited as if it had no such parent (its own
+  lines, or a good side's where a merge's side keeps them), as `log -L`
+  (ADR 0144) ends them there. A version that is not UTF-8 counts as
+  complete, as nothing below it is followed: a cut or a version past the
+  limits below it costs no line, while one above or beside it is still a
+  cut. Walks below such a version are still made: they count towards the
+  walk limit and are made again by each request, as the version is never
+  cached, so a file with very many merges below such versions can stay
+  incomplete through the walks they take from the others. The answer is the same wherever a request starts, so it is cached
+  and checkpointed like any other. Nothing is added to `cut`, whose reasons
+  name the server's limits, as for a rename source or merge side that is
+  not text. Credits change in two cases besides blames that used to fail:
+  a merge's side, or a rename's source, whose last version is good and an
+  older one is not UTF-8 was itself failed and so not followed (the merge
+  or renamed file kept the lines); it is now followed. Rows of `blame-v3`
+  written by builds of main from 29 December 2026 until this change may
+  hold the old credits: such a server runs `repair drop --kind blame-v3`
+  once no older server runs. The kind is not renamed: `blame-v3` came to
+  main on 29 December 2026, and only builds of main since then wrote it.
 - **Derived data.** The cache moves from `blame` to `blame-v2` (same key and
   encoding, new meaning). `blame` is listed as a retired kind:
   `repair drop --kind blame` and `upgrade-index --drop-retired` delete its
