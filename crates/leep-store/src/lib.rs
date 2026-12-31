@@ -31,6 +31,8 @@ mod retire;
 mod retire_tests;
 pub mod sync;
 mod tmpfile;
+#[cfg(test)]
+mod tomb_read_tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
