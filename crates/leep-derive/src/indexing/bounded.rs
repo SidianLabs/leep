@@ -958,7 +958,8 @@ impl Repo {
         id: ChangesetId,
         path: &str,
     ) -> Result<(ChangesetInfo, Vec<ChangesetId>)> {
-        let path = path.trim_matches('/');
+        let path = leep_core::path::normalize(path);
+        let path = path.as_ref();
         let missing = || Error::NotFound(format!("path {path:?} at {id}"));
         let b = self.bounded.clone().expect("a bounded handle");
         let changed: Option<Vec<ChangesetId>> = if !b.unindexed.contains(&id) {
@@ -1307,7 +1308,7 @@ impl Repo {
                 self.search_page_at(rev, id, q, pos.as_ref()).await?,
             ));
         }
-        let path = crate::search::normal_search_path(&q.path);
+        let path = leep_core::path::normalize(&q.path).into_owned();
         let need = Need::Search {
             at: id,
             start: self.search_start(id, &path).await?,

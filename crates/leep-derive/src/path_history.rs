@@ -1774,7 +1774,8 @@ impl Repo {
         from: &LogFrom,
     ) -> Result<LogPageRaw<E>> {
         let _running = self.read_load.enter();
-        let path = path.trim_matches('/');
+        let path = leep_core::path::normalize(path);
+        let path = path.as_ref();
         RepoPath::new(path)?;
         let at_tip = Repo::under(
             &[id],
@@ -1887,7 +1888,8 @@ impl Repo {
         id: ChangesetId,
         path: &str,
     ) -> Result<(ChangesetInfo, Vec<ChangesetId>)> {
-        let path = path.trim_matches('/');
+        let path = leep_core::path::normalize(path);
+        let path = path.as_ref();
         let missing = || Error::NotFound(format!("path {path:?} at {id}"));
         let entry = self.history_entry(id, path).await?.ok_or_else(missing)?;
         let mut newest = Vec::new();
