@@ -1161,43 +1161,36 @@ while it runs.
 - **Test executables in batches.** `cargo test` links every test
   executable it selects before it runs the first one, and each
   integration test file is an executable of its own that carries the
-  whole crate and its dependencies. With the settings above,
-  leep-server's are about 90 MB each and it has 68 test files, so
-  `cargo test -p leep-server` needs about 6 GB at once on top of the
-  build; `cargo test --workspace` needs that and every other crate's
-  together. On a box with a few GB free, `-j1` does not help (it lowers
-  memory, not the disk total): run the unit tests on their own and the
-  test files of leep-server and leep-e2e a few at a time, deleting each
-  batch's test executables, and only those, before the next.
+  whole crate and its dependencies. With the settings above
+  (`CARGO_INCREMENTAL=0`, no debug info), leep-server's are about 90 MB
+  each and it has 68 test files, so `cargo test -p leep-server` needs
+  about 6 GB at once on top of the build; leep-cli has 89 test files,
+  and `cargo test --workspace` needs every crate's together. On a box
+  with a few GB free, `-j1` does not help (it lowers memory, not the disk
+  total). There, replace the line `cargo test --workspace --exclude
+  leep-e2e &&` of the recipe above with
 
   ```sh
-  # test_batches PACKAGE [TEST ...]: PACKAGE's test files six at a time
-  # (all of them when none are named), each batch's test executables
-  # deleted after it runs. Returns 1 if any batch failed.
-  test_batches() {
-    pkg=$1; shift
-    [ $# -gt 0 ] || set -- $(cd "crates/$pkg/tests" &&
-      ls *.rs */main.rs 2>/dev/null | sed 's,/main\.rs$,,; s,\.rs$,,')
-    failed=0
-    while [ $# -gt 0 ]; do
-      args=
-      for _ in 1 2 3 4 5 6; do [ $# -gt 0 ] || break; args="$args --test $1"; shift; done
-      exes=$(cargo test -p "$pkg" $args --no-run --message-format=json |
-        jq -r 'select(.profile.test == true and .executable != null) | .executable')
-      cargo test -p "$pkg" $args --no-fail-fast || failed=1
-      rm -f $exes
-    done
-    return $failed
-  }
-  cargo test -p leep-server --lib && test_batches leep-server
-  cargo build --workspace && test_batches leep-e2e e2e events admission ready reload verify mirror
+  cargo test --workspace --exclude leep-e2e --exclude leep-server --exclude leep-cli &&
+    scripts/test-batches.sh --units leep-server &&
+    scripts/test-batches.sh --units leep-cli &&
   ```
 
-  The list comes from cargo's own build messages, so the loop removes the
-  test executables it built and nothing else: not the `leep` and
-  `leep-server` binaries the e2e tests run (`profile.test` is false for
-  them), and nothing another run in the same target dir uses. A batch of
-  six leep-server files peaks at about 550 MB.
+  and the `cargo test -p leep-e2e --test ...` line with
+  `scripts/test-batches.sh leep-e2e e2e events admission ready reload
+  verify mirror`. `scripts/test-batches.sh` runs a package's test files
+  six at a time (`--size N`), all of them when none are named, and
+  deletes each batch's test executables before the next; `--units` first
+  runs the unit and doc tests, as `cargo test -p` would. It takes the
+  executables from cargo's own build messages and deletes only those
+  under the target dir's `deps`, so the `leep` and `leep-server` binaries
+  the e2e tests run stay. Nothing else may build or run in the same
+  target dir meanwhile. For leep-e2e it builds the workspace once and
+  sets `LEEP_E2E_BIN_DIR`, since without it the harness runs `cargo test
+  --workspace --no-run` itself and links every test executable again. A
+  batch that does not build counts as failed and the next one runs; a
+  test name the package does not have is an error. A batch of six
+  leep-server files peaks at about 550 MB.
 - **A full disk is not a failed test.** Treat `os error 28` and the LLVM
   IO failure as an infrastructure error: free space and rerun, and post
   nothing for that changeset rather than `fail`.
