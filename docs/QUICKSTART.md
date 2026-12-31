@@ -236,7 +236,10 @@ changed paths are asked.
 
 ## 7. Do a review
 
-As the reviewer (`bob` here), from anywhere:
+As the reviewer (`bob` here), in a working copy of the repository. Outside
+one, name the server with `--server $SERVER` (or set `LEEP_SERVER`): the
+stored login holds a token for the host, not which repository to ask, so a
+command there fails with `no server given`.
 
 ```console
 $ leep review inbox
@@ -327,7 +330,10 @@ agent of `alice/w1` made with `--review` (`leep auth agent r1 --review`,
 run with alice's own login), unless the review policy sets `"lineage": {"siblings": true}`
 ([ADR 0113](adr/0113-review-lineage-and-stale-sessions.md)). So on a ref
 that needs review, one person with agents needs a second person, or a
-sibling reviewer agent where the policy allows it.
+sibling reviewer agent where the policy allows it. The refusal's hint to
+use a token that may do this means one outside that line: logging in
+again as `alice`, or with another of her agents' tokens, is refused the
+same way.
 
 Then tell others what the agent is doing, so they see it before it lands:
 

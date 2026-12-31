@@ -25,7 +25,7 @@ over it. `LEEP_NO_VERSION_CHECK=1` in the server's environment silences it.
 |---|---|
 | `LEEP_SERVER` | Server URL, e.g. `http://127.0.0.1:7070` (required) |
 | `LEEP_TOKEN` | Bearer token (default: the one `leep auth login` stored for this server). A `read` token makes the agent read-only |
-| `LEEP_AUTHOR` | Author on commits (default `$USER`, else `agent`) |
+| `LEEP_AUTHOR` | Author on commits (default `$USER`, else `agent`). Set it for each agent: otherwise every MCP agent run by one OS user shows that login name as the author, and only `agent.session` and the token's name tell them apart |
 | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION` | Recorded as `agent.model` / `agent.session` on every commit |
 | `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Optional defaults for `agent.prompt` / `agent.tests` |
 | `LEEP_CACHE_DIR` | Blob cache directory (shared with the `leep` CLI). One that cannot be written does not fail reads: files come from the server each time, and stderr says so once |
