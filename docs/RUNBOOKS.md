@@ -54,6 +54,7 @@ every runbook.
 | [LeepMirrorDown](#leepmirrordown) | page | a git mirror's metrics endpoint has not been scrapable for 5 minutes |
 | [LeepMirrorLagging](#leepmirrorlagging) | page | a mirrored ref has differed between Leep and git for 10 minutes while the mirror retries |
 | [LeepMirrorStuck](#leepmirrorstuck) | ticket | a mirrored ref is diverged, rewound, refused, remote-ahead or deleted in Leep for 15 minutes |
+| [LeepMirrorLandBranchFailing](#leepmirrorlandbranchfailing) | ticket | a land branch has stayed on the remote for an hour because it conflicts or was refused |
 | [LeepBackupStale](#leepbackupstale) | ticket | no backup has passed its check for 2 days (or ever) |
 | [LeepBackupCheckFailed](#leepbackupcheckfailed) | ticket | the newest backup is sealed but did not pass its check |
 | [LeepBackupSlow](#leepbackupslow) | ticket | backup duration is growing week on week |
@@ -2369,7 +2370,9 @@ the job's flags and the servers' `--request-timeout`, and the store sizes.
 
 **Meaning.** `leep-server gc --unreachable` (the changeset sweep, ADR 0059)
 has not exited successfully in 3 days, by the [wrapper](#cron-wrappers)'s
-`leep_gc_unreachable_last_success_timestamp_seconds`. **Ticket.**
+`leep_gc_unreachable_last_success_timestamp_seconds`. **Ticket.** The rule
+has no `absent()` branch, since the sweep is off by default: a sweep that
+has never succeeded raises nothing.
 
 **Impact.** Unreachable changesets accumulate as before the sweep existed.
 If a condemn ran and no collect finished since, the fence flag stays up

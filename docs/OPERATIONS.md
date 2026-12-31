@@ -3522,7 +3522,7 @@ leep-server gc --dry-run                     # what would be condemned; writes n
 leep-server gc                               # condemn, wait --fence, collect
 leep-server gc condemn                       # phase one only
 leep-server gc collect --fence 15m           # phase two only
-leep-server gc --full                        # walk all of history, not only what is new
+leep-server gc --full --backups /backups/leep   # walk all of history; needs --backups DIR or --backup-fence
 ```
 
 How it works: **condemn** marks every unreferenced blob older than `--grace`
@@ -3649,8 +3649,10 @@ sooner, run the collect by hand.
   it can send requests until its next renewal, at most 10 s. Don't suspend or
   snapshot a host while gc runs on it.
 
-Run one GC at a time. A cron job such as `17 3 * * *  leep-env leep-server gc`
-works, in the server user's crontab (see [Packing blobs](#packing-blobs) for
+Run one GC at a time. A cron job such as
+`17 3 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc leep-env leep-server gc`
+works (the `leep-cron` wrapper writes the success time `LeepGcStale` reads,
+[Cron wrappers](RUNBOOKS.md#cron-wrappers)), in the server user's crontab (see [Packing blobs](#packing-blobs) for
 the whole crontab and
 [DEPLOY.md](DEPLOY.md#subcommands-and-a-first-client) for `leep-env`); to
 avoid a long-lived process use `17 3 * * *  leep-env leep-server gc condemn`
@@ -4185,7 +4187,7 @@ GC deletes and how much the pack bytes grow between full runs. Run both after
 # `sudo crontab -u leep -e`
 PATH=/usr/local/bin:/usr/bin:/bin
 # 03:17 daily: collect garbage; 04:37 daily: incremental repack; Sunday 05:07: full repack
-17 3 * * *  leep-env leep-server gc
+17 3 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc leep-env leep-server gc
 37 4 * * *  leep-env leep-server repack
 7 5 * * 0   leep-env leep-server repack --full
 ```
