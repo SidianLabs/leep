@@ -135,8 +135,11 @@ read-only MCP tool `leep_search` are the clients.
 - A query whose trigrams occur in every file pays for a row lookup per file on
   top of the scan (about 1.7x a scan in memory). A heuristic that stops
   consulting rows when nothing is pruned is possible later.
-- Matching is per line and the regex engine is linear time, so a pathological
-  pattern cannot take unbounded time; the scan budget bounds I/O.
+- Matching is per line and the regex engine is linear in the text, so no
+  pattern backtracks without end. That does not bound the time a search
+  takes (corrected 2026-12-31): a compiled pattern may be up to 1 MiB, and
+  its cost per byte scanned grows with it, while the scan budget bounds
+  I/O only, and a scan once started is not stopped.
 - Files over 1 MiB and binaries are invisible to search. Raising the cap changes
   what `blob-trigrams-v1` rows mean for blobs between the two limits, so it needs
   a `-v2` kind.
