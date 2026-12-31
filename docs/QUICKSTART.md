@@ -331,9 +331,9 @@ run with alice's own login), unless the review policy sets `"lineage": {"sibling
 ([ADR 0113](adr/0113-review-lineage-and-stale-sessions.md)). So on a ref
 that needs review, one person with agents needs a second person, or a
 sibling reviewer agent where the policy allows it. The refusal's hint to
-use a token that may do this means one outside that line: logging in
-again as `alice`, or with another of her agents' tokens, is refused the
-same way.
+use a token that may do this means one the rule allows: logging in again
+as `alice` does not help, while another person does, and so does a
+sibling made with `--review` where the policy allows it.
 
 Then tell others what the agent is doing, so they see it before it lands:
 
