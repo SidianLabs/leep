@@ -99,8 +99,10 @@ fn backup_says_the_snapshot_is_sealed_when_only_its_metrics_failed() {
     );
 }
 
-/// The cron wrapper writes `leep_gc_unreachable_last_*` (docs/RUNBOOKS.md);
-/// node_exporter reports an error when two files carry one metric.
+/// The cron wrapper writes `leep_gc_unreachable_condemn_last_*` and
+/// `leep_gc_unreachable_collect_last_*` (docs/RUNBOOKS.md), as it wrote
+/// `leep_gc_unreachable_last_*` before; node_exporter reports an error when
+/// two files carry one metric.
 #[test]
 fn sweep_metrics_do_not_repeat_the_cron_wrappers() {
     let d = tempfile::tempdir().unwrap();

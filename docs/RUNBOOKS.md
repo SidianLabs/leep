@@ -60,7 +60,7 @@ every runbook.
 | [LeepBackupVerifyFailed](#leepbackupverifyfailed) | ticket | the weekly `backup-verify` failed or has not passed in 9 days |
 | [LeepRestoreDrillOverdue](#leeprestoredrilloverdue) | ticket | no passing restore drill in 35 days |
 | [LeepGcStale](#leepgcstale) | ticket | `leep-server gc` has not succeeded in 3 days |
-| [LeepUnreachableGcStale](#leepunreachablegcstale) | ticket | the changeset sweep has not succeeded in 3 days (once it has run) |
+| [LeepUnreachableGcStale](#leepunreachablegcstale) | ticket | the changeset sweep's condemn or collect has not succeeded in 3 days (once it has run) |
 | [LeepChangesetRescueBurst](#leepchangesetrescueburst) | ticket | writers rescue more than one condemned changeset a second for 15 minutes |
 | [LeepChangesetDoomStuck](#leepchangesetdoomstuck) | ticket | writers get 409 on a changeset delete announced and never settled |
 | [LeepGcFenceFlagStuck](#leepgcfenceflagstuck) | ticket | the changeset fence flag has been up for a day |
@@ -2367,9 +2367,18 @@ the job's flags and the servers' `--request-timeout`, and the store sizes.
 
 ## LeepUnreachableGcStale
 
-**Meaning.** `leep-server gc --unreachable` (the changeset sweep, ADR 0059)
-has not exited successfully in 3 days, by the [wrapper](#cron-wrappers)'s
-`leep_gc_unreachable_last_success_timestamp_seconds`. **Ticket.**
+**Meaning.** The collect of `leep-server gc --unreachable` (the changeset
+sweep, ADR 0059) has not exited successfully in 3 days, by the
+[wrapper](#cron-wrappers)'s
+`leep_gc_unreachable_collect_last_success_timestamp_seconds`; on a crontab
+not yet changed to [the two job names](OPERATIONS.md#changeset-garbage-collection),
+by `leep_gc_unreachable_last_success_timestamp_seconds`, which a condemn
+that succeeds keeps fresh, so change it. It also fires when the condemn
+has not succeeded in 3 days, by
+`leep_gc_unreachable_condemn_last_success_timestamp_seconds`: a collect
+with nothing condemned succeeds and deletes nothing. And it fires for a job
+that has run (`..._last_run_timestamp_seconds`) and never succeeded, which
+has no success line to be old. **Ticket.**
 
 **Impact.** Unreachable changesets accumulate as before the sweep existed.
 If a condemn ran and no collect finished since, the fence flag stays up
@@ -2378,7 +2387,8 @@ and every server reads fence rows for what it names
 
 **Diagnose.**
 
-1. The cron log and `leep_gc_unreachable_last_exit_code`. Common errors:
+1. The cron log, `leep_gc_unreachable_collect_last_exit_code` and
+   `leep_gc_unreachable_condemn_last_exit_code`. Common errors:
    - `another garbage collection is running (job, holder, Ns left)`: blob
      GC or the other sweep phase overlaps; or a killed run's lease, which
      lapses in 60 s.
