@@ -7,9 +7,10 @@
   only) or the session, must be on the server and in the ref's history,
   and the answer says where it came from; when sources differ, none can be
   trusted, or state.json names a commit not landed yet, it refuses and
-  names what works. The old records stay inside `.leep`, the private mark
-  holds, a run cut off part-way is finished by the next one, and a failure
-  puts the old records back. The old ref is kept without `--ref`, and the
+  names what works. The old records stay inside `.leep`; the private
+  mark, the agent's file and the workspace links stay in place; a run cut
+  off part-way or killed is finished by the next one, and a failure puts
+  the old records back. The old ref is kept without `--ref`, and the
   old server is only offered. Missing files are kept as deleted, files
   with conflict markers are named, and what is not carried over is said.
   The damaged-copy hint names it as the shorter way when a base is known.

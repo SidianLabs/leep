@@ -623,13 +623,24 @@ checkout, so, without `--server`
     command refuses before any request and offers it as `--server URL`.
   - **The old records** never leave `.leep`: they move into
     `.leep/replaced-N` (a `.leep` that was a file or a link, which holds
-    none, goes there too), then config.json is written, and state.json
-    last, with its base and files. `.leep/private.json` and the lock stay
-    where they are, so a private copy stays private. While this runs,
-    `.leep/keep-files.json` names the folder and the step: a run cut off
-    part-way is finished by the next `leep init --keep-files`. On a
-    failure, only what the run wrote is removed and the old records are
-    moved back; if that fails too, the error says where they are.
+    none, goes there too), never over a name already there, then
+    config.json is written, and state.json last, with its base and files.
+    Staying where they are: `private.json` (so a private copy stays
+    private), `agent.json` (an agent in the folder goes on as itself),
+    `workspace.json` and `workspaces.json`, and the lock. Moving: config.json,
+    state.json, the clock, notices, the last session and `tmp`; an abort in
+    progress, a bisect and saved copies move too and are named as not
+    carried over. While this runs, `.leep/keep-files.json` names the folder
+    and the step: a run cut off part-way, or ended by a kill, is finished
+    by the next `leep init --keep-files`, which never deletes a config.json
+    or state.json it finds but moves them in with the old records. A marker
+    naming anything but a real `replaced-N` folder in `.leep` (a link, say)
+    is not followed, and one left in a copy that can be read is removed.
+    On a failure, only what the run wrote is removed and the old records
+    are moved back; if that fails too, the error says where they are.
+  - **A session whose base cannot be one**, beside a usable base from the
+    old state.json, gets one `leep: note:` line on stderr saying why, and
+    the state.json base is used.
   - **The answer** counts the changed and new files. Files of the base
     missing in `DIR` are kept as deleted and counted (`leep restore PATH`
     brings one back); files with conflict markers are named and recorded

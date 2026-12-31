@@ -64,14 +64,87 @@ struct Mark {
     writing: bool,
 }
 
-/// Entries of `.leep` that stay where they are: the private mark, which
-/// must guard the new copy as it guarded the old; the lock and its files;
-/// the marker; and old records moved aside before.
+/// What happens to an entry of the old `.leep`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fate {
+    /// Left where it is, read as before.
+    Stays,
+    /// Moved with the old records.
+    Moves,
+    /// Moved with the old records, and named as not carried over.
+    Lost(&'static str),
+}
+
+/// Every name leep keeps in `.leep` and what happens to it. A name in
+/// [`crate::records::KEPT`] missing here fails a test. Names not here move.
+const ENTRIES: &[(&str, Fate)] = &[
+    ("config.json", Fate::Moves),
+    ("state.json", Fate::Moves),
+    // The agent's own login and model: an agent in the folder goes on as
+    // itself, not as the person.
+    (crate::agent_env::FILE, Fate::Stays),
+    (crate::wc_lock::LOCK_FILE, Fate::Stays),
+    (crate::wc_lock::HOLDER_FILE, Fate::Stays),
+    ("clock", Fate::Moves),
+    ("abort-progress", Fate::Lost("an abort in progress")),
+    ("bisect.json", Fate::Lost("a bisect")),
+    (crate::notices::FILE, Fate::Moves),
+    (crate::folder_session::FILE, Fate::Moves),
+    // The link to a workspace's origin, and an origin's list of its
+    // workspaces.
+    (crate::commands::workspace::LINK_FILE, Fate::Stays),
+    (crate::commands::workspace::LIST_FILE, Fate::Stays),
+    ("tmp", Fate::Moves),
+    (
+        "saved",
+        Fate::Lost("saved copies (kept with the old records)"),
+    ),
+    // Anything there, a link too, is the mark that keeps the copy private:
+    // it guards the new copy as it guarded the old.
+    (crate::private::FILE, Fate::Stays),
+    (MARK, Fate::Stays),
+];
+
+fn fate(name: &str) -> Fate {
+    if name.starts_with(crate::wc_lock::ALIVE_PREFIX) || name.starts_with(REPLACED) {
+        return Fate::Stays;
+    }
+    ENTRIES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(Fate::Moves, |(_, f)| *f)
+}
+
 fn stays(name: &str) -> bool {
-    name == crate::private::FILE
-        || name.starts_with("lock")
-        || name == MARK
-        || name.starts_with(REPLACED)
+    fate(name) == Fate::Stays
+}
+
+/// `name` is `PREFIX` and digits only.
+fn numbered(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A stray `.leep` a cut-off run parked beside the folder's `.leep`.
+fn parked_stray(root: &Path) -> Option<PathBuf> {
+    let prefix = format!("{DIR}.{REPLACED}");
+    fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .find(|e| numbered(&e.file_name().to_string_lossy(), &prefix))
+        .map(|e| e.path())
+}
+
+/// `dir/name`, or `dir/name.N` for the first N free: nothing is moved over
+/// an existing name.
+fn free_in(dir: &Path, name: &str) -> PathBuf {
+    let mut p = dir.join(name);
+    let mut n = 1;
+    while fs::symlink_metadata(&p).is_ok() {
+        p = dir.join(format!("{name}.{n}"));
+        n += 1;
+    }
+    p
 }
 
 /// Where the old records are.
@@ -91,20 +164,24 @@ enum Place {
 fn place(root: &Path) -> Result<Place> {
     let leep = root.join(DIR);
     let Ok(md) = fs::symlink_metadata(&leep) else {
-        let parked = fs::read_dir(root)?.flatten().map(|e| e.path()).find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(&format!("{DIR}.{REPLACED}")))
-        });
-        return Ok(parked.map_or(Place::None, Place::StrayParked));
+        return Ok(parked_stray(root).map_or(Place::None, Place::StrayParked));
     };
     if md.file_type().is_symlink() || !md.is_dir() {
         return Ok(Place::Stray);
     }
+    // Whoever made the folder may have written the marker: it counts only
+    // when its records folder is a real folder in `.leep`, or, while
+    // moving, not there yet.
     let mark = crate::records::read_plain(&leep.join(MARK), None)
         .ok()
         .and_then(|b| serde_json::from_slice::<Mark>(&b).ok())
-        .filter(|m| m.records.starts_with(REPLACED) && !m.records.contains(['/', '\\']));
+        .filter(|m| {
+            numbered(&m.records, REPLACED)
+                && match fs::symlink_metadata(leep.join(&m.records)) {
+                    Ok(md) => md.is_dir() && !md.file_type().is_symlink(),
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound && !m.writing,
+                }
+        });
     Ok(mark.map_or(Place::Top, Place::Resumed))
 }
 
@@ -298,7 +375,7 @@ fn choose_base(
     old: &Old,
     target_ref: &str,
     head: &ChangesetId,
-) -> Result<(ChangesetId, Source)> {
+) -> Result<(ChangesetId, Source, Option<String>)> {
     if let Some(at) = &keep.at {
         let refused = || {
             CliError::user(format!(
@@ -319,7 +396,7 @@ fn choose_base(
                 short(id)
             )));
         }
-        return Ok((id, Source::At));
+        return Ok((id, Source::At, None));
     }
     let mut usable: Vec<(Source, ChangesetId)> = Vec::new();
     let mut why_not: Vec<String> = Vec::new();
@@ -351,9 +428,19 @@ fn choose_base(
             Err(e) => why_not.push(format!("your session {key:?} could not be read: {e}")),
         },
     }
+    // A session whose base cannot be one, beside a usable base from the
+    // old records, is a sign that something is off: said in one line.
+    let note = match usable.as_slice() {
+        [(Source::State, _)] => why_not
+            .iter()
+            .find(|w| w.starts_with("your session"))
+            .cloned(),
+        _ => None,
+    }
+    .map(|w| format!("{w}; the base the old .leep/state.json names is used"));
     match usable.as_slice() {
-        [(from, id)] => Ok((*id, *from)),
-        [(a, x), (_, y)] if x == y => Ok((*x, *a)),
+        [(from, id)] => Ok((*id, *from, note)),
+        [(a, x), (_, y)] if x == y => Ok((*x, *a, None)),
         [(a, x), (b, y)] => Err(CliError::user(format!(
             "the files' base is not certain: {} names {x}, {} names {y}",
             a.words(),
@@ -418,14 +505,19 @@ pub fn run(
     let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
     let root = crate::paths::canonical(&dir)?;
     let leep = root.join(DIR);
-    let where_ = place(&root)?;
+    let mut where_ = place(&root)?;
     // Held from here to the end where there is a `.leep` folder to hold it
-    // in; commands run meanwhile wait.
-    let mut _lock = match where_ {
-        Place::Top | Place::Resumed(_) => Some(take_lock(&root)?),
-        _ => None,
-    };
-    if matches!(where_, Place::Top) && WorkCopy::open(&root).is_ok() {
+    // in; commands run meanwhile wait. What is there is read again once it
+    // is held.
+    let mut _lock = None;
+    if matches!(where_, Place::Top | Place::Resumed(_)) {
+        _lock = Some(take_lock(&root)?);
+        where_ = place(&root)?;
+    }
+    // A copy that can be read is never rebuilt, whatever a marker says: a
+    // run cut off after its state.json was saved left a whole copy.
+    if matches!(where_, Place::Top | Place::Resumed(_)) && WorkCopy::open(&root).is_ok() {
+        let _ = fs::remove_file(leep.join(MARK));
         return Err(CliError::user(format!(
             "{} is a working copy that can be read; --keep-files is for one that cannot",
             root.display()
@@ -476,7 +568,26 @@ pub fn run(
         ))
         .with_hint("name the ref the files were a working copy of with --ref"));
     };
-    let (base, from) = choose_base(&client, keep, &old, &target, &head)?;
+    let (base, from, note) = choose_base(&client, keep, &old, &target, &head)?;
+    if let Some(n) = note.filter(|_| !json) {
+        eprintln!("leep: note: {n}");
+    }
+    // Moved entries that matter, named as not carried over.
+    let lost: Vec<&'static str> = match &records {
+        Some(r) => ENTRIES
+            .iter()
+            .filter_map(|(n, f)| match f {
+                Fate::Lost(what) => Some((n, *what)),
+                _ => None,
+            })
+            .filter(|(n, _)| {
+                fs::symlink_metadata(r.join(n)).is_ok()
+                    || fs::symlink_metadata(leep.join(n)).is_ok()
+            })
+            .map(|(_, w)| w)
+            .collect(),
+        None => Vec::new(),
+    };
     // The old copy's paths, unless others are asked for: a copy of a few
     // folders kept over the whole tree would count every other file as
     // deleted.
@@ -537,6 +648,7 @@ pub fn run(
     if let Some(c) = &old.config {
         not_carried.extend(config_not_carried(c).into_iter().map(String::from));
     }
+    not_carried.extend(lost.into_iter().map(String::from));
     let head_base = base == head && from == Source::At;
     report(
         &ctx,
@@ -588,17 +700,32 @@ fn compare(wc: &mut WorkCopy) -> Result<Kept> {
     Ok(kept)
 }
 
-/// A test-only fault point at each step of moving the old records and
-/// writing the new ones, so a test can cut the run off there.
+/// Test-only fault points at each step of moving the old records and
+/// writing the new ones, read in debug builds only.
 #[doc(hidden)]
 pub mod fault {
-    /// `LEEP_TEST_KEEP_FILES_FAIL=STEP[,STEP]` makes the run fail at each
-    /// `STEP` (`move-back` fails putting the old records back).
+    /// Whether `LEEP_TEST_KEEP_FILES_FAIL=STEP[,STEP]` names `step`.
     pub fn on(step: &str) -> bool {
-        std::env::var("LEEP_TEST_KEEP_FILES_FAIL").is_ok_and(|s| s.split(',').any(|x| x == step))
+        named("LEEP_TEST_KEEP_FILES_FAIL", step)
     }
 
+    #[cfg(debug_assertions)]
+    fn named(var: &str, step: &str) -> bool {
+        std::env::var(var).is_ok_and(|s| s.split(',').any(|x| x == step))
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn named(_: &str, _: &str) -> bool {
+        false
+    }
+
+    /// Fail at `step` when [`on`] names it; with
+    /// `LEEP_TEST_KEEP_FILES_ABORT=STEP`, end the process there, as a kill
+    /// would.
     pub fn at(step: &str) -> crate::error::Result<()> {
+        if named("LEEP_TEST_KEEP_FILES_ABORT", step) {
+            std::process::abort();
+        }
         if on(step) {
             return Err(crate::error::CliError::user(format!(
                 "test fault at {step}"
@@ -620,13 +747,21 @@ fn write_records(
     lock: &mut Option<crate::wc_lock::WcLock>,
 ) -> Result<Option<PathBuf>> {
     let leep = root.join(DIR);
-    let mut wrote: Vec<PathBuf> = Vec::new();
-    let mut made_leep = false;
+    let mut writing_began = false;
     let name = match where_ {
         Place::Resumed(m) => m.records.clone(),
-        _ => free_name(&leep),
+        _ => free_name(root),
     };
     let records = leep.join(&name);
+    let writing = matches!(where_, Place::Resumed(m) if m.writing);
+    let mut parked: Option<PathBuf> = match where_ {
+        Place::StrayParked(p) => Some(p.clone()),
+        // Also beside a `.leep` that holds no records yet: a run cut off
+        // between making the folder and writing the marker.
+        Place::Top | Place::Resumed(_) => parked_stray(root),
+        _ => None,
+    };
+    let mut made_leep = false;
     let result = (|| -> Result<Option<PathBuf>> {
         let set_mark = |writing: bool| {
             let m = Mark {
@@ -636,131 +771,126 @@ fn write_records(
             crate::state::atomic_write(&leep.join(MARK), &serde_json::to_vec(&m)?)
         };
         match where_ {
-            Place::None => {
+            Place::None | Place::StrayParked(_) => {
                 fs::create_dir(&leep)?;
                 made_leep = true;
-                *lock = Some(take_lock(root)?);
             }
-            Place::Stray | Place::StrayParked(_) => {
-                let parked = match where_ {
-                    Place::StrayParked(p) => p.clone(),
-                    _ => {
-                        let p = root.join(format!("{DIR}.{name}"));
-                        fs::rename(&leep, &p)?;
-                        p
-                    }
-                };
+            Place::Stray => {
+                let p = root.join(format!("{DIR}.{name}"));
+                fs::rename(&leep, &p)?;
+                parked = Some(p);
                 fault::at("stray-parked")?;
-                if fs::symlink_metadata(&leep).is_err() {
-                    fs::create_dir(&leep)?;
-                }
-                // From here a cut-off run is found by the next one, which
-                // picks the parked `.leep` up beside it.
-                set_mark(false)?;
-                *lock = Some(take_lock(root)?);
+                fs::create_dir(&leep)?;
+            }
+            Place::Top | Place::Resumed(_) => {}
+        }
+        if lock.is_none() {
+            *lock = Some(take_lock(root)?);
+        }
+        let has_records = matches!(where_, Place::Top | Place::Resumed(_)) || parked.is_some();
+        if has_records && !writing {
+            set_mark(false)?;
+            if fs::symlink_metadata(&records).is_err() {
                 fs::create_dir(&records)?;
-                fs::rename(&parked, records.join(STRAY))?;
-                set_mark(true)?;
             }
-            Place::Top => {
-                set_mark(false)?;
-                fs::create_dir(&records)?;
+            if let Some(p) = &parked {
+                fs::rename(p, free_in(&records, STRAY))?;
+            }
+            if matches!(where_, Place::Top | Place::Resumed(_)) {
                 move_old(&leep, &records)?;
-                set_mark(true)?;
             }
-            Place::Resumed(m) if !m.writing => {
-                if fs::symlink_metadata(&records).is_err() {
-                    fs::create_dir(&records)?;
+            set_mark(true)?;
+        } else if writing {
+            // config.json and state.json at the top are a cut-off run's
+            // own; a state.json is never deleted: both move in, under free
+            // names.
+            for f in ["config.json", "state.json"] {
+                if fs::symlink_metadata(leep.join(f)).is_ok() {
+                    fs::rename(leep.join(f), free_in(&records, &format!("{f}.unfinished")))?;
                 }
-                let parked = root.join(format!("{DIR}.{name}"));
-                if fs::symlink_metadata(&parked).is_ok() {
-                    fs::rename(&parked, records.join(STRAY))?;
-                }
-                move_old(&leep, &records)?;
-                set_mark(true)?;
             }
-            Place::Resumed(_) => {
-                // config.json and state.json at the top are a cut-off
-                // run's own: written again below.
-                for f in ["config.json", "state.json"] {
-                    match fs::remove_file(leep.join(f)) {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                        _ => {}
-                    }
-                }
+            if let Some(p) = &parked {
+                fs::rename(p, free_in(&records, STRAY))?;
             }
         }
+        // Every old entry that does not stay is in the records folder now:
+        // any such name at the top from here on is this run's own.
+        writing_began = true;
         fault::at("before-config")?;
         wc.save_config()?;
-        wrote.push(leep.join("config.json"));
         fault::at("before-state")?;
         wc.save_state()?;
-        wrote.push(leep.join("state.json"));
+        fault::at("after-state")?;
         let _ = fs::remove_file(leep.join(MARK));
-        Ok(fs::symlink_metadata(&records)
-            .is_ok()
-            .then(|| records.clone()))
+        Ok(has_records.then(|| records.clone()))
     })();
     let Err(e) = result else {
         return result;
     };
-    // Undo: only this run's own files, then the old records back.
-    for f in &wrote {
-        let _ = fs::remove_file(f);
-    }
-    if made_leep {
-        *lock = None;
+    // Undo: only this run's own files (config.json, state.json and what
+    // saving them made, such as the clock), then the old records back.
+    if writing_began {
         for f in fs::read_dir(&leep).into_iter().flatten().flatten() {
-            if f.file_name().to_string_lossy().starts_with("lock") {
-                let _ = fs::remove_file(f.path());
+            let n = f.file_name();
+            if !stays(&n.to_string_lossy()) {
+                let _ = fs::remove_file(f.path()).or_else(|_| fs::remove_dir(f.path()));
             }
         }
-        let _ = fs::remove_dir(&leep);
-        return Err(e);
     }
-    let back = match where_ {
-        Place::Top | Place::Resumed(_) => move_back(&leep, &records),
-        // A stray `.leep` held no records; where it is now is named.
-        _ => {
-            let parked = match where_ {
-                Place::StrayParked(p) => p.clone(),
-                _ => root.join(format!("{DIR}.{name}")),
-            };
-            let now = [records.join(STRAY), parked]
-                .into_iter()
-                .find(|p| fs::symlink_metadata(p).is_ok());
-            match now {
-                Some(p) => Err(format!(
-                    "what was at {} (a file or a link, no records) is at {}",
-                    leep.display(),
-                    p.display()
-                )),
-                None => Ok(()),
+    match where_ {
+        Place::None => {
+            *lock = None;
+            for f in fs::read_dir(&leep).into_iter().flatten().flatten() {
+                let n = f.file_name();
+                if n.to_string_lossy().starts_with("lock") || n == MARK {
+                    let _ = fs::remove_file(f.path());
+                }
             }
-        }
-    };
-    match back {
-        Ok(()) => {
-            let _ = fs::remove_file(leep.join(MARK));
-            let _ = fs::remove_dir(&records);
+            let _ = fs::remove_dir(&leep);
             Err(e)
         }
-        Err(where_now) => Err(CliError::user(format!(
-            "{}; the old records were not all put back: {where_now}; run `leep init \
-             --keep-files` again to finish",
-            e.message()
-        ))),
+        Place::Top | Place::Resumed(_) => match move_back(&leep, &records) {
+            Ok(()) => {
+                let _ = fs::remove_file(leep.join(MARK));
+                let _ = fs::remove_dir(&records);
+                Err(e)
+            }
+            Err(where_now) => Err(CliError::user(format!(
+                "{}; the old records were not all put back: {where_now}; run `leep init \
+                 --keep-files` again to finish",
+                e.message()
+            ))),
+        },
+        // A stray `.leep` held no records: where it is now is named, and
+        // the next run finishes.
+        Place::Stray | Place::StrayParked(_) => {
+            let now = [Some(records.join(STRAY)), parked]
+                .into_iter()
+                .flatten()
+                .find(|p| fs::symlink_metadata(p).is_ok());
+            match now {
+                Some(p) if p != leep => Err(CliError::user(format!(
+                    "{}; what was at {} (a file or a link, no records) is at {}; run `leep init \
+                     --keep-files` again to finish",
+                    e.message(),
+                    leep.display(),
+                    p.display()
+                ))),
+                _ => Err(e),
+            }
+        }
     }
 }
 
-/// A `replaced-N` name not taken in `leep`.
-fn free_name(leep: &Path) -> String {
+/// A `replaced-N` name taken neither in `.leep` nor beside it.
+fn free_name(root: &Path) -> String {
     let mut n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     loop {
         let name = format!("{REPLACED}{n}");
-        if fs::symlink_metadata(leep.join(&name)).is_err() {
+        let taken = |p: PathBuf| fs::symlink_metadata(p).is_ok();
+        if !taken(root.join(DIR).join(&name)) && !taken(root.join(format!("{DIR}.{name}"))) {
             return name;
         }
         n += 1;
@@ -778,7 +908,7 @@ fn move_old(leep: &Path, records: &Path) -> Result<()> {
     names.sort_by_key(|n| (n != "state.json", n != "config.json", n.clone()));
     for (i, n) in names.iter().enumerate() {
         fault::at(&format!("move-{i}"))?;
-        fs::rename(leep.join(n), records.join(n))?;
+        fs::rename(leep.join(n), free_in(records, n))?;
     }
     Ok(())
 }
@@ -786,6 +916,10 @@ fn move_old(leep: &Path, records: &Path) -> Result<()> {
 /// Move the old records back from `records` to the top of `leep`. On
 /// failure, where they are now.
 fn move_back(leep: &Path, records: &Path) -> std::result::Result<(), String> {
+    // Nothing had moved yet.
+    if fs::symlink_metadata(records).is_err() {
+        return Ok(());
+    }
     let entries = fs::read_dir(records).map_err(|e| format!("{}: {e}", records.display()))?;
     let mut failed = Vec::new();
     for e in entries.flatten() {
@@ -877,7 +1011,7 @@ fn report(
 
 #[cfg(test)]
 mod tests {
-    use super::{stays, string_field};
+    use super::{fate, free_in, numbered, stays, string_field, Fate, ENTRIES};
 
     #[test]
     fn only_a_whole_value_is_read_from_cut_off_json() {
@@ -890,9 +1024,12 @@ mod tests {
     }
 
     #[test]
-    fn the_private_mark_and_the_lock_stay_in_place() {
+    fn the_private_mark_the_agent_and_the_lock_stay_in_place() {
         for n in [
             "private.json",
+            "agent.json",
+            "workspace.json",
+            "workspaces.json",
             "lock",
             "lock.holder",
             "lock.pid-7",
@@ -901,8 +1038,29 @@ mod tests {
             assert!(stays(n), "{n}");
         }
         assert!(stays("replaced-1798700000"));
-        for n in ["config.json", "state.json", "agent.json", "cache"] {
+        for n in ["config.json", "state.json", "cache", "saved", "bisect.json"] {
             assert!(!stays(n), "{n}");
         }
+        assert_eq!(fate("bisect.json"), Fate::Lost("a bisect"));
+    }
+
+    /// A name leep starts keeping in `.leep` gets a fate here too.
+    #[test]
+    fn every_kept_name_has_a_fate() {
+        for n in crate::records::KEPT {
+            assert!(ENTRIES.iter().any(|(e, _)| e == n), "{n}");
+        }
+    }
+
+    #[test]
+    fn only_a_numbered_stray_is_taken_as_parked() {
+        assert!(numbered(".leep.replaced-12", ".leep.replaced-"));
+        assert!(!numbered(".leep.replaced-", ".leep.replaced-"));
+        assert!(!numbered(".leep.replaced-1x", ".leep.replaced-"));
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a"), "").unwrap();
+        std::fs::write(d.path().join("a.1"), "").unwrap();
+        assert_eq!(free_in(d.path(), "a"), d.path().join("a.2"));
+        assert_eq!(free_in(d.path(), "b"), d.path().join("b"));
     }
 }

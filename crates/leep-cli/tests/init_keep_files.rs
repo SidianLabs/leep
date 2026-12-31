@@ -389,7 +389,8 @@ fn missing_files_are_deleted_and_markers_named() {
 }
 
 /// What the old records had open, and what their config held, is named
-/// as not carried over; a stored token is named, never shown or kept.
+/// as not carried over; a stored token is named, never shown, and not put
+/// in the new config.json (the old one stays with the old records).
 #[test]
 fn what_is_not_carried_over_is_named() {
     let env = Env::new();
@@ -428,7 +429,13 @@ fn what_is_not_carried_over_is_named() {
 /// puts the old records back as they were.
 #[test]
 fn a_failure_at_each_step_puts_the_old_records_back() {
-    for step in ["move-0", "move-1", "before-config", "before-state"] {
+    for step in [
+        "move-0",
+        "move-1",
+        "before-config",
+        "before-state",
+        "after-state",
+    ] {
         let env = Env::new();
         env.cut_after_base();
         let before = env.snapshot();
@@ -438,7 +445,7 @@ fn a_failure_at_each_step_puts_the_old_records_back() {
             "{step}: {err}"
         );
         assert_eq!(env.snapshot(), before, "{step}");
-        assert!(env.replaced().is_empty(), "{step}");
+        assert!(env.replaced().is_empty(), "{step}: {err}");
         assert!(!env.repo().join(".leep/keep-files.json").exists(), "{step}");
         assert_eq!(env.beside(), 0, "{step}");
     }
@@ -456,7 +463,7 @@ fn a_failure_at_each_step_puts_the_old_records_back() {
 /// are, and the next run finishes from there, at each step.
 #[test]
 fn a_cut_off_run_is_finished_by_the_next() {
-    for step in ["move-1", "before-config", "before-state"] {
+    for step in ["move-1", "before-config", "before-state", "after-state"] {
         let env = Env::new();
         env.cut_after_base();
         let (old_state, old_config) = env.snapshot();
@@ -670,4 +677,212 @@ fn modes_and_links_are_left_as_they_are() {
         (text(&out.stdout), text(&out.stderr))
     };
     assert!(!st.contains("run.sh") && !st.contains("link"), "{st}");
+}
+
+/// A run ended at each step, as a kill would end it: until a second
+/// `--keep-files` finishes, status and commit refuse (or, once state.json
+/// is written, work); the second run keeps the edit and the old records.
+#[test]
+fn a_run_ended_at_each_step_is_finished_by_the_next() {
+    for step in [
+        "move-0",
+        "move-1",
+        "before-config",
+        "before-state",
+        "after-state",
+    ] {
+        let env = Env::new();
+        env.cut_after_base();
+        let (old_state, old_config) = env.snapshot();
+        let out = env.keep_env(&[], &[("LEEP_TEST_KEEP_FILES_ABORT", step)]);
+        assert!(!out.status.success(), "{step}");
+        assert!(env.repo().join(".leep/keep-files.json").exists(), "{step}");
+        let st = env.run(&env.repo(), &["status"]);
+        let commit = env.run(&env.repo(), &["commit", "-m", "x"]);
+        if step == "after-state" {
+            // The new records are whole: the copy can be read, and a second
+            // run refuses it and clears the marker.
+            assert!(st.status.success(), "{step}: {}", text(&st.stderr));
+            assert!(text(&st.stdout).contains("a.txt"), "{step}");
+            assert!(commit.status.success(), "{step}: {}", text(&commit.stderr));
+            let err = env.refused(env.keep(&[]));
+            assert!(err.contains("is a working copy that can be read"), "{err}");
+            assert!(!env.repo().join(".leep/keep-files.json").exists());
+        } else {
+            assert!(!st.status.success(), "{step}: {}", text(&st.stdout));
+            assert!(!commit.status.success(), "{step}: {}", text(&commit.stdout));
+            let o = env.kept(&[]);
+            assert!(o.contains("(from the old .leep/state.json)"), "{step}: {o}");
+            let (st, _) = env.ok(&env.repo(), &["status"]);
+            assert!(
+                st.contains("a.txt") && !st.contains("b.txt"),
+                "{step}: {st}"
+            );
+            env.ok(&env.repo(), &["commit", "-m", "kept"]);
+        }
+        let replaced = env.replaced();
+        assert_eq!(replaced.len(), 1, "{step}");
+        assert_eq!(
+            std::fs::read(replaced[0].join("state.json")).unwrap(),
+            old_state,
+            "{step}"
+        );
+        assert_eq!(
+            std::fs::read(replaced[0].join("config.json")).unwrap(),
+            old_config,
+            "{step}"
+        );
+        assert!(!env.repo().join(".leep/keep-files.json").exists(), "{step}");
+        assert_eq!(env.beside(), 0, "{step}");
+    }
+
+    // Ended just after a stray `.leep` was parked beside the folder.
+    let env = Env::new();
+    let leep = env.repo().join(".leep");
+    std::fs::remove_dir_all(&leep).unwrap();
+    std::fs::write(&leep, "stray").unwrap();
+    let id = env.base.to_string();
+    let out = env.keep_env(
+        &["--at", &id],
+        &[("LEEP_TEST_KEEP_FILES_ABORT", "stray-parked")],
+    );
+    assert!(!out.status.success());
+    assert_eq!(env.beside(), 1);
+    assert!(!env.run(&env.repo(), &["status"]).status.success());
+    env.kept(&["--at", &id]);
+    assert_eq!(env.beside(), 0);
+    let r = env.replaced();
+    assert_eq!(
+        std::fs::read_to_string(r[0].join("leep-was-not-a-folder")).unwrap(),
+        "stray"
+    );
+}
+
+/// A marker left in a copy that can be read is removed, and the copy
+/// refused.
+#[test]
+fn a_marker_in_a_readable_copy_is_removed() {
+    let env = Env::new();
+    let mark = env.repo().join(".leep/keep-files.json");
+    std::fs::write(&mark, r#"{"records":"replaced-1","writing":false}"#).unwrap();
+    let err = env.refused(env.keep(&[]));
+    assert!(err.contains("is a working copy that can be read"), "{err}");
+    assert!(!mark.exists());
+    assert!(env.replaced().is_empty());
+}
+
+/// A marker naming a link, or (while writing) a folder that is not there,
+/// is not trusted: the old records are taken from the top, and what the
+/// link points at is left alone.
+#[test]
+fn a_marker_that_cannot_be_trusted_is_set_aside() {
+    #[cfg(unix)]
+    {
+        let env = Env::new();
+        env.cut_after_base();
+        let outside = env.top.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "mine").unwrap();
+        let leep = env.repo().join(".leep");
+        std::os::unix::fs::symlink(&outside, leep.join("replaced-1")).unwrap();
+        std::fs::write(
+            leep.join("keep-files.json"),
+            r#"{"records":"replaced-1","writing":true}"#,
+        )
+        .unwrap();
+        let (old_state, _) = env.snapshot();
+        let o = env.kept(&[]);
+        assert!(o.contains("(from the old .leep/state.json)"), "{o}");
+        let names: Vec<_> = std::fs::read_dir(&outside)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, ["keep.txt"]);
+        assert_eq!(
+            std::fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "mine"
+        );
+        let real: Vec<_> = env
+            .replaced()
+            .into_iter()
+            .filter(|p| !p.is_symlink())
+            .collect();
+        assert_eq!(real.len(), 1, "{o}");
+        assert_eq!(
+            std::fs::read(real[0].join("state.json")).unwrap(),
+            old_state
+        );
+    }
+
+    let env = Env::new();
+    env.cut_after_base();
+    let (old_state, old_config) = env.snapshot();
+    std::fs::write(
+        env.repo().join(".leep/keep-files.json"),
+        r#"{"records":"replaced-1","writing":true}"#,
+    )
+    .unwrap();
+    let o = env.kept(&[]);
+    assert!(o.contains("(from the old .leep/state.json)"), "{o}");
+    let r = env.replaced();
+    assert_eq!(r.len(), 1, "{o}");
+    assert_eq!(std::fs::read(r[0].join("state.json")).unwrap(), old_state);
+    assert_eq!(std::fs::read(r[0].join("config.json")).unwrap(), old_config);
+    assert!(!env.repo().join(".leep/keep-files.json").exists());
+}
+
+/// The agent's file and the workspace link stay where they are, byte for
+/// byte.
+#[test]
+fn the_agent_and_workspace_files_stay() {
+    let env = Env::new();
+    env.cut_after_base();
+    let leep = env.repo().join(".leep");
+    let agent = br#"{"model":"test-model"}"#;
+    let link = format!(
+        r#"{{"origin":{}}}"#,
+        serde_json::to_string(&env.top.path().join("origin")).unwrap()
+    );
+    std::fs::write(leep.join("agent.json"), agent).unwrap();
+    std::fs::write(leep.join("workspace.json"), &link).unwrap();
+    env.kept(&[]);
+    assert_eq!(std::fs::read(leep.join("agent.json")).unwrap(), agent);
+    assert_eq!(
+        std::fs::read_to_string(leep.join("workspace.json")).unwrap(),
+        link
+    );
+    assert!(!env.replaced()[0].join("agent.json").exists());
+}
+
+/// A session whose base cannot be one, beside a usable base from the old
+/// state.json: that base is used, and a note says why the session was not.
+#[test]
+fn an_unusable_session_beside_the_state_base_is_noted() {
+    let env = Env::new();
+    env.cut_after_base();
+    let other = env
+        .mock
+        .seed_on("other", None, &[("a.txt", "x\n", REG)], &[]);
+    env.mock
+        .data
+        .lock()
+        .unwrap()
+        .session_bases
+        .insert("s-1".into(), other);
+    let out = env.keep_env(&[], &[("LEEP_AGENT_SESSION", "s-1")]);
+    let (o, e) = (text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{o}{e}");
+    assert!(o.contains("(from the old .leep/state.json)"), "{o}");
+    assert!(
+        e.contains(&format!(
+            "leep: note: your session \"s-1\" has base {}",
+            &other.to_string()[..12]
+        )),
+        "{e}"
+    );
+    assert!(
+        e.contains("the base the old .leep/state.json names is used"),
+        "{e}"
+    );
 }
