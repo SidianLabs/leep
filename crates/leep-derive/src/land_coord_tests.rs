@@ -1078,3 +1078,101 @@ async fn sweep_racing_a_forwarded_land() {
         }
     }
 }
+
+/// Lands `file` on `n` through the coordinator, committed on `clean`, and
+/// says where it was batched.
+async fn land_on(seed: u64, clean: Repo, net: Arc<Net>, n: Arc<Node>, file: &str) -> &'static str {
+    let head = clean.meta().get_ref(REF).await.unwrap();
+    let cs = commit_file(seed, &clean, head, file, "f\n", file).await;
+    let fwd = Fwd {
+        net,
+        cs,
+        land_id: None,
+    };
+    match n
+        .repo
+        .land_coordinated(cs, REF, None, true, None, false, &fwd)
+        .await
+        .unwrap()
+    {
+        Coordinated::Landed(_) => "here",
+        Coordinated::Forwarded(_) => "forwarded",
+        Coordinated::NotLeader => "not leader",
+    }
+}
+
+/// One attempt longer than `idle_release`, with no land behind it, keeps
+/// its ref's lease: the queue has a leader, so the lease counts as used.
+#[tokio::test(start_paused = true)]
+async fn a_lease_stays_through_an_attempt_longer_than_idle_release() {
+    let seed = 3;
+    let w = world(seed);
+    seed_main(seed, &w).await;
+    let idle = |c: &mut CoordinatorConfig| c.idle_release = Duration::from_secs(2);
+    let a = node(&w, &w.plan, 0, "node-0".into(), idle);
+    let net = net(vec![a.clone()], seed, 0, 0);
+    let land = |file: &'static str| {
+        tokio::spawn(land_on(seed, w.clean.clone(), net.clone(), a.clone(), file))
+    };
+    assert_eq!(land("a1").await.unwrap(), "here");
+    let epoch = a.coord.held_epoch(REF).expect("taken by the first land");
+
+    // The next attempt's swap takes five times `idle_release`.
+    w.plan
+        .rate(&[Op::CasRef], 1000, Fault::Delay(Duration::from_secs(10)));
+    let long = land("a2");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        a.coord.held_epoch(REF),
+        Some(epoch),
+        "kept while the attempt runs"
+    );
+    assert!(lease_now(&w).await.is_live());
+    assert_eq!(long.await.unwrap(), "here");
+    assert_eq!(a.coord.held_epoch(REF), Some(epoch));
+    assert_eq!(lease_now(&w).await.epoch, epoch);
+
+    // With no leader running, the lease goes after `idle_release` as before.
+    w.plan.clear();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(a.coord.held_epoch(REF), None, "released when idle");
+    assert!(!lease_now(&w).await.is_live());
+}
+
+/// A leader that hangs keeps its lease only `busy_release` after its
+/// attempt started, then gives it up as an idle one does: the ref is not
+/// held from every other server for as long as it hangs.
+#[tokio::test(start_paused = true)]
+async fn a_hung_leader_gives_its_lease_up_after_busy_release() {
+    let seed = 4;
+    let w = world(seed);
+    seed_main(seed, &w).await;
+    let tune = |c: &mut CoordinatorConfig| {
+        c.idle_release = Duration::from_secs(2);
+        c.busy_release = Duration::from_secs(8);
+    };
+    let a = node(&w, &w.plan, 0, "node-0".into(), tune);
+    let net = net(vec![a.clone()], seed, 0, 0);
+    let land = |file: &'static str| {
+        tokio::spawn(land_on(seed, w.clean.clone(), net.clone(), a.clone(), file))
+    };
+    assert_eq!(land("a1").await.unwrap(), "here");
+    let epoch = a.coord.held_epoch(REF).expect("taken by the first land");
+
+    // A swap that does not come back for far longer than `busy_release`.
+    w.plan
+        .rate(&[Op::CasRef], 1000, Fault::Delay(Duration::from_secs(50)));
+    let started = Instant::now();
+    let hung = land("a2");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        a.coord.held_epoch(REF),
+        Some(epoch),
+        "kept past idle_release"
+    );
+    tokio::time::sleep_until(started + Duration::from_secs(10)).await;
+    assert_eq!(a.coord.held_epoch(REF), None, "given up after busy_release");
+    assert!(!lease_now(&w).await.is_live());
+    // The swap itself still decides: it comes back and lands.
+    assert_eq!(hung.await.unwrap(), "here");
+}
