@@ -2598,10 +2598,15 @@ async fn a_side_that_is_not_text_is_not_followed() {
 /// stretches of one to three generations under each replay limit, and with
 /// cached rows and checkpoints after every version, whichever of `ats` a
 /// blame started at: each is cached and its row is the reference answer.
-/// Returns the reference answers' credits.
+/// `ats` go oldest first, each below the next (by first parent or as a
+/// side), so a blame at one writes the rows of those before it, as
+/// checkpoints or walk starts, before any blame there. `bad` versions,
+/// which are not UTF-8, have no row. Returns the reference answers'
+/// credits.
 async fn same_everywhere(
     r: &Repo,
     ats: &[ChangesetId],
+    bad: &[ChangesetId],
     path: &str,
 ) -> Vec<Vec<(ChangesetId, u32)>> {
     use crate::blame::{cache_key, KIND};
@@ -2622,16 +2627,25 @@ async fn same_everywhere(
     }
     let mut cr = r.clone();
     cr.blame_checkpoint_every = 1;
-    for &start in ats {
+    let row = |at: ChangesetId| {
+        let (cr, key) = (cr.clone(), cache_key(at, &f));
+        async move { cr.meta().get_derived(KIND, &key).await.unwrap() }
+    };
+    for (k, &start) in ats.iter().enumerate() {
         cr.meta().delete_derived_kind(KIND).await.unwrap();
         cr.blame_walk(start, &f, true, true).await.unwrap();
+        for &at in &ats[..=k] {
+            assert!(row(at).await.is_some(), "no row at {at} after {start}");
+        }
         for (&at, cold) in ats.iter().zip(&cold) {
             let (warm, _) = cr.blame_walk(at, &f, true, true).await.unwrap();
             assert_eq!(&warm, cold, "{at} after {start}");
-            let row = cr.meta().get_derived(KIND, &cache_key(at, &f)).await;
-            let row = row.unwrap().expect("a complete blame is cached");
+            let got = row(at).await.expect("a complete blame is cached");
             let want = postcard::to_stdvec(cold).unwrap();
-            assert_eq!(&row[..], &want[..], "row at {at} after {start}");
+            assert_eq!(&got[..], &want[..], "row at {at} after {start}");
+        }
+        for &at in bad {
+            assert!(row(at).await.is_none(), "a row at {at}, not UTF-8");
         }
     }
     cr.meta().delete_derived_kind(KIND).await.unwrap();
@@ -2657,7 +2671,7 @@ async fn a_base_that_is_not_text_is_not_followed() {
     let c3 = commit(&r, &[c2], &[("g", Some("g\n"))]).await;
     let c4 = commit(&r, &[c3], &[("f", Some("a\nb\nc\nd\n"))]).await;
     let c5 = commit(&r, &[c4], &[("f", Some("a\nB\nc\nd\n"))]).await;
-    let got = same_everywhere(&r, &[c2, c4, c5], "f").await;
+    let got = same_everywhere(&r, &[c2, c4, c5], &[c1], "f").await;
     assert_eq!(got[1], [(c2, 1), (c2, 2), (c2, 3), (c4, 4)]);
     for limits in replay_limits() {
         let mut lr = r.clone();
@@ -2699,12 +2713,12 @@ async fn merges_and_bases_that_are_not_text() {
     let bad = commit_bytes(&r, &[c0], &[("f", Some(&b"a\n\xff\xfe\n"[..]))]).await;
     let side = commit(&r, &[c0], &[("f", Some("a\nb\nc\n"))]).await;
     let m = commit(&r, &[bad, side], &[("f", Some("a\nb\nc\nd\n"))]).await;
-    let got = same_everywhere(&r, &[m], "f").await;
-    assert_eq!(got[0], [(c0, 1), (c0, 2), (side, 3), (m, 4)]);
+    let got = same_everywhere(&r, &[side, m], &[bad], "f").await;
+    assert_eq!(got[1], [(c0, 1), (c0, 2), (side, 3), (m, 4)]);
 
     let bad_merge = commit_bytes(&r, &[c0, side], &[("f", Some(&b"\xff\n"[..]))]).await;
     let above = commit(&r, &[bad_merge], &[("f", Some("a\nb\nc\ne\n"))]).await;
-    let got = same_everywhere(&r, &[above], "f").await;
+    let got = same_everywhere(&r, &[above], &[bad_merge], "f").await;
     assert_eq!(got[0], [(above, 1), (above, 2), (above, 3), (above, 4)]);
     let f = rp("f");
     let top = r.blame_walk_in(bad_merge, &f, None, false).await;
@@ -2723,14 +2737,14 @@ async fn a_good_side_or_rename_source_above_one_that_is_not_text_is_followed() {
     let s1 = commit_bytes(&r, &[c0], &[("f", Some(&b"a\n\xff\xfe\n"[..]))]).await;
     let s2 = commit(&r, &[s1], &[("f", Some("a\nb\ns\n"))]).await;
     let m = commit(&r, &[c0, s2], &[("f", Some("a\nb\ns\nm\n"))]).await;
-    let got = same_everywhere(&r, &[m], "f").await;
-    assert_eq!(got[0], [(c0, 1), (c0, 2), (s2, 3), (m, 4)]);
+    let got = same_everywhere(&r, &[s2, m], &[s1], "f").await;
+    assert_eq!(got[1], [(c0, 1), (c0, 2), (s2, 3), (m, 4)]);
 
     let g1 = commit_bytes(&r, &[c0], &[("g", Some(&b"x\n\xff\n"[..]))]).await;
     let g2 = commit(&r, &[g1], &[("g", Some("x\ny\nz\n"))]).await;
     let mv = commit(&r, &[g2], &[("g", None), ("h", Some("x\ny\nz\n"))]).await;
     let h = commit(&r, &[mv], &[("h", Some("x\ny\nz\nw\n"))]).await;
-    let got = same_everywhere(&r, &[mv, h], "h").await;
+    let got = same_everywhere(&r, &[mv, h], &[g1], "h").await;
     assert_eq!(got[1], [(g2, 1), (g2, 2), (g2, 3), (h, 4)]);
 }
 

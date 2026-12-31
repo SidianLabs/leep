@@ -2359,7 +2359,9 @@ once no old server runs. A server that ran a build of main from 29 December
 amended 2026-12-31) may hold `blame-v3` rows with the old credits for a
 merge's side or a rename's source above such a version: run
 `leep-server repair drop --kind blame-v3` once, after no older server runs;
-blames are cached again when asked for. The warmer derives the new
+blames are cached again when asked for.
+
+The warmer derives the new
 index in the background after the new servers start; on a long history,
 rederive first if path queries must not wait for it:
 

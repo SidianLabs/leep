@@ -249,7 +249,10 @@ answers computed the old way must not be served for the new semantics.
   (ADR 0144) ends them there. A version that is not UTF-8 counts as
   complete, as nothing below it is followed: a cut or a version past the
   limits below it costs no line, while one above or beside it is still a
-  cut. The answer is the same wherever a request starts, so it is cached
+  cut. Walks below such a version are still made: they count towards the
+  walk limit and are made again by each request, as the version is never
+  cached, so a file with very many merges below such versions can stay
+  incomplete through the walks they take from the others. The answer is the same wherever a request starts, so it is cached
   and checkpointed like any other. Nothing is added to `cut`, whose reasons
   name the server's limits, as for a rename source or merge side that is
   not text. Credits change in two cases besides blames that used to fail:

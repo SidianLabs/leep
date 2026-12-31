@@ -7,7 +7,8 @@
   that side). `log -L` already ends the same lines there. A top version that
   is not UTF-8 still answers 400, and a version past the blame limits or a
   walk limit below one that is not UTF-8 no longer makes the blame
-  incomplete.
+  incomplete by itself; walks below it still count towards the walk limit,
+  so they can leave others unfollowed.
 - **Changed.** Credits change in two cases besides blames that used to
   fail: a merge whose side's last version is good but an older one on that
   side is not UTF-8 now credits that side's lines to the side's good
