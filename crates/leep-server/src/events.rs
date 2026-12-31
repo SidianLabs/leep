@@ -24,7 +24,7 @@ use leep_core::api::{
     error_code, event_cursor, parse_event_cursor, CursorExpiredResponse, ErrorResponse,
     EventCursor, EventsResponse, REFUSED_EVENTS,
 };
-use leep_core::coord::{normalize_path, EventKind};
+use leep_core::coord::{declared_path, EventKind};
 use leep_core::Error;
 use leep_derive::events::{
     entry, task_digest, EventFilter, EventsAnswer, SessionScope, Waiter, MAX_FILTER_PATHS, MAX_WAIT,
@@ -108,7 +108,7 @@ fn parse(q: &[(String, String)], headers: &HeaderMap) -> ApiResult<Ask> {
             "after" if !v.is_empty() => ask.after = Some(cursor(v)?),
             "session" if !v.trim().is_empty() => ask.session = Some(v.trim().to_string()),
             "paths" | "path" => {
-                for p in v.split(',').map(normalize_path).filter(|p| !p.is_empty()) {
+                for p in v.split(',').map(declared_path).filter(|p| !p.is_empty()) {
                     leep_core::RepoPath::new(p.clone())?;
                     ask.filter.paths.push(p);
                 }

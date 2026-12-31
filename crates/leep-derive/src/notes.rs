@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use leep_core::api::{AddNoteRequest, NoteEntry, NotesResponse, ReportNoteResponse};
 use leep_core::coord::{
-    check_anchor, check_key, normalize_path, AnchorType, CoordStore, NewNote, Note, NoteChange,
+    check_anchor, check_key, declared_path, AnchorType, CoordStore, NewNote, Note, NoteChange,
     NoteFilter, NoteKind, NoteState, NoteSweep, NoteTrust, SessionFilter, SessionState,
     AGENT_NOTE_TTL_SECS, HUMAN_NOTE_TTL_SECS, MAX_NOTES_PER_DAY, MAX_NOTES_PER_HOUR,
     MAX_OPEN_NOTES_PER_PRINCIPAL, MAX_PATH_BYTES, MAX_REPORTS_PER_HOUR, NOTES_PER_HOUR_MARKER,
@@ -164,7 +164,7 @@ impl Repo {
             NoteTrust::Human => HUMAN_NOTE_TTL_SECS,
         };
         let anchor = match anchor_type {
-            AnchorType::Path | AnchorType::Planned => normalize_path(&req.anchor.value),
+            AnchorType::Path | AnchorType::Planned => declared_path(&req.anchor.value),
             AnchorType::Changeset | AnchorType::Ref | AnchorType::Review => {
                 req.anchor.value.trim().to_string()
             }
@@ -382,7 +382,7 @@ impl Repo {
             .unwrap_or(DEFAULT_NOTE_LIMIT)
             .clamp(1, MAX_NOTE_LIMIT);
         let mut paths = Vec::with_capacity(q.paths.len());
-        for p in q.paths.iter().map(|p| normalize_path(p)) {
+        for p in q.paths.iter().map(|p| declared_path(p)) {
             if p.len() > MAX_PATH_BYTES {
                 return Err(Error::Invalid(format!(
                     "a note path is at most {MAX_PATH_BYTES} bytes"

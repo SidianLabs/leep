@@ -289,7 +289,7 @@ pub fn declare_session(
 /// A declared path as compared, read as the server reads it: `./src/a/`,
 /// `src//a` and `/src/./a` are `src/a`.
 fn norm_path(p: &str) -> String {
-    leep_core::coord::normalize_path(p)
+    leep_core::coord::declared_path(p)
 }
 
 /// `declared` followed by the paths of `add` it does not hold yet, in

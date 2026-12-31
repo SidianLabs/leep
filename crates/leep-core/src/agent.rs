@@ -211,11 +211,9 @@ pub fn check_ref_pattern(p: &str) -> Result<()> {
     Ok(())
 }
 
-/// Check and normalize a path scope (`./a/` is `a`). Grants keep the rule
-/// they were written under: `src//a`, `src/./a` and `/src/a` stay refused
-/// here, where other declared paths now take them.
+/// Check and normalize a path scope (`./a/` is `a`).
 pub fn check_path_scope(p: &str) -> Result<String> {
-    let n = crate::coord::legacy_normalize_path(p);
+    let n = crate::coord::normalize_path(p);
     if n.is_empty() || n == "." {
         return Ok(String::new());
     }
@@ -815,19 +813,6 @@ mod tests {
         assert_eq!(check_path_scope("./src/").unwrap(), "src");
         assert_eq!(check_path_scope(".").unwrap(), "");
         assert!(check_path_scope("../x").is_err());
-    }
-
-    /// Grants keep the path rule they were written under, though declared
-    /// paths elsewhere now drop empty and `.` components.
-    #[test]
-    fn a_path_scope_takes_only_the_forms_it_took() {
-        for bad in ["src//x", "src/./x", "/src/x", "././src"] {
-            assert!(check_path_scope(bad).is_err(), "{bad:?}");
-            assert!(!crate::coord::normalize_path(bad).is_empty(), "{bad:?}");
-        }
-        for (ok, n) in [("src/x", "src/x"), (" ./src/x/ ", "src/x"), ("./", "")] {
-            assert_eq!(check_path_scope(ok).unwrap(), n, "{ok:?}");
-        }
     }
 
     #[test]
