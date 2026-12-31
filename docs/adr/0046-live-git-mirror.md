@@ -207,10 +207,19 @@ re-read.
   - Leep's own commits are never imported.
   - Imported changesets map back to their original commits, so they are
     never exported as new ones.
-  - A remote tip that is Leep's own and ahead of `E` means Leep moved back:
-    it is `rewound`, never a fast-forward import. For a commit the mirror
-    imported, this applies once the ref log shows the ref held it. Before
-    that, the import's land is simply retried, for example after a refusal.
+  - A remote tip that is Leep's own and ahead of `E` means Leep moved back
+    when this ref held it: it is `rewound`, never a fast-forward import.
+    The ref held it when it is the tip the mirror last pushed for the ref,
+    or when the ref log shows the ref held its changeset. Before that, for
+    a commit the mirror imported, the import's land is simply retried, for
+    example after a refusal.
+    *Amended 2026-12-31:* this applied to every commit the mirror
+    exported, held or not. A person who fast-forwarded a branch to a
+    commit exported for another ref got `rewound`, and on a ref in
+    `--allow-rewind` the mirror pushed the old tip back over it. Such a
+    commit is now a fast-forward: with `--import` the Leep ref moves to its
+    changeset, and otherwise the ref is `remote-ahead`. A git-primary ref
+    takes back any commit the mirror exported, as before.
 
 ### Observability
 - **Status.** `status.json` in the work directory is written atomically

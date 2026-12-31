@@ -1401,19 +1401,11 @@ impl<'a> Mirror<'a> {
             Some(g) if self.ancestor(g, e)? => self.push(i, e, None),
             Some(g) if self.refs[i].prefix.is_some() => self.prefix_moved(i, e, g),
             Some(g) if self.ancestor(e, g)? => {
-                // The remote is ahead. If its tip came from Leep, Leep moved
-                // back (an undo) and must not be pushed forward again; a
-                // commit the mirror imported counts as Leep's once this ref
-                // has held it.
-                let origin = import::leep_origin(self.leep, &mut self.ex, g)?
-                    .and_then(|_| self.ex.map.leep(&g));
-                let rewound = match origin {
-                    Some((_, Origin::Exported)) => true,
-                    Some((cg, Origin::Imported)) => {
-                        self.leep.ref_had(&self.refs[i].spec.leep, &cg)?
-                    }
-                    None => false,
-                };
+                // The remote is ahead. If this ref held its tip in Leep,
+                // Leep moved back (an undo) and must not be pushed forward
+                // again. A git-primary ref takes any of Leep's commits back,
+                // as before: restoring moves the Leep ref forward to it.
+                let rewound = self.moved_back_from(i, g, git_primary)?;
                 if rewound && git_primary {
                     self.restore(i, l, g)
                 } else if rewound {
@@ -1511,6 +1503,27 @@ impl<'a> Mirror<'a> {
                 backoff(r, self.cfg.max_backoff);
                 Ok(())
             }
+        }
+    }
+
+    /// Is the remote's tip `g`, ahead of Leep's export, one this ref held in
+    /// Leep, so that Leep moved back from it? Only a commit of Leep's
+    /// counts: the tip the mirror last pushed for this ref, or one whose
+    /// changeset the ref log shows this ref held. A commit exported for
+    /// another ref, which someone pushed here as a fast-forward, does not:
+    /// it is no undo of this ref, and `--allow-rewind` must not push over
+    /// it (ADR 0046). With `any_export`, every commit the mirror exported
+    /// counts, held or not.
+    fn moved_back_from(&mut self, i: usize, g: ObjectId, any_export: bool) -> Result<bool> {
+        let origin =
+            import::leep_origin(self.leep, &mut self.ex, g)?.and_then(|_| self.ex.map.leep(&g));
+        match origin {
+            Some(_) if self.refs[i].pushed == Some(g) => Ok(true),
+            Some((_, Origin::Exported)) if any_export => Ok(true),
+            Some((cg, Origin::Exported | Origin::Imported)) => {
+                self.leep.ref_had(&self.refs[i].spec.leep, &cg)
+            }
+            None => Ok(false),
         }
     }
 
@@ -1869,14 +1882,7 @@ impl<'a> Mirror<'a> {
         let name = self.refs[i].spec.leep.clone();
         // A remote tip Leep moved back from is an undo the merge would
         // revert without anyone asking: the same rule as for fast-forwards.
-        let origin =
-            import::leep_origin(self.leep, &mut self.ex, g)?.and_then(|_| self.ex.map.leep(&g));
-        let undone = match origin {
-            Some((_, Origin::Exported)) => true,
-            Some((cg, Origin::Imported)) => self.leep.ref_had(&name, &cg)?,
-            None => false,
-        };
-        if undone {
+        if self.moved_back_from(i, g, false)? {
             return Ok(Some(self.memo_merge(
                 i,
                 l,

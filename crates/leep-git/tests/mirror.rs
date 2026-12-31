@@ -2307,6 +2307,75 @@ fn a_leep_primary_ref_keeps_adr_0046s_rules_beside_a_git_primary_one() {
     assert_eq!(leep.get_ref("release"), Some(c1));
 }
 
+/// A person fast-forwards a branch to a commit the mirror exported for
+/// another ref. This ref never held it, so it is no undo: with
+/// `--allow-rewind` the mirror must not push the old tip back over it, and
+/// with `--import` the Leep ref moves forward to the commit's changeset.
+#[test]
+fn a_fast_forward_to_another_refs_export_is_no_rewind() {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(
+        vec![],
+        "one",
+        vec![leep.file("a", "1\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", c1);
+    leep.set_ref("release", c1);
+    let cfg = Config {
+        refs: vec![
+            RefSpec::parse("main").unwrap(),
+            RefSpec::parse("release").unwrap(),
+        ],
+        allow_rewind: vec!["release".into()],
+        ..config(&f, true)
+    };
+    let mut m = mirror::Mirror::open(cfg, &leep).unwrap();
+    assert!(m.run_once());
+    let a2 = leep.native(
+        vec![c1],
+        "two",
+        vec![leep.file("b", "2\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", a2);
+    assert!(m.run_once());
+    let exported = remote_head(&f, "refs/heads/main").unwrap();
+
+    // Someone fast-forwards release on the remote to main's export.
+    git(
+        f.human.parent().unwrap(),
+        &["clone", "-q", f.remote.to_str().unwrap(), "human"],
+    );
+    git(
+        &f.human,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{exported}:refs/heads/release"),
+        ],
+    );
+    m.run_once();
+    m.run_once();
+    let (st, detail) = state(&m, "release");
+    assert_ne!(st, RefState::Rewound, "{detail}");
+    assert_eq!(st, RefState::InSync, "{detail}");
+    assert_eq!(
+        remote_head(&f, "refs/heads/release").unwrap(),
+        exported,
+        "nothing was pushed over the fast-forward"
+    );
+    assert_eq!(leep.get_ref("release"), Some(a2));
+
+    // An undo of release in Leep is still a rewind, which --allow-rewind
+    // pushes back.
+    leep.set_ref("release", c1);
+    m.run_once();
+    let first = git(&f.remote, &["rev-parse", "refs/heads/release"]);
+    assert_ne!(first, exported, "{:?}", state(&m, "release"));
+    assert_eq!(leep.get_ref("release"), Some(c1));
+}
+
 #[test]
 fn prefix_mirroring_leaves_main_and_tags_alone() {
     let f = fixture();
