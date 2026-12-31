@@ -2906,10 +2906,12 @@ pub fn remove_file(root: &Path, abs: &Path) -> Result<bool> {
     Ok(removed)
 }
 
+/// The target's bytes as they are, the inverse of
+/// [`crate::status::link_bytes`].
 #[cfg(unix)]
 fn make_symlink(target: &[u8], abs: &Path) -> Result<()> {
-    let t = String::from_utf8_lossy(target).into_owned();
-    std::os::unix::fs::symlink(t, abs)?;
+    use std::os::unix::ffi::OsStrExt;
+    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), abs)?;
     Ok(())
 }
 
@@ -2941,6 +2943,21 @@ fn set_exec(_: &Path, _: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A stored link target that is not UTF-8 is written as its bytes, and
+    /// reads back the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_that_is_not_utf8_is_written_as_its_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let link = d.path().join("link");
+        super::stage(&link, b"t\xff/x", leep_core::FileKind::Symlink).unwrap();
+        let md = std::fs::symlink_metadata(&link).unwrap();
+        assert_eq!(
+            crate::status::read_content(&link, &md).unwrap(),
+            b"t\xff/x"
+        );
+    }
+
     /// Removing and pruning stay below the root, whatever path they get.
     #[test]
     fn removing_and_pruning_stay_below_the_root() {

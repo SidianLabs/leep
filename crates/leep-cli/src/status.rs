@@ -926,10 +926,24 @@ pub(crate) fn local_kind(_md: &Metadata, prev: Option<&FileState>) -> FileKind {
 /// Bytes that represent a file in a blob: contents, or the link target.
 pub fn read_content(path: &Path, md: &Metadata) -> Result<Vec<u8>> {
     if md.file_type().is_symlink() {
-        let t = fs::read_link(path)?;
-        Ok(t.to_string_lossy().into_owned().into_bytes())
+        Ok(link_bytes(path)?)
     } else {
         Ok(fs::read(path)?)
+    }
+}
+
+/// A link's target as stored: on Unix its bytes as they are, so a target
+/// that is not UTF-8 is kept (as git and the git bridge keep it).
+pub fn link_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let t = fs::read_link(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(t.into_os_string().into_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(t.to_string_lossy().into_owned().into_bytes())
     }
 }
 
@@ -1725,6 +1739,28 @@ mod tests {
         symlink("target-b", d.path().join("link")).unwrap();
         let s = status(&wc).unwrap();
         assert_eq!(change_of(&s, "run.sh"), Some(Change::Modified));
+        assert_eq!(change_of(&s, "link"), Some(Change::Modified));
+    }
+
+    /// A link target that is not UTF-8 is read as its bytes: two such
+    /// targets differ, where both used to read as the same U+FFFD.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_that_is_not_utf8_keeps_its_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = wc(d.path());
+        let link = d.path().join("link");
+        symlink(OsStr::from_bytes(b"t\xff"), &link).unwrap();
+        let md = fs::symlink_metadata(&link).unwrap();
+        assert_eq!(read_content(&link, &md).unwrap(), b"t\xff");
+        track_all(&mut wc);
+        assert!(status(&wc).unwrap().is_clean());
+        fs::remove_file(&link).unwrap();
+        symlink(OsStr::from_bytes(b"t\xfe"), &link).unwrap();
+        let s = status(&wc).unwrap();
         assert_eq!(change_of(&s, "link"), Some(Change::Modified));
     }
 
