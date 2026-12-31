@@ -78,7 +78,10 @@ impl Env {
             let out = self.run(&self.repo(), args);
             let err = text(&out.stderr);
             assert_eq!(out.status.code(), Some(1), "{what}, {args:?}: {err}");
-            assert!(err.contains(&format!(".leep/{file}")), "{what}, {args:?}: {err}");
+            assert!(
+                err.contains(&format!(".leep/{file}")),
+                "{what}, {args:?}: {err}"
+            );
             assert_eq!(self.requests(), Vec::<String>::new(), "{what}, {args:?}");
         }
     }

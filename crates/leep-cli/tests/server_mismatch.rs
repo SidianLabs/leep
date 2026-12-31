@@ -728,7 +728,9 @@ fn auth_agent_refuses_and_auth_status_warns() {
 }
 
 /// A working copy that is there but cannot be read cannot be shown to match
-/// LEEP_SERVER: writes refuse before any request, reads warn.
+/// LEEP_SERVER: writes refuse before any request. A read that would work
+/// outside a working copy fails with the working copy's own error, as it
+/// does without LEEP_SERVER, and sends nothing either.
 #[test]
 fn an_unreadable_working_copy_refuses_writes() {
     let env = Env::new();
@@ -753,8 +755,11 @@ fn an_unreadable_working_copy_refuses_writes() {
     }
     assert_eq!(env.requests(&env.other), Vec::<String>::new());
     let out = env.run(&env.repo(), &["--json", "refs"], Some(&env.other.url));
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(text(&out.stderr).contains("cannot be told"));
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("bad .leep/config.json"), "{err}");
+    assert!(!err.contains("reading from LEEP_SERVER"), "{err}");
+    assert_eq!(env.requests(&env.other), Vec::<String>::new());
     // Outside any working copy nothing is checked.
     let out = env.run(env.top.path(), &["--json", "refs"], Some(&env.other.url));
     assert!(out.status.success(), "{}", text(&out.stderr));

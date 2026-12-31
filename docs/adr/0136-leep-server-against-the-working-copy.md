@@ -52,6 +52,13 @@ Commit 1 (this change):
   makes the commands above refuse, as a private checkout's writes do
   (`private::marked_here`), and the others warn. Outside a working copy
   nothing is checked: there is no recorded server to compare with.
+  *Amended 2026-12-31:* the commands that also work outside a working
+  copy (`log`, `show`, `cat`, `refs`, `reflog`, `undo`, the review
+  commands and the like) no longer warn and read on here. In a working
+  copy that cannot be read they fail with its error before anything is
+  sent, with or without `LEEP_SERVER`: reading on, they answered for the
+  server's `main` in place of the working copy's ref, and `undo` with no
+  ref moved `main`.
 - **Commands dispatched before the check.** `run_with` answers some
   commands before it discovers the working copy. On a mismatch:
   - `auth agent` refuses: it makes a token on the server with the token in

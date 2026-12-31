@@ -535,7 +535,12 @@ checkout, so, without `--server`
 - A working copy that is there but cannot be read (a broken
   `.leep/config.json`), or a current directory that cannot be read,
   cannot be shown to match: the commands above refuse, saying so, and the
-  others warn. Outside any working copy nothing is checked.
+  others warn. The commands that also work outside a working copy (`log`,
+  `show`, `cat`, `search`, `refs`, `reflog`, `undo`, the review commands
+  and the like) fail there with the working copy's own error before
+  anything is sent, with or without `LEEP_SERVER`: they would otherwise
+  answer for `main` in place of its ref. Outside any working copy nothing
+  is checked.
 - `--server URL` is always meant and is not checked, except by
   `workspace add`: a workspace records its origin's server, so
   `--server` naming another server is refused before anything is made.

@@ -805,14 +805,27 @@ fn run_locked(
 
     let cwd = std::env::current_dir()?;
     let wc = WorkCopy::discover(&cwd);
+    // The commands that also work outside a working copy go to the server
+    // only outside one. In one whose `.leep` cannot be read they would
+    // answer for `main` in place of its ref, and `undo` would move `main`,
+    // so they fail with its error before anything is sent: a read before
+    // the gate below, which would warn that it reads on; a write after it,
+    // which says why it was not sent when LEEP_SERVER is set.
+    let on_server_alone = server_only(&cli.command);
+    let refuses = server_match::refuses(&cli.command);
+    let broken = on_server_alone
+        && wc.is_err()
+        && !(crate::paths::canonical(&cwd).is_ok() && crate::wc_lock::root_of(&cwd).is_none());
+    if broken && refuses.is_none() {
+        return Err(wc.expect_err("checked above"));
+    }
     // In a working copy, LEEP_SERVER must name its own server unless
     // --server says otherwise (ADR 0136): a command that would write
     // refuses before it sends anything; one that reads says so once.
-    server_match::gate(
-        cli.server.as_deref(),
-        &wc,
-        server_match::refuses(&cli.command),
-    )?;
+    server_match::gate(cli.server.as_deref(), &wc, refuses)?;
+    if broken {
+        return Err(wc.expect_err("checked above"));
+    }
     if let (
         Command::Workspace(crate::commands::workspace::WorkspaceCmd::Add(_)),
         Some(flag),
@@ -904,28 +917,8 @@ fn run_locked(
     }
 
     // Server-only commands work outside a working copy when a server is
-    // given. Reviews and undo write to the server but touch no local state.
-    // Only outside one: in a working copy that cannot be opened they would
-    // answer for `main` in place of its ref, and `undo` would move `main`.
-    let read_only = matches!(
-        cli.command,
-        Command::Log(_)
-            | Command::LastChange(_)
-            | Command::Show(_)
-            | Command::Cat(_)
-            | Command::Blame(_)
-            | Command::Search(_)
-            | Command::Provenance(_)
-            | Command::MergeBase(_)
-            | Command::Refs
-            | Command::Reflog(_)
-            | Command::Undo(_)
-            | Command::Review(_)
-            | Command::Reviews(_)
-            | Command::Checks(_)
-            | Command::Agent(_)
-    );
-    if read_only && wc.is_err() && matches!(WorkCopy::find_root(&cwd), Ok(None)) {
+    // given; in one that cannot be read they failed above.
+    if on_server_alone && wc.is_err() {
         let server = server_for(None)?;
         let creds = creds_for(&cli, None, &server, crate::credentials::Place::Outside);
         let client = client_for(&server, &creds)
@@ -1052,6 +1045,29 @@ fn run_locked(
         Command::Tag(a) => branch::tag(&ctx, a),
         other => read_only_cmd(other, &ctx.remote()),
     }
+}
+
+/// Commands that also work outside a working copy, on the server alone.
+/// Reviews and undo write to the server but touch no local state.
+fn server_only(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Log(_)
+            | Command::LastChange(_)
+            | Command::Show(_)
+            | Command::Cat(_)
+            | Command::Blame(_)
+            | Command::Search(_)
+            | Command::Provenance(_)
+            | Command::MergeBase(_)
+            | Command::Refs
+            | Command::Reflog(_)
+            | Command::Undo(_)
+            | Command::Review(_)
+            | Command::Reviews(_)
+            | Command::Checks(_)
+            | Command::Agent(_)
+    )
 }
 
 fn read_only_cmd(cmd: &Command, r: &Remote) -> Result<i32> {
