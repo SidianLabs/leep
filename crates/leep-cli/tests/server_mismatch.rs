@@ -728,18 +728,14 @@ fn auth_agent_refuses_and_auth_status_warns() {
 }
 
 /// A working copy that is there but cannot be read cannot be shown to match
-/// LEEP_SERVER: writes refuse before any request, reads warn.
+/// LEEP_SERVER: writes refuse before any request. A read that would work
+/// outside a working copy fails with the working copy's own error, as it
+/// does without LEEP_SERVER, and sends nothing either.
 #[test]
 fn an_unreadable_working_copy_refuses_writes() {
     let env = Env::new();
     std::fs::write(env.repo().join(".leep/config.json"), "{ not json").unwrap();
-    for args in [
-        &["note", "add", "a.txt", "-t", "x"][..],
-        &["agent", "spawn", "bot"],
-        &["undo", "main"],
-        &["review", "approve", "main"],
-        &["branch", "feat/x"],
-    ] {
+    for args in [&["branch", "feat/x"][..], &["tag", "v-x"]] {
         let out = env.run(&env.repo(), args, Some(&env.other.url));
         assert_eq!(
             out.status.code(),
@@ -752,9 +748,24 @@ fn an_unreadable_working_copy_refuses_writes() {
         assert!(err.contains("was not sent"), "{args:?}: {err}");
     }
     assert_eq!(env.requests(&env.other), Vec::<String>::new());
-    let out = env.run(&env.repo(), &["--json", "refs"], Some(&env.other.url));
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(text(&out.stderr).contains("cannot be told"));
+    // Those that take the working copy's ref or base, reads and writes,
+    // fail with its own error: --server would not help, as the gate's
+    // hint says, so they point outside the working copy instead.
+    for args in [
+        &["--json", "refs"][..],
+        &["note", "add", "a.txt", "-t", "x"],
+        &["undo", "main"],
+        &["review", "approve", "main"],
+        &["agent", "spawn", "bot"],
+    ] {
+        let out = env.run(&env.repo(), args, Some(&env.other.url));
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(err.contains("bad .leep/config.json"), "{args:?}: {err}");
+        assert!(err.contains("from outside the"), "{args:?}: {err}");
+        assert!(!err.contains("reading from LEEP_SERVER"), "{args:?}: {err}");
+    }
+    assert_eq!(env.requests(&env.other), Vec::<String>::new());
     // Outside any working copy nothing is checked.
     let out = env.run(env.top.path(), &["--json", "refs"], Some(&env.other.url));
     assert!(out.status.success(), "{}", text(&out.stderr));

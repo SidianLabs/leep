@@ -1422,6 +1422,13 @@ recorded server `LEEP_SERVER` does not name (`server_match.rs`), a command
 that writes refuses before its first request and a read warns once; only
 `leep config server URL` moves a working copy to a new address
 ([ADR 0136](adr/0136-leep-server-against-the-working-copy.md), Proposed).
+The commands that also work outside a working copy (`log`, `refs`, `undo`
+and the like) go to the server alone only where no `.leep` is found; in a
+working copy that cannot be read (or whose `.leep` is not a folder) they,
+and the commands that would take a default from it, fail with its error
+and send nothing, even with `--server` (`depends_on_working_copy` in
+`cli.rs`); the rest of the session group goes on without its extras,
+with one warning.
 Credentials go only to the server they belong to (`credentials.rs`):
 `LEEP_TOKEN` and `LEEP_EXTRA_HEADERS` to the one `LEEP_SERVER` names, else
 the working copy's; the working copy's token to its server; the agent
