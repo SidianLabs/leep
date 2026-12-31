@@ -956,10 +956,13 @@ mod tests {
             .unwrap();
         assert_eq!(o.objects.iter().collect::<Vec<_>>(), objects);
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
-        // A member stored since the listing, late: still the whole stack,
-        // and the same objects with the files' bases as before. (Its stored
-        // tree ends the chain derived from above, so some nodes now take its
-        // nodes as bases.)
+        // A member stored since the listing: its stored tree ends the chain
+        // derived from the member above, so it is not in the map but late,
+        // and the walk goes through it by `late` and derives the members
+        // below anew. Still the whole stack, and the same objects with the
+        // files' bases as before; some nodes above it now take its nodes as
+        // bases. (A root both late and in the map would need the tree stored
+        // during the walk; the map branch takes it as keep_unstored did.)
         assert!(r.materialize_tree(members[2]).await.unwrap());
         let since: HashSet<Hash> = stored(&r)
             .await

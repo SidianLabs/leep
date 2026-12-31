@@ -341,10 +341,12 @@ impl PublishedPack {
     }
 
     /// Whether a sweep with `fence` would delete the packs this repack
-    /// replaced now. A caller that holds the cleanup finishes it by then,
-    /// so the sweep does not delete this repack's own new pack first (merged
-    /// since) and leave the loose copies it packed to be packed again. Never
-    /// before a fence after the publish: they retire once it is published.
+    /// replaced now, judged as the sweep judges, on the wall clock. A caller
+    /// that holds this cleanup lets its sweep wait until the cleanup is
+    /// done, so the sweep does not delete this repack's own new pack first
+    /// (merged since) and leave the loose copies it packed to be packed
+    /// again. Not a reason to run the cleanup sooner: its fence for the
+    /// loose copies runs on a steady clock from the publish.
     pub fn swept_now(&self, fence: Duration) -> bool {
         !self.replaced.is_empty()
             && crate::retire::past_fence(self.retired_at, fence, crate::retire::now_secs())

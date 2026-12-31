@@ -468,7 +468,8 @@ impl Pending {
         }
     }
 
-    /// Whether the sweep would delete the packs this repack replaced now.
+    /// Whether the sweep would delete the packs this repack replaced now:
+    /// then it waits for this cleanup.
     fn swept_now(&self, fence: Duration) -> bool {
         match self {
             Pending::Fs(p) => p.swept_now(fence),
@@ -822,12 +823,24 @@ impl BackgroundRepack {
     /// a consolidation merged; that run's cleanup, its pack gone, would keep
     /// the loose copies it packed, and the next run would pack them again.
     /// So the sweep also waits while a due cleanup is put back for the lock,
-    /// which could come free in between. A cleanup that fails does not hold
-    /// it up: the sweep runs, then the tick returns the error.
+    /// which could come free in between, and while it would delete what a
+    /// pending cleanup replaced: its whole seconds on the wall clock can
+    /// pass before that cleanup's fence on `Instant`, which starts a moment
+    /// later (or later still, after the clock jumps). Every cleanup comes
+    /// due on `Instant`, so the wait ends. A cleanup that fails does not
+    /// hold the sweep up: one that fails to finish is dropped, and on any
+    /// other error the sweep runs, then the tick returns the error.
     pub async fn tick(&mut self) -> Result<TickReport> {
         let finished = self.finish_due(false).await;
-        let swept = if matches!(finished, Ok((_, true))) {
-            tracing::debug!("sweep of retired packs waits for a cleanup the lock held up");
+        let fence = self.opts.fence;
+        let waits = match &finished {
+            Ok((_, deferred)) => {
+                *deferred || self.pending.iter().any(|w| w.pending.swept_now(fence))
+            }
+            Err(_) => false,
+        };
+        let swept = if waits {
+            tracing::debug!("sweep of retired packs waits for a pending cleanup");
             None
         } else {
             match self.store.sweep(self.opts.fence, false).await {
@@ -906,14 +919,13 @@ impl BackgroundRepack {
         Ok(self.finish_due(true).await?.0)
     }
 
-    /// Finish the cleanups that are due: a fence after their publish, or
-    /// sooner if the sweep would delete what they replaced (it counts whole
-    /// seconds from the retirement, the fence from a moment later). How
-    /// many finished, and whether a due one was put back for the lock.
+    /// Finish the cleanups that are due, a fence after their publish on
+    /// `Instant`. How many finished, and whether a due one was put back for
+    /// the lock.
     async fn finish_due(&mut self, all: bool) -> Result<(usize, bool)> {
         let mut n = 0;
         while let Some(w) = self.pending.front() {
-            if !all && w.due > Instant::now() && !w.pending.swept_now(self.opts.fence) {
+            if !all && w.due > Instant::now() {
                 break;
             }
             let mut w = self.pending.pop_front().expect("peeked");

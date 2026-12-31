@@ -1271,6 +1271,61 @@ async fn cleanups_due_with_the_sweep_run_first() {
     assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "cleaned").await;
 }
 
+/// The sweep would delete what a pending cleanup replaced, but that cleanup
+/// is not due yet: with time paused, `Instant` stands still while the wall
+/// clock, which the sweep's fence counts in whole seconds, runs on. The
+/// sweep waits, so it removes no pack and no cleanup runs early; once the
+/// cleanups come due, they remove what they replaced and packed. Before,
+/// that tick's sweep deleted both packs.
+#[tokio::test(start_paused = true)]
+async fn the_sweep_waits_for_a_pending_cleanup_it_would_beat() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = fs_store(dir.path());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let repo = Repo::new(Arc::new(store.clone()), meta.clone());
+    import(&repo, &meta, 30).await;
+    let fence = Duration::from_secs(1);
+    let mut bg = task(
+        &store,
+        &meta,
+        BackgroundRepackOptions {
+            fence,
+            ..opts(consolidating(u64::MAX))
+        },
+    );
+    ran(bg.tick().await.unwrap().auto);
+    bg.finish_all().await.unwrap();
+    for v in [30, 31] {
+        land_one(&repo, &meta, v).await;
+    }
+    let tick = bg.tick().await.unwrap();
+    ran(tick.auto);
+    consolidated(tick.consolidate);
+    let pack_files = || {
+        std::fs::read_dir(dir.path().join("packs"))
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().ends_with(".pack")
+            })
+            .count()
+    };
+    let (loose, packs) = (store.loose_stats().unwrap(), pack_files());
+    assert!(loose.0 > 0 && packs == 3, "{loose:?} {packs}");
+
+    std::thread::sleep(fence * 2 + Duration::from_millis(50));
+    let tick = bg.tick().await.unwrap();
+    assert_eq!((tick.finished, tick.swept.is_none()), (0, true), "{tick:?}");
+    assert_eq!((store.loose_stats().unwrap(), pack_files()), (loose, packs));
+
+    tokio::time::advance(fence).await;
+    let tick = bg.tick().await.unwrap();
+    assert_eq!(tick.finished, 2, "{tick:?}");
+    assert_eq!(tick.swept.map(|s| s.retired_removed), Some(0));
+    assert_eq!(tick.auto, AutoOutcome::Nothing);
+    assert_eq!((store.loose_stats().unwrap(), pack_files()), ((0, 0), 1));
+}
+
 /// A run over the batch's room packs the oldest loose objects the walk
 /// lists first, also when a land arrived after the listing: here exactly
 /// the first land's, leaving the second loose for the next run. Before,
