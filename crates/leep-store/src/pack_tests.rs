@@ -362,6 +362,49 @@ async fn tombstones_hide_packed_objects_and_a_full_repack_drops_them() {
     assert_eq!(index_of(dir.path()).len(), 8);
 }
 
+/// The first repack makes `packs/` and deletes the loose copies it packed:
+/// the store root, which holds the new directory's entry, is synced before
+/// the first loose copy is removed.
+#[tokio::test]
+async fn the_first_repack_syncs_the_store_root_before_removing_loose_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let writer = FsBlobStore::new(&root);
+    let vs = versions(3);
+    let mut hashes = Vec::new();
+    for v in &vs {
+        hashes.push(writer.put(v.clone()).await.unwrap());
+    }
+    assert!(!root.join("packs").exists() || pack_ids(&root).is_empty());
+    let before = crate::packset::synced::count(&root);
+    let at_removal = Arc::new(Mutex::new(None));
+    let seen = at_removal.clone();
+    let root2 = root.clone();
+    let opts = RepackOptions {
+        hook: Some(Arc::new(move |s| {
+            if s == RepackStep::RemovingLoose(1) {
+                *seen.lock().unwrap() = Some(crate::packset::synced::count(&root2));
+            }
+            Ok(())
+        })),
+        ..RepackOptions::default()
+    };
+    let store = FsBlobStore::new(&root);
+    let report = store
+        .repack_publish(chain_hints(&hashes), opts)
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(report.loose_removed, 3);
+    let synced = at_removal.lock().unwrap().expect("loose copies removed");
+    assert!(
+        synced > before,
+        "the root was not synced before a loose copy went"
+    );
+}
+
 #[tokio::test]
 async fn a_corrupt_pack_entry_is_a_storage_error_not_wrong_bytes() {
     let dir = tempfile::tempdir().unwrap();
