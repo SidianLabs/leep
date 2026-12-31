@@ -35,7 +35,8 @@
 //! snapshots and never written after they are built, so a reader holding
 //! the old one keeps getting the old manifest's answers.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use leep_core::Hash;
@@ -287,6 +288,82 @@ impl MergedIndex {
         best.map(|(_, l, loc)| (l.clone(), loc))
     }
 
+    /// Keys a live segment holds a value of `col` for, each once: the keys
+    /// [`Self::find`] finds for `col`. One pass over the runs and the loose
+    /// segments in key-prefix order. It holds a cursor per run and loose
+    /// segment and the keys of one prefix at a time, not a set of keys.
+    pub fn distinct(&self, col: u8) -> u64 {
+        enum Source<'a> {
+            Run(&'a [Entry]),
+            Loose(&'a Live),
+        }
+        let prefix_at = |src: &Source<'_>, at: usize| match src {
+            Source::Run(entries) => entries.get(at).map(|e| e.prefix),
+            Source::Loose(l) => l.idx.keys().get(at).map(prefix),
+        };
+        let mut sources: Vec<(Source<'_>, usize)> = Vec::new();
+        for run in self.levels.iter().flatten() {
+            sources.push((Source::Run(&run.entries), 0));
+        }
+        for &s in &self.loose {
+            if let Some(sl) = &self.slots[s as usize] {
+                if sl.live.r.has(col) {
+                    sources.push((Source::Loose(&sl.live), 0));
+                }
+            }
+        }
+        let mut next: BinaryHeap<Reverse<(u64, usize)>> = sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (src, at))| prefix_at(src, *at).map(|p| Reverse((p, i))))
+            .collect();
+        // The keys with the current prefix: different keys can share one.
+        let mut keys: Vec<Hash> = Vec::new();
+        let mut n = 0u64;
+        while let Some(&Reverse((p, _))) = next.peek() {
+            while let Some(&Reverse((q, i))) = next.peek() {
+                if q != p {
+                    break;
+                }
+                next.pop();
+                let (src, at) = &mut sources[i];
+                match src {
+                    Source::Run(entries) => {
+                        while let Some(e) = entries.get(*at).filter(|e| e.prefix == p) {
+                            *at += 1;
+                            let Some(sl) = &self.slots[e.slot as usize] else {
+                                continue;
+                            };
+                            if !sl.live.r.has(col) || !sl.live.idx.has_pos(e.pos, col) {
+                                continue;
+                            }
+                            if let Some(k) = sl.live.idx.keys().get(e.pos as usize) {
+                                keys.push(*k);
+                            }
+                        }
+                    }
+                    Source::Loose(l) => {
+                        let all = l.idx.keys();
+                        while let Some(k) = all.get(*at).filter(|k| prefix(k) == p) {
+                            if l.idx.has_pos(*at as u32, col) {
+                                keys.push(*k);
+                            }
+                            *at += 1;
+                        }
+                    }
+                }
+                if let Some(q) = prefix_at(src, *at) {
+                    next.push(Reverse((q, i)));
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            n += keys.len() as u64;
+            keys.clear();
+        }
+        n
+    }
+
     /// Bytes this snapshot holds beyond the segment indexes, about.
     pub fn memory(&self) -> usize {
         self.levels
@@ -491,12 +568,33 @@ mod tests {
             .find_map(|l| l.idx.locate(key, col).map(|loc| (l.r.index, loc)))
     }
 
+    /// What `SegmentView::sealed_distinct` did before: each key with `col`
+    /// counted in the newest segment, of those whose columns allow `col`,
+    /// that holds it with `col`.
+    fn distinct_walk(segs: &[Arc<Live>], col: u8) -> u64 {
+        let segs: Vec<&Arc<Live>> = segs.iter().filter(|l| l.r.has(col)).collect();
+        let mut n = 0;
+        for (i, l) in segs.iter().enumerate() {
+            n += l
+                .idx
+                .keys_with(col)
+                .filter(|k| !segs[..i].iter().any(|newer| newer.idx.has(k, col)))
+                .count() as u64;
+        }
+        n
+    }
+
     fn check(m: &MergedIndex, segs: &[Arc<Live>], keys: &[Hash], what: &str) {
-        for k in keys {
-            for col in [COL_GENERATION, COL_LAST_MERGE, 9] {
+        for col in [COL_GENERATION, COL_LAST_MERGE, 9] {
+            for k in keys {
                 let got = m.find(k, col).map(|(l, loc)| (l.r.index, loc));
                 assert_eq!(got, walk(segs, k, col), "{what}: key {k} column {col}");
             }
+            assert_eq!(
+                m.distinct(col),
+                distinct_walk(segs, col),
+                "{what}: distinct, column {col}"
+            );
         }
     }
 
@@ -534,6 +632,83 @@ mod tests {
             picked.insert(k, cols);
         }
         picked.into_iter().collect()
+    }
+
+    /// The distinct count is the walk's over sets of segments where keys
+    /// are in several segments, the newest segment holding a key may lack
+    /// the column, segments are retired (their entries stay dead in a run
+    /// until it is rewritten), broken, empty or without the column, and
+    /// runs and loose segments are both searched. `check` compares it at
+    /// every step of the other tests too.
+    #[test]
+    fn the_distinct_count_is_the_walks() {
+        let (mut both, mut dead) = (0, 0);
+        for seed in 1..=60u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
+            // Few keys, so most are in several segments.
+            let n = 20 + rng.below(60) as usize;
+            let keys = universe(&mut rng, n);
+            let mut live: Vec<Arc<Live>> = Vec::new();
+            let mut m = MergedIndex::with_shape(
+                1 + rng.below(3) as usize,
+                4 + rng.below(30) as usize,
+                2 + rng.below(3) as usize,
+            );
+            for step in 0..60u64 {
+                let nonce = (seed << 32) + step;
+                match rng.below(8) {
+                    0..=3 => live.push(segment(&rows(&mut rng, &keys, 25), nonce)),
+                    4 => live.push(segment(&[], nonce)),
+                    5 if !live.is_empty() => {
+                        live.remove(rng.below(live.len() as u64) as usize);
+                    }
+                    6 if !live.is_empty() => {
+                        let i = rng.below(live.len() as u64) as usize;
+                        let r = SegmentRef {
+                            columns: live[i].r.columns & !(1 << COLS[rng.below(2) as usize]),
+                            ..live[i].r
+                        };
+                        live[i] = Arc::new(Live {
+                            r,
+                            idx: live[i].idx.clone(),
+                        });
+                    }
+                    7 if !live.is_empty() => {
+                        // Broken: out of the index until the next update.
+                        let h = live[rng.below(live.len() as u64) as usize].r.index;
+                        let left = m.without(&h);
+                        let segs: Vec<Arc<Live>> = live
+                            .iter()
+                            .rev()
+                            .filter(|l| l.r.index != h)
+                            .cloned()
+                            .collect();
+                        for col in [COL_GENERATION, COL_LAST_MERGE, 9] {
+                            assert_eq!(
+                                left.distinct(col),
+                                distinct_walk(&segs, col),
+                                "seed {seed} step {step} broken, column {col}"
+                            );
+                        }
+                        continue;
+                    }
+                    _ => live.push(segment(&rows(&mut rng, &keys, 4), nonce)),
+                }
+                let segs: Vec<Arc<Live>> = live.iter().rev().cloned().collect();
+                m = m.update(&segs);
+                both += usize::from(m.runs() > 0 && !m.loose.is_empty());
+                dead += usize::from(m.levels.iter().flatten().any(|r| r.dead(&m.slots) > 0));
+                for col in [COL_GENERATION, COL_LAST_MERGE, 9] {
+                    assert_eq!(
+                        m.distinct(col),
+                        distinct_walk(&segs, col),
+                        "seed {seed} step {step}, column {col}"
+                    );
+                }
+            }
+        }
+        // The cases the test is for were met, not just possible.
+        assert!(both > 100 && dead > 100, "{both} {dead}");
     }
 
     /// The merged index answers like the linear walk through publishes

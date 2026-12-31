@@ -1403,6 +1403,15 @@ impl SegmentIndex {
         self.locate(key, col).is_some()
     }
 
+    /// Whether the key at `pos` in [`Self::keys`] has a value of `col`,
+    /// without finding where: for a pass over every key.
+    pub fn has_pos(&self, pos: u32, col: u8) -> bool {
+        let Some(c) = self.columns.iter().find(|c| c.id == col) else {
+            return false;
+        };
+        self.ord_of.get(pos as usize).is_some_and(|&o| c.has(o))
+    }
+
     /// The key at ordinal `o`.
     fn key_of(&self, o: u32) -> Hash {
         self.keys[self.key_at[o as usize] as usize]
