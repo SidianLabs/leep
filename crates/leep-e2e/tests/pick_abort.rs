@@ -221,7 +221,7 @@ fn killed_while_it_writes_an_abort_puts_back_what_it_wrote() {
             .env("LEEP_DEBUG_PAUSE_BEFORE_WRITE", "f.txt")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .unwrap();
         let err = std::io::BufReader::new(child.stderr.take().unwrap());
         let mut paused = false;
@@ -372,7 +372,7 @@ fn killed_at(s: &Setup, args: &[&str], env: (&str, &str), line: &str) {
         .env(env.0, env.1)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .unwrap();
     let err = std::io::BufReader::new(child.stderr.take().unwrap());
     let mut paused = false;
@@ -439,7 +439,7 @@ fn an_edit_made_while_the_abort_runs_is_not_written_over() {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .unwrap();
         let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
         let mut line = String::new();
@@ -620,7 +620,7 @@ fn a_mode_change_made_while_the_abort_runs_is_not_written_over() {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .unwrap();
         let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
         let mut line = String::new();

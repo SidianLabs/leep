@@ -13,7 +13,7 @@ use common::*;
 fn gen_token(name: &str) -> (String, serde_json::Value) {
     let out = std::process::Command::new(bin("leep-server"))
         .args(["gen-token", "--name", name, "--role", "write"])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&out, "leep-server gen-token");
     let text = stdout(&out);
@@ -58,7 +58,7 @@ fn who_hints_at_starting_and_ending_sessions() {
         if let Some(k) = key {
             c.env("LEEP_AGENT_SESSION", k);
         }
-        c.args(args).output().unwrap()
+        c.args(args).output_locked().unwrap()
     };
     let ok = |token: &str, key: Option<&str>, args: &[&str]| {
         let out = run(token, key, args);
@@ -69,7 +69,7 @@ fn who_hints_at_starting_and_ending_sessions() {
         .cmd(Path::new(root))
         .env("LEEP_TOKEN", &zed_t)
         .args(["init", wc.to_str().unwrap()])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&init, "leep init");
 
@@ -99,7 +99,7 @@ fn who_hints_at_starting_and_ending_sessions() {
         .env("LEEP_TOKEN", &zed_t)
         .env("LEEP_AGENT_SESSION", "zed-old")
         .args(["--json", "session", "show"])
-        .output()
+        .output_locked()
         .unwrap();
     let old_id = serde_json::from_str::<serde_json::Value>(&stdout(&old_id)).unwrap()["id"]
         .as_u64()
@@ -147,7 +147,7 @@ fn who_hints_at_starting_and_ending_sessions() {
         .cmd(&wc)
         .env("LEEP_TOKEN", &zed_t)
         .args(["--json", "who", "--quiet"])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&quiet, "who --quiet --json");
     let quiet: serde_json::Value = serde_json::from_str(&stdout(&quiet)).unwrap();

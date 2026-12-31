@@ -23,7 +23,7 @@ impl User<'_> {
             .cmd(cwd)
             .env("LEEP_TOKEN", &self.token)
             .args(args)
-            .output()
+            .output_locked()
             .unwrap_or_else(|e| panic!("spawn leep {args:?}: {e}"))
     }
 
@@ -58,7 +58,7 @@ impl User<'_> {
 fn gen_token(name: &str) -> (String, serde_json::Value) {
     let out = std::process::Command::new(bin("leep-server"))
         .args(["gen-token", "--name", name, "--role", "write"])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&out, "leep-server gen-token");
     let text = stdout(&out);

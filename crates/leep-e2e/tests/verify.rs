@@ -19,7 +19,7 @@ fn run(stores: &Stores, args: &[&str]) -> Output {
         .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
         .args(args)
         .env("RUST_LOG", "warn")
-        .output()
+        .output_locked()
         .expect("spawn leep-server")
 }
 

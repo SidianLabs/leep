@@ -261,7 +261,7 @@ fn sh(w: &World, wc: &Path, script: &str) -> Output {
     let mut dirs = vec![dir];
     dirs.extend(std::env::split_paths(&path));
     cmd.env("PATH", std::env::join_paths(dirs).unwrap());
-    cmd.output().unwrap()
+    cmd.output_locked().unwrap()
 }
 
 #[test]
@@ -1314,7 +1314,7 @@ fn run_killed_at(
     if let Some(p) = point {
         cmd.env("LEEP_DEBUG_RESTACK_PAUSE", p);
     }
-    let mut child = cmd.spawn().unwrap();
+    let mut child = cmd.spawn_locked().unwrap();
     let mut out = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
         let mut s = String::new();

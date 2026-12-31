@@ -37,7 +37,7 @@ fn a_clone_downloads_the_files_and_reads_history_from_the_server() {
     let mut cmd = c.cmd(root);
     cmd.env_remove("LEEP_SERVER")
         .args(["--json", "clone", &server.url, "wc"]);
-    let out = cmd.output().unwrap();
+    let out = cmd.output_locked().unwrap();
     assert_ok(&out, "leep clone");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["written"], 3, "{v}");
@@ -51,7 +51,7 @@ fn a_clone_downloads_the_files_and_reads_history_from_the_server() {
     // History is on the server, read when asked.
     let mut cmd = c.cmd(&wc);
     cmd.env_remove("LEEP_SERVER").args(["log"]);
-    let log = cmd.output().unwrap();
+    let log = cmd.output_locked().unwrap();
     assert_ok(&log, "leep log in the clone");
     let log = stdout(&log);
     assert!(log.contains("one") && log.contains("two"), "{log}");
@@ -62,7 +62,7 @@ fn a_clone_downloads_the_files_and_reads_history_from_the_server() {
     let leep = |args: &[&str]| {
         let mut cmd = c.cmd(&wc);
         cmd.env_remove("LEEP_SERVER").args(args);
-        cmd.output().unwrap()
+        cmd.output_locked().unwrap()
     };
     assert_ok(&leep(&["commit", "-m", "from the clone"]), "commit");
     assert_ok(&leep(&["land", "--ref", "main"]), "land");

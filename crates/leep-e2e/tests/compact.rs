@@ -196,7 +196,7 @@ fn refuses_unknown_features(stores: &Stores) {
         .args(["--listen", "127.0.0.1:0"])
         .stderr(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while child.try_wait().unwrap().is_none() {
