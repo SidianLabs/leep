@@ -305,7 +305,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_search_duration_seconds` | histogram | none | Whole search call, including any index rows it derived. |
 | `leep_blob_cache_hits_total` | counter | none | Blob reads served from the in-memory cache. |
 | `leep_meta_pool_connections` | gauge | `pool` = `data`, `land`, `index`; `state` = `in_use`, `idle` | Open Postgres metadata connections per pool, as of that pool's last call (ADR 0067, 0073). `data` at `in_use` = `--meta-pool-size` with lands slow means request handlers are queueing for connections; each that waited over 2 s is logged at debug level only (`RUST_LOG=info,sqlx::pool::acquire=debug` brings the lines back), while a slow wait on the other pools is a warning. `land` is the reserve of `--meta-land-pool-size`, `index` the warmer's reserve of `--meta-index-pool-size`. |
-| `leep_meta_statements_total` | counter | `op` = the `MetaStore` method (`get_ref`, `get_derived_many`, `cas_ref_logged_chain`, ...) or an internal read (`load_dicts`, `walk_step`, ...); `pool` = `data`, `land`, `index` | Queries and transactions the Postgres and SQLite metadata stores sent, one per call (a transaction counts once; lease calls are not counted). Divided by lands, it is the work per land independent of the hardware: the CI ratio bench fails when it grows by more than 15% (30% on the land pool; ADR 0081). A rate that rises while lands per second stay flat means some path makes more calls per request. SQLite reports every call under `data`. |
+| `leep_meta_statements_total` | counter | `op` = the `MetaStore` method (`get_ref`, `get_derived_many`, `cas_ref_logged_chain`, ...; the changeset reads of history walks' read-ahead and of range derivation count under `get_changesets_within`) or an internal read (`load_dicts`, `walk_step`, ...); `pool` = `data`, `land`, `index` | Queries and transactions the Postgres and SQLite metadata stores sent, one per call (a transaction counts once; lease calls are not counted). Divided by lands, it is the work per land independent of the hardware: the CI ratio bench fails when it grows by more than 15% (30% on the land pool; ADR 0081). A rate that rises while lands per second stay flat means some path makes more calls per request. SQLite reports every call under `data`. |
 | `leep_meta_sqlite_joined_writes` | histogram | none | Plain writes that one SQLite commit held (ADR 0151). They join while an earlier write runs, so a mean well above 1 means writers wait for the disk. SQLite only. |
 | `leep_blob_cache_misses_total` | counter | none | Blob reads that went to the durable store. |
 | `leep_blob_cache_bytes` | gauge | none | Bytes held in the cache, each blob with about 300 bytes of the cache's own bookkeeping. |
@@ -1094,7 +1094,9 @@ leep cache prune                                 # Leep's own object cache (docs
 Run `scripts/check-adr-numbers.sh --refs main` once, in any of the
 checkouts, to compare ADR numbers across all the review refs. Refs may be
 checked in parallel, one subshell each, as far as the disk allows: each
-holds one target dir (a few GB with the settings below) only while it runs.
+holds one target dir (a few GB with the settings below, plus the test
+executables while the tests run: see "Test executables in batches") only
+while it runs.
 
 - **Delete it when done.** The `trap` removes the checkout and the target
   dir however the checks end, a failure or Ctrl-C included. An agent that
@@ -1156,6 +1158,39 @@ holds one target dir (a few GB with the settings below) only while it runs.
   `cargo test -p leep-e2e --test crash`. The other `leep-e2e` suites (backup,
   repack, compaction, indexing, migration, soak smoke) belong to the change
   that touches their area.
+- **Test executables in batches.** `cargo test` links every test
+  executable it selects before it runs the first one, and each
+  integration test file is an executable of its own that carries the
+  whole crate and its dependencies. With the settings above
+  (`CARGO_INCREMENTAL=0`, no debug info), leep-server's are about 90 MB
+  each and it has 68 test files, so `cargo test -p leep-server` needs
+  about 6 GB at once on top of the build; leep-cli has 89 test files,
+  and `cargo test --workspace` needs every crate's together. On a box
+  with a few GB free, `-j1` does not help (it lowers memory, not the disk
+  total). There, replace the line `cargo test --workspace --exclude
+  leep-e2e &&` of the recipe above with
+
+  ```sh
+  cargo test --workspace --exclude leep-e2e --exclude leep-server --exclude leep-cli &&
+    scripts/test-batches.sh --units leep-server &&
+    scripts/test-batches.sh --units leep-cli &&
+  ```
+
+  and the `cargo test -p leep-e2e --test ...` line with
+  `scripts/test-batches.sh leep-e2e e2e events admission ready reload
+  verify mirror`. `scripts/test-batches.sh` runs a package's test files
+  six at a time (`--size N`), all of them when none are named, and
+  deletes each batch's test executables before the next; `--units` first
+  runs the unit and doc tests, as `cargo test -p` would. It takes the
+  executables from cargo's own build messages and deletes only those
+  under the target dir's `deps`, so the `leep` and `leep-server` binaries
+  the e2e tests run stay. Nothing else may build or run in the same
+  target dir meanwhile. For leep-e2e it builds the workspace once and
+  sets `LEEP_E2E_BIN_DIR`, since without it the harness runs `cargo test
+  --workspace --no-run` itself and links every test executable again. A
+  batch that does not build counts as failed and the next one runs; a
+  test name the package does not have is an error. A batch of six
+  leep-server files peaks at about 550 MB.
 - **A full disk is not a failed test.** Treat `os error 28` and the LLVM
   IO failure as an infrastructure error: free space and rerun, and post
   nothing for that changeset rather than `fail`.

@@ -951,15 +951,31 @@ pub(crate) struct Reader {
 }
 
 impl Default for Reader {
+    /// For a walk in generation order, newest first.
     fn default() -> Self {
         Reader {
-            ahead: ReadAhead::new(false),
+            ahead: ReadAhead::new(false).walking_down(),
             skip: None,
         }
     }
 }
 
 impl Reader {
+    /// For a walk whose `at` may rise again, such as one level of parents
+    /// at a time: nothing is let go for being above it.
+    pub(crate) fn any_order() -> Self {
+        Reader {
+            ahead: ReadAhead::new(false),
+            skip: None,
+        }
+    }
+
+    /// Let go of what was read ahead for `id`, for a walk that has what it
+    /// needs of it from elsewhere.
+    pub(crate) fn release(&mut self, id: ChangesetId) {
+        self.ahead.release(id);
+    }
+
     /// A reader that does not read ahead changesets for which `skip` holds.
     pub(crate) fn skipping(skip: fn(&Repo, ChangesetId) -> bool) -> Self {
         Reader {
@@ -992,6 +1008,9 @@ impl Reader {
         at: u64,
     ) -> Result<Arc<[ChangesetId]>> {
         if let Some(p) = repo.cached_parents(id) {
+            // Reading ahead filled the cache: let its copy go, or it stays
+            // held and soon stops the guessing.
+            self.ahead.release(id);
             return Ok(p);
         }
         self.ensure(repo, &[id], at).await;
@@ -1028,7 +1047,12 @@ impl Reader {
         ids: &[ChangesetId],
         at: u64,
     ) -> Result<Vec<u64>> {
-        let cached: Vec<Option<u64>> = ids.iter().map(|&id| repo.cached_generation(id)).collect();
+        // Known without a read, also to the read-ahead: one it let go is not
+        // asked for again before the walk is near it.
+        let cached: Vec<Option<u64>> = ids
+            .iter()
+            .map(|&id| self.ahead.known_generation(repo, id))
+            .collect();
         if cached.iter().all(Option::is_some) {
             return Ok(cached.into_iter().flatten().collect());
         }
@@ -1212,6 +1236,37 @@ mod tests {
     use leep_core::{BlobStore, Changeset, Error, Hash, MetaStore, RefLogEntry, RefUpdateContext};
 
     use super::*;
+
+    /// A walk through `Reader` on a cold cache reads in batches all the way
+    /// down, well past what a read-ahead may hold. Each changeset read ahead
+    /// puts its parents in the ancestry cache, where the walk then finds
+    /// them; before, the read-ahead's copies stayed held, and past its limit
+    /// the walk read one changeset per round trip.
+    #[tokio::test]
+    async fn a_cold_walk_of_wide_changesets_keeps_reading_in_batches() {
+        let meta = Arc::new(Counter::default());
+        let r = Repo::new(Arc::new(MemoryBlobStore::new()), meta.clone());
+        let wide = "w".repeat(64 << 10);
+        let mut tips = Vec::new();
+        for side in 0..2 {
+            let mut tip: Option<ChangesetId> = None;
+            for n in 0..300 {
+                let ps: Vec<ChangesetId> = tip.into_iter().collect();
+                let body = format!("{side} {n}");
+                let msg = format!("{body} {wide}");
+                tip = Some(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], &msg).await);
+            }
+            tips.push(tip.unwrap());
+        }
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        meta.cs_singles.store(0, Ordering::Relaxed);
+        meta.cs_batches.store(0, Ordering::Relaxed);
+        assert_eq!(cold.merge_base(tips[0], tips[1]).await.unwrap(), None);
+        let singles = meta.cs_singles.load(Ordering::Relaxed);
+        let batches = meta.cs_batches.load(Ordering::Relaxed);
+        assert!(singles < 10, "{singles} single reads, {batches} batched");
+        assert!(batches < 60, "{batches} batched reads");
+    }
 
     /// What a land asks of its head for a base far behind: nothing between
     /// the two is walked above the newest merge.
