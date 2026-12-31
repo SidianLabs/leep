@@ -145,6 +145,11 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             eprintln!("{}", not_landing_line(&st));
         }
     }
+    if args.create && !ctx.json {
+        if let Some(w) = unrelated_land(ctx, base, &target_ref) {
+            eprintln!("warning: {w}");
+        }
+    }
     let (reply, created) = match land_creating(ctx, base, &target_ref, args.create) {
         Ok(r) => r,
         Err(e) => {
@@ -956,6 +961,29 @@ fn resolving_names(ctx: &Ctx) -> String {
                 .join(", ")
         ),
     }
+}
+
+/// Before `--create` makes `target_ref`: when `base` shares no history
+/// with `main` (a working copy started on a ref that did not exist), the
+/// new ref holds only what was committed there. Said once more, after
+/// `leep init`'s warning. Best effort: nothing when a look-up fails.
+fn unrelated_land(ctx: &Ctx, base: ChangesetId, target_ref: &str) -> Option<String> {
+    let main = super::clone::DEFAULT_REF;
+    if target_ref == main || ctx.client.get_ref(target_ref).ok()?.target.is_some() {
+        return None;
+    }
+    let head = ctx.client.get_ref(main).ok()?.target?;
+    if ctx.client.merge_base(&base, &head).ok()?.base.is_some() {
+        return None;
+    }
+    Some(format!(
+        "{} has no history in common with {main}, so {} will hold only the files committed \
+         in this working copy, none of {main}'s. The usual way to start a branch is `leep init \
+         --ref {main}` followed by `leep switch -c {}`",
+        short(base),
+        crate::fmt::one_line(target_ref),
+        super::log_lines::shell_word(target_ref)
+    ))
 }
 
 /// Land, creating the ref only if asked to or if this is the first land onto

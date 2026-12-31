@@ -57,6 +57,10 @@ pub struct Discarded {
     /// The paths of `restored` and `removed` whose uncommitted content (an
     /// edit, a new file) went: nothing else holds it.
     pub discarded: Vec<String>,
+    /// Conflicted paths this restore settled: what it wrote is now their
+    /// resolution, so `leep resolve` has nothing left to do for them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub settled: Vec<String>,
     /// How many of `restored` had been deleted: only their committed
     /// content comes back, which the summary says.
     #[serde(skip)]
@@ -280,7 +284,10 @@ pub fn discard(
     let throws: Vec<(&str, crate::saved::Did)> = entries
         .iter()
         .filter_map(|e| {
-            if ctx.wc.state.files.contains_key(&e.path) {
+            let tracked = ctx.wc.state.files.get(&e.path);
+            if tracked.is_some() && committed_only(e, tracked) {
+                None
+            } else if tracked.is_some() {
                 Some((e.path.as_str(), crate::saved::Did::Overwrote))
             } else {
                 remove_new.then_some((e.path.as_str(), crate::saved::Did::Deleted))
@@ -300,6 +307,16 @@ pub fn discard(
             kept.check(&ctx.wc.root, &e.path)?;
             match ctx.wc.state.files.get(&e.path).cloned() {
                 Some(f) => {
+                    // No copy was kept of it, so it must still be as seen.
+                    if committed_only(e, Some(&f))
+                        && !still(on_disk(&ctx.wc, &e.path)?, Some(Seen::of(&f)))
+                    {
+                        return Err(CliError::user(format!(
+                            "{} changed since it was looked at; it was not written over",
+                            crate::fmt::one_line(&e.path)
+                        ))
+                        .with_hint("run the restore again, which looks at it anew"));
+                    }
                     clear_folder(&abs, &e.path)?;
                     let data = ctx.cache.get(&f.content).ok_or_else(|| {
                         CliError::server(format!("blob {} vanished from the cache", f.content))
@@ -309,17 +326,15 @@ pub fn discard(
                     if let Some(s) = ctx.wc.state.files.get_mut(&e.path) {
                         s.mtime_ns = mtime;
                     }
-                    ctx.wc.state.conflicts.retain(|c| c != &e.path);
-                    ctx.wc.state.unresolved.retain(|c| c != &e.path);
-                    if e.change != Change::Deleted {
+                    settle(ctx, &e.path, &mut done);
+                    if e.change != Change::Deleted && !committed_only(e, Some(&f)) {
                         done.discarded.push(e.path.clone());
                     }
                     done.restored.push(e.path.clone());
                 }
                 None if remove_new => {
                     remove_file(&ctx.wc.root, &abs)?;
-                    ctx.wc.state.conflicts.retain(|c| c != &e.path);
-                    ctx.wc.state.unresolved.retain(|c| c != &e.path);
+                    settle(ctx, &e.path, &mut done);
                     done.discarded.push(e.path.clone());
                     done.removed.push(e.path.clone());
                 }
@@ -563,11 +578,19 @@ fn from_source(
         let (now, lost, new, from_disk) = match (entry, tracked, other_spelling) {
             (Some(e), _, _) if e.change == Change::Deleted => (None, false, false, false),
             // A conflicted path with nothing on disk: status has no `now`.
+            // A conflicted path holding its committed content (a link
+            // the merge left as it was) holds nothing uncommitted.
             (Some(e), _, _) if e.now.is_none() => {
                 let d = look(&p)?;
-                (d, d.is_some(), d.is_some() && tracked.is_none(), true)
+                let lost = d.is_some() && d != tracked.map(Seen::of);
+                (d, lost, d.is_some() && tracked.is_none(), true)
             }
-            (Some(e), _, _) => (e.now.as_ref().map(Seen::of), true, tracked.is_none(), false),
+            (Some(e), _, _) => (
+                e.now.as_ref().map(Seen::of),
+                !committed_only(e, tracked),
+                tracked.is_none(),
+                false,
+            ),
             (None, Some(t), _) => (Some(Seen::of(t)), false, false, false),
             // That tracked file goes first in this restore, so nothing is
             // there once it is gone.
@@ -695,8 +718,7 @@ fn from_source(
             if *lost {
                 done.discarded.push(p.clone());
             }
-            ctx.wc.state.conflicts.retain(|c| c != p);
-            ctx.wc.state.unresolved.retain(|c| c != p);
+            settle(ctx, p, &mut done);
         }
         Ok(())
     })();
@@ -705,6 +727,23 @@ fn from_source(
     naming_discarded(saved, &done.discarded)?;
     done.discarded.sort();
     Ok(done)
+}
+
+/// Whether `e` holds exactly its committed content, `tracked`: nothing
+/// uncommitted goes when it is written over. A conflict the merge could
+/// not mark (a link, a binary file) is left like that.
+fn committed_only(e: &StatusEntry, tracked: Option<&crate::state::FileState>) -> bool {
+    matches!((&e.now, tracked), (Some(n), Some(t)) if Seen::of(n) == Seen::of(t))
+}
+
+/// Take `path` off the conflict lists, noting it when it was on one.
+fn settle(ctx: &mut Ctx, path: &str, done: &mut Discarded) {
+    let before = ctx.wc.state.conflicts.len() + ctx.wc.state.unresolved.len();
+    ctx.wc.state.conflicts.retain(|c| c != path);
+    ctx.wc.state.unresolved.retain(|c| c != path);
+    if ctx.wc.state.conflicts.len() + ctx.wc.state.unresolved.len() < before {
+        done.settled.push(path.to_string());
+    }
 }
 
 /// The end of a restore's refusal hint.
@@ -867,6 +906,9 @@ fn report(ctx: &Ctx, d: &Discarded, source: Option<&str>) -> Result<()> {
             plural(d.removed.len(), "file")
         );
     }
+    if let Some(line) = settled_line(&d.settled, source) {
+        outln!("{line}");
+    }
     if let Some(line) = deleted_line(d.were_deleted) {
         outln!("{line}");
     }
@@ -874,6 +916,26 @@ fn report(ctx: &Ctx, d: &Discarded, source: Option<&str>) -> Result<()> {
         outln!("{line}");
     }
     Ok(())
+}
+
+/// That the restore settled conflicts: what it wrote is their resolution,
+/// so `leep resolve` would find nothing left.
+fn settled_line(paths: &[String], source: Option<&str>) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = paths.iter().map(|p| crate::fmt::one_line(p)).collect();
+    let (them, it) = match paths.len() {
+        1 => (format!("the conflict in {}", names[0]), "it"),
+        n => (format!("the {n} conflicts in {}", names.join(", ")), "them"),
+    };
+    let with = source.map_or("the base version".to_string(), |s| {
+        format!("the version in {s}")
+    });
+    Some(format!(
+        "This settles {them}, with {with}; `leep resolve` is not needed for {it}, and the next \
+         commit records the resolution."
+    ))
 }
 
 /// What a restore of deleted files cannot give back. Leep keeps only what

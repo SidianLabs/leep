@@ -198,8 +198,13 @@ pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
         })?;
         return Ok(0);
     }
-    let mut lines = show_lines(&info, &requests, &st, &reasons, &stat);
+    let mut lines = Vec::new();
     if let Some(g) = &range {
+        lines.extend(land_lead(g, &range_status));
+    }
+    lines.extend(show_lines(&info, &requests, &st, &reasons, &stat));
+    if let Some(g) = &range {
+        mark_alone(&mut lines, &st, g);
         lines.extend(range_lines(g, &range_status));
     }
     if !filter.is_empty() {
@@ -364,6 +369,62 @@ pub fn range_lines(g: &Range, status: &[(ChangesetId, ReviewStatusResponse)]) ->
         ));
     }
     out
+}
+
+/// The first lines when a land adds more than the changeset shown: what
+/// that land still needs. The changeset's own state comes later and may
+/// read as done ("approved") while the rest waits. Nothing when the ref
+/// needs no review, which the status says itself.
+pub fn land_lead(g: &Range, status: &[(ChangesetId, ReviewStatusResponse)]) -> Vec<String> {
+    if status
+        .iter()
+        .any(|(_, st)| super::review::no_review_required(st).is_some())
+    {
+        return Vec::new();
+    }
+    let size = super::review_range::size_text(g);
+    let waiting = status.iter().filter(|(_, st)| !st.approved).count();
+    let unread = g.len().saturating_sub(status.len());
+    let mut line = match waiting {
+        0 if unread == 0 && !g.truncated => {
+            format!(
+                "To land on {}: all {size} it adds are approved.",
+                g.target_ref
+            )
+        }
+        0 => format!(
+            "To land on {}: the land adds {size}; none of those read needs review.",
+            g.target_ref
+        ),
+        n if n == g.len() && unread == 0 && !g.truncated => format!(
+            "To land on {}: all {size} it adds still need review (listed below).",
+            g.target_ref
+        ),
+        n => format!(
+            "To land on {}: {n} of the {size} it adds still {} review (listed below).",
+            g.target_ref,
+            if n == 1 { "needs" } else { "need" }
+        ),
+    };
+    if unread > 0 {
+        line.push_str(&format!(
+            " The review state of {} could not be read.",
+            plural(unread, "changeset")
+        ));
+    }
+    vec![line, String::new()]
+}
+
+/// In a stack, the shown changeset's own state line says it is that
+/// changeset's alone, so "approved" is not read as the land's.
+fn mark_alone(lines: &mut [String], st: &ReviewStatusResponse, g: &Range) {
+    let head = format!("changeset {} on {}: ", short(st.changeset), st.target_ref);
+    if let Some(l) = lines.iter_mut().find(|l| l.starts_with(&head)) {
+        l.push_str(&format!(
+            " (this changeset alone; a land adds {})",
+            super::review_range::size_text(g)
+        ));
+    }
 }
 
 /// What `--checkout` did and how to use it.

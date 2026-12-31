@@ -102,6 +102,26 @@ pub fn branch(ctx: &mut Ctx, args: &BranchArgs) -> Result<i32> {
     Ok(0)
 }
 
+/// A branch made at this working copy's base while the copy is on a ref
+/// other than `main` starts on that ref's work: it is stacked on it. Said,
+/// since `-c` at the base reads as "a new branch" and a second one made
+/// the same way stacks unnoticed. Nothing when a start was named.
+pub(crate) fn stacked_on(on: &str, new: &str, named: bool) -> Option<String> {
+    (!named && on != super::clone::DEFAULT_REF && on != new).then(|| on.to_string())
+}
+
+/// The note for [`stacked_on`]: `how` starts a branch from `main` instead.
+pub(crate) fn stacked_note(on: &str, new: &str, how: &str) -> String {
+    let main = super::clone::DEFAULT_REF;
+    format!(
+        "note: {} starts at this working copy's base, on {}, so it is stacked on {}; to start \
+         from {main} instead: {how}",
+        crate::fmt::one_line(new),
+        crate::fmt::one_line(on),
+        crate::fmt::one_line(on)
+    )
+}
+
 /// Branches are server refs, which an agent used to git can take for local
 /// ones: a delete and a create to "move" one deletes it for everyone.
 fn created_note(name: &str) -> String {
@@ -178,6 +198,10 @@ fn switch_inner(
     let mut stays = false;
     // A switch cut off on its way to `name`, finished here.
     let mut resumed = false;
+    let stacked = args
+        .create
+        .then(|| stacked_on(&ctx.wc.config.target_ref, name, args.rev.is_some()))
+        .flatten();
     let head = if args.create {
         let at = target_rev(ctx, args.rev.as_deref())?;
         stays = ctx.wc.state.base == Some(at);
@@ -254,6 +278,9 @@ fn switch_inner(
         if !sharing.is_empty() {
             v["others_on_ref"] = serde_json::json!(sharing);
         }
+        if let Some(on) = &stacked {
+            v["stacked_on"] = serde_json::json!(on);
+        }
         if let Some(l) = &left_here {
             v["left_behind"] = serde_json::to_value(l)?;
         }
@@ -277,6 +304,16 @@ fn switch_inner(
     );
     if let Some((_, line)) = &since {
         outln!("{line}");
+    }
+    if let Some(on) = &stacked {
+        let how = format!(
+            "`leep switch {}`, {}, then `leep switch -c {} {}`",
+            shell_word(on),
+            delete_command(name),
+            shell_word(name),
+            super::clone::DEFAULT_REF
+        );
+        eprintln!("{}", stacked_note(on, name, &how));
     }
     if stays {
         // Best effort: the switch is done whatever the scan says.
