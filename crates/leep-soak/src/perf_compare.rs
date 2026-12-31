@@ -344,6 +344,57 @@ fn value(run: &Value, source: Source) -> Option<f64> {
     v.as_f64()
 }
 
+/// Whether a run's results say its `--metrics` pages could not be read:
+/// its counts are then unknown, not missing from the server. Older results
+/// without the field read as read.
+fn metrics_unread(run: &Value) -> bool {
+    let row = match run {
+        Value::Array(rows) => rows.first(),
+        v => Some(v),
+    };
+    row.and_then(|r| r.get("metrics_unread"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// A line for each run of `side` whose metrics could not be read, which
+/// fails the comparison: its null counts would otherwise read as a server
+/// without the metric and be skipped, or fail as missing with no reason.
+fn unread_runs(side: &str, dirs: &[PathBuf], runs: &(Vec<Value>, Vec<Value>)) -> Vec<String> {
+    let (land, swarm) = runs;
+    let mut lines = Vec::new();
+    for (file, results) in [("land.json", land), ("swarm.json", swarm)] {
+        for (dir, run) in dirs.iter().zip(results) {
+            if metrics_unread(run) {
+                lines.push(format!(
+                    "{side} run {}: {file} could not read the servers' metrics pages, so its counts are unknown",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    lines
+}
+
+/// Fail, saying which runs, if any run's metrics could not be read: no
+/// check is judged on counts that are unknown.
+fn fail_unread(lines: &[String]) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let text = lines.join("\n");
+    println!("{text}");
+    if let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY") {
+        let mut summary = std::fs::read_to_string(&path).unwrap_or_default();
+        summary.push_str(&format!("## Ratio bench\n\n{text}\n"));
+        std::fs::write(&path, summary)?;
+    }
+    bail!(
+        "{} runs could not read the servers' metrics, so nothing was judged; see docs/PERFORMANCE.md, \"Ratio bench in CI\"",
+        lines.len()
+    )
+}
+
 /// A run's results; a file with no rows fails the comparison, so that a
 /// generator or server that wrote nothing cannot read as checks skipped.
 fn load(dir: &std::path::Path, file: &str) -> Result<Value> {
@@ -562,6 +613,9 @@ fn main() -> Result<()> {
     };
     let warm: Vec<PathBuf> = args.warmup.iter().cloned().collect();
     let (w, a, b) = (runs(&warm)?, runs(&args.a)?, runs(&args.b)?);
+    let mut unread = unread_runs("A", &args.a, &a);
+    unread.extend(unread_runs("B", &args.b, &b));
+    fail_unread(&unread)?;
     let pick = |c: &Check, (land, swarm): &(Vec<Value>, Vec<Value>)| -> Vec<Option<f64>> {
         let runs = if c.source.file == "land.json" {
             land
@@ -579,6 +633,10 @@ fn main() -> Result<()> {
                 runs(&args.a.iter().chain([ea]).cloned().collect::<Vec<_>>())?,
                 runs(&args.b.iter().chain([eb]).cloned().collect::<Vec<_>>())?,
             );
+            let (ea, eb) = (std::slice::from_ref(ea), std::slice::from_ref(eb));
+            let mut unread = unread_runs("A", ea, &runs(ea)?);
+            unread.extend(unread_runs("B", eb, &runs(eb)?));
+            fail_unread(&unread)?;
             rows = confirm(rows, |c| [pick(c, &w), pick(c, &a3), pick(c, &b3)]);
         }
         (Some(_), _) => {}
@@ -778,6 +836,44 @@ mod tests {
         assert!(out.contains("does more work on purpose"), "{out}");
         let quiet = render(&judge_readings(at, |_, a, b| (a, b)));
         assert!(!quiet.contains("More work per land"), "{quiet}");
+    }
+
+    /// A server without a metric writes null with `metrics_unread` false
+    /// (or absent, in older results): its check is skipped. A run whose
+    /// pages could not be read fails, on either side.
+    #[test]
+    fn a_failed_scrape_fails_and_a_missing_metric_is_skipped() {
+        use serde_json::json;
+        let c = check("swarm statements per land");
+        let read = json!({ "statements_per_land": null, "metrics_unread": false });
+        let old = json!({ "statements_per_land": null });
+        let failed = json!({ "statements_per_land": null, "metrics_unread": true });
+        let b = json!({ "statements_per_land": 30.0, "metrics_unread": false });
+        let rows = judge_all(|k| {
+            if k.name == c.name {
+                let a = [&read, &old].map(|r| value(r, c.source)).to_vec();
+                [vec![], a, vec![value(&b, c.source); 2]]
+            } else {
+                [vec![], vec![Some(1.0); 2], vec![Some(1.0); 2]]
+            }
+        });
+        let row = rows.iter().find(|r| r.check.name == c.name).unwrap();
+        assert_eq!(row.verdict, Verdict::Skipped, "a base without the metric");
+        let dirs = [PathBuf::from("a1"), PathBuf::from("a2")];
+        let runs = |swarm: [&Value; 2]| (vec![json!([{}]); 2], swarm.map(Value::clone).to_vec());
+        assert!(unread_runs("A", &dirs, &runs([&read, &old])).is_empty());
+        assert_eq!(
+            unread_runs("A", &dirs, &runs([&read, &failed])),
+            ["A run a2: swarm.json could not read the servers' metrics pages, so its counts are unknown"]
+        );
+        let bench = (
+            vec![json!([{ "metrics_unread": true }]), json!([{}])],
+            vec![b.clone(), b.clone()],
+        );
+        let lines = unread_runs("B", &dirs, &bench);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("B run a1: land.json"), "{lines:?}");
+        assert!(fail_unread(&[]).is_ok());
     }
 
     #[test]
