@@ -650,7 +650,7 @@ fn verify_clean(tag: &str, stores: &Stores, extra: &[&str]) {
         .args(["--meta", &stores.meta, "--blobs", &stores.blobs, "verify"])
         .args(extra)
         .env("RUST_LOG", "warn")
-        .output()
+        .output_locked()
         .expect("spawn leep-server verify");
     assert!(
         out.status.success(),
@@ -666,7 +666,7 @@ fn gc_output(stores: &Stores, args: &[&str]) -> std::process::Output {
         .args(["--meta", &stores.meta, "--blobs", &stores.blobs, "gc"])
         .args(args)
         .env("RUST_LOG", "warn")
-        .output()
+        .output_locked()
         .expect("spawn leep-server gc")
 }
 
@@ -707,7 +707,7 @@ fn kill_collect_midway(
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_locked()
         .expect("spawn gc collect");
     let pid = child.id();
     // Kill once a seeded number of blobs are gone, so the kill lands inside
@@ -989,7 +989,7 @@ fn crash_rounds(
                         .args(["--grace", "0", "--fence", LIVE_FENCE, "--unsafe-fence"])
                         .env("RUST_LOG", "warn")
                         .stdout(Stdio::null())
-                        .spawn()
+                        .spawn_locked()
                         .expect("spawn gc"),
                 );
             }
@@ -2394,7 +2394,7 @@ fn kill_sweep_at(tag: &str, stores: &Stores, pause: &str) -> u32 {
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .expect("spawn gc --unreachable");
     let pid = child.id();
     let err = child.stderr.take().unwrap();

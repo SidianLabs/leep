@@ -16,6 +16,73 @@ pub fn serial() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Held while a process starts, and only then. Where there is no `pipe2`
+/// (macOS), the standard library makes a child's pipe and only then marks
+/// it close-on-exec, and its `posix_spawn` closes no other descriptors: a
+/// process another thread starts in between inherits the pipe's write
+/// end, and the command reading that pipe waits until the other process
+/// ends, long after its own exit. So every start in a test that starts
+/// processes from several threads goes through [`StartLocked`].
+pub fn start_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts under [`start_lock`].
+pub trait StartLocked {
+    /// `spawn()` under [`start_lock`]. When it returns, the child's ends of
+    /// its pipes are closed here and ours are close-on-exec.
+    fn spawn_locked(&mut self) -> std::io::Result<Child>;
+    /// `output()`, started under [`start_lock`]: stdin empty, stdout and
+    /// stderr captured, as `output` sets them by default (any other setting
+    /// is replaced).
+    fn output_locked(&mut self) -> std::io::Result<Output>;
+    /// `status()`, started under [`start_lock`].
+    fn status_locked(&mut self) -> std::io::Result<std::process::ExitStatus>;
+}
+
+impl StartLocked for Command {
+    fn spawn_locked(&mut self) -> std::io::Result<Child> {
+        let _one = start_lock();
+        self.spawn()
+    }
+
+    fn output_locked(&mut self) -> std::io::Result<Output> {
+        self.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_locked()?
+            .wait_with_output()
+    }
+
+    fn status_locked(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.spawn_locked()?.wait()
+    }
+}
+
+/// What `ps` says of process `pid`, for a report of a command that did not
+/// end: alive, exited but not reaped (so its output is held open by
+/// another process that inherited it), or gone.
+pub fn process_state(pid: u32) -> String {
+    if cfg!(not(unix)) {
+        return format!("process {pid}: state unknown here");
+    }
+    let mut c = Command::new("ps");
+    c.args(["-o", "stat=", "-p", &pid.to_string()]);
+    let st = match c.output_locked() {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Err(e) => return format!("process {pid}: ps failed: {e}"),
+    };
+    match st.chars().next() {
+        None => format!("process {pid}: gone (exited and reaped)"),
+        Some('Z') => format!(
+            "process {pid}: exited, not reaped yet: its output is still open, \
+             held by a process that inherited it"
+        ),
+        Some(_) => format!("process {pid}: still running (ps state {st})"),
+    }
+}
+
 /// A workspace binary for the tests to run: in `LEEP_E2E_BIN_DIR` when that
 /// is set (binaries built beforehand, e.g. by CI), else in the test
 /// executable's profile directory (`target/<profile>/<name>`).
@@ -183,7 +250,7 @@ fn build_workspace(profile_dir: &Path) -> Result<(), String> {
                 cmd.args(["--target", &t]);
             }
             let out = cmd
-                .output()
+                .output_locked()
                 .map_err(|e| format!("running `cargo test --no-run`: {e}"))?;
             if out.status.success() {
                 Ok(())
@@ -352,7 +419,7 @@ impl Server {
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
-            .spawn()
+            .spawn_locked()
             .expect("spawn leep-server");
         let addr = try_wait_listening(&mut child, &log, from, LISTENING)?;
         if port != 0 && addr.port() != port {
@@ -427,7 +494,7 @@ impl Server {
         let pid = self.child.as_ref().expect("server not running").id();
         let status = Command::new("kill")
             .args(["-HUP", &pid.to_string()])
-            .status()
+            .status_locked()
             .expect("run kill");
         assert!(status.success(), "kill -HUP {pid} failed");
     }
@@ -799,7 +866,7 @@ impl Client {
     pub fn run(&self, cwd: &Path, args: &[&str]) -> Output {
         self.cmd(cwd)
             .args(args)
-            .output()
+            .output_locked()
             .unwrap_or_else(|e| panic!("spawn leep {args:?}: {e}"))
     }
 
@@ -843,7 +910,7 @@ pub fn server_cmd(stores: &Stores, args: &[&str]) -> Output {
         .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
         .args(args)
         .env("RUST_LOG", "warn")
-        .output()
+        .output_locked()
         .expect("spawn leep-server")
 }
 
@@ -852,7 +919,7 @@ pub fn leep_git(args: &[&str]) -> String {
     let out = Command::new(bin("leep-git"))
         .args(args)
         .env("RUST_LOG", "warn")
-        .output()
+        .output_locked()
         .expect("spawn leep-git");
     assert_ok(&out, &format!("leep-git {args:?}"));
     stdout(&out)
@@ -864,8 +931,8 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 pub fn git_dated(dir: &Path, args: &[&str], date: &str) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
+    let mut c = Command::new("git");
+    c.current_dir(dir)
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -874,8 +941,9 @@ pub fn git_dated(dir: &Path, args: &[&str], date: &str) -> String {
         .env("GIT_COMMITTER_NAME", "Fixture Committer")
         .env("GIT_COMMITTER_EMAIL", "committer@example.com")
         .env("GIT_AUTHOR_DATE", date)
-        .env("GIT_COMMITTER_DATE", date)
-        .output()
+        .env("GIT_COMMITTER_DATE", date);
+    let out = c
+        .output_locked()
         .unwrap_or_else(|e| panic!("spawn git {args:?}: {e}"));
     assert_ok(&out, &format!("git {args:?}"));
     stdout(&out)

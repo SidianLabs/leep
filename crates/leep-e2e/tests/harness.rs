@@ -359,3 +359,29 @@ fn k<'a>(x: &'a str) { let c = '\''; let e = '\u{e9}'; let u = "http://y"; pick_
         ]
     );
 }
+
+/// What a report of a command that did not end says of its process:
+/// running, exited with its output still open (a zombie no one reaped),
+/// or gone.
+#[cfg(unix)]
+#[test]
+fn process_state_tells_running_exited_and_gone() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn_locked()
+        .unwrap();
+    let pid = child.id();
+    let running = process_state(pid);
+    assert!(running.contains("still running"), "{running}");
+    child.kill().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut exited = process_state(pid);
+    while !exited.contains("not reaped") && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        exited = process_state(pid);
+    }
+    assert!(exited.contains("exited, not reaped"), "{exited}");
+    child.wait().unwrap();
+    let gone = process_state(pid);
+    assert!(gone.contains("gone"), "{gone}");
+}
