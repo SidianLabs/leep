@@ -213,10 +213,11 @@ fn no_index_fails() {
 
 #[test]
 fn an_alert_in_another_shape_fails_naming_its_line() {
-    for shape in [
-        "- alert: \"LeepLandExhausted\"",
-        "- {alert: LeepLandExhausted, for: 0m}",
-    ] {
+    // Each is valid YAML and a complete rule, so only its shape is at fault.
+    let braces = "- {alert: LeepLandExhausted, expr: 'vector(1)', labels: {severity: ticket}, \
+                  annotations: {summary: 'A land lost every attempt.', runbook_url: \
+                  'https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leeplandexhausted'}}";
+    for (shape, whole) in [("- alert: \"LeepLandExhausted\"", false), (braces, true)] {
         let t = scratch();
         let rules = fs::read_to_string(t.path().join(RULES)).unwrap();
         let line = rules
@@ -224,12 +225,14 @@ fn an_alert_in_another_shape_fails_naming_its_line() {
             .position(|l| l.trim() == "- alert: LeepLandExhausted")
             .unwrap()
             + 1;
-        edit(
-            t.path(),
-            RULES,
-            "- alert: LeepLandExhausted\n",
-            &format!("{shape}\n"),
-        );
+        let at = rules.find("\n  - alert: LeepLandExhausted\n").unwrap() + 1;
+        let end = if whole {
+            at + rules[at..].find("\n  - alert:").unwrap() + 1
+        } else {
+            at + "  - alert: LeepLandExhausted\n".len()
+        };
+        let s = format!("{}  {shape}\n{}", &rules[..at], &rules[end..]);
+        fs::write(t.path().join(RULES), s).unwrap();
         fails_with(
             t.path(),
             &format!(
@@ -256,8 +259,10 @@ fn a_quoted_severity_passes() {
 fn a_severity_in_a_summary_is_not_the_rules() {
     let t = scratch();
     let rules = fs::read_to_string(t.path().join(RULES)).unwrap();
-    let at = rules.find("- alert: LeepLandExhausted").unwrap();
-    let end = at + 1 + rules[at + 1..].find("- alert:").unwrap();
+    // Whole lines, so the moved labels line keeps the rule's indentation and
+    // the file stays valid YAML for the parsed check.
+    let at = rules.find("\n  - alert: LeepLandExhausted\n").unwrap() + 1;
+    let end = at + rules[at..].find("\n  - alert:").unwrap() + 1;
     let block = rules[at..end]
         .replacen("    labels: {severity: ticket}\n", "", 1)
         .replacen(
