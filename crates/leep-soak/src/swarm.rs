@@ -1113,9 +1113,14 @@ struct Report {
     /// Over the whole run, setup and drain included, unlike the window's
     /// counts: an error is worth seeing whenever it happened.
     errors: BTreeMap<String, u64>,
+    /// `--metrics` named servers and a page of theirs could not be read, so
+    /// the counts from the pages are unknown. A count that is null while
+    /// this is false was not on the pages: a server without that metric.
+    metrics_unread: bool,
     /// This and the other counts from the servers' metrics are deltas from
     /// the window's start until every agent finished; `None` when a
-    /// server's metrics page could not be read, never a count of zero.
+    /// server's metrics page could not be read or none was named, never a
+    /// count of zero.
     cas_losses: Option<f64>,
     batch_mean: Option<f64>,
     land_recorded: Option<f64>,
@@ -1405,6 +1410,7 @@ async fn main() -> Result<()> {
             })
             .collect(),
         errors: tally.errors.clone(),
+        metrics_unread: !args.metrics.is_empty() && pages.is_none(),
         cas_losses: d("leep_land_cas_losses_total"),
         batch_mean: d("leep_land_batch_size_sum")
             .filter(|_| batches > 0.0)
@@ -1471,6 +1477,11 @@ fn print_report(r: &Report) {
     let opt = |v: Option<usize>| v.map_or("-".to_string(), |v| v.to_string());
     let lag = |v: Option<(u64, u64)>| v.map_or("-".to_string(), |(m, x)| format!("{m} / {x}"));
     let count = |v: Option<f64>| v.map_or("-".to_string(), |v| v.to_string());
+    if r.metrics_unread {
+        println!(
+            "metrics: a server's page could not be read; the counts from them are unknown (-)"
+        );
+    }
     println!(
         "servers {} | agents {} | think {} ms | land ids {} | {:.0} s | load {}",
         r.servers,

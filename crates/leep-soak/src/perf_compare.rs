@@ -344,37 +344,55 @@ fn value(run: &Value, source: Source) -> Option<f64> {
     v.as_f64()
 }
 
-/// Whether `run` names the value, even as null: a swarm writes null for a
-/// count it could not read, and only a base that does not name a value at
-/// all is too old to be judged on it.
-fn names(run: &Value, source: Source) -> bool {
-    let mut v = match run {
-        Value::Array(rows) => match rows.first() {
-            Some(v) => v,
-            None => return false,
-        },
-        v => v,
+/// Whether a run's results say its `--metrics` pages could not be read:
+/// its counts are then unknown, not missing from the server. Older results
+/// without the field read as read.
+fn metrics_unread(run: &Value) -> bool {
+    let row = match run {
+        Value::Array(rows) => rows.first(),
+        v => Some(v),
     };
-    for key in source.path {
-        match v.get(key) {
-            Some(next) => v = next,
-            None => return false,
-        }
-    }
-    true
+    row.and_then(|r| r.get("metrics_unread"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
-/// Fail the skipped rows whose value some base run names: the base knows
-/// it but could not read it (null), and a skip would hide what B did.
-fn unskip(rows: &mut [Row], base_names: impl Fn(&Check) -> bool, base_runs: usize) {
-    for r in rows
-        .iter_mut()
-        .filter(|r| r.verdict == Verdict::Skipped && base_names(r.check))
-    {
-        r.verdict = Verdict::Fail;
-        r.shown = format!("reported by 0 of {base_runs} A runs");
-        r.missing = true;
+/// A line for each run of `side` whose metrics could not be read, which
+/// fails the comparison: its null counts would otherwise read as a server
+/// without the metric and be skipped, or fail as missing with no reason.
+fn unread_runs(side: &str, dirs: &[PathBuf], runs: &(Vec<Value>, Vec<Value>)) -> Vec<String> {
+    let (land, swarm) = runs;
+    let mut lines = Vec::new();
+    for (file, results) in [("land.json", land), ("swarm.json", swarm)] {
+        for (dir, run) in dirs.iter().zip(results) {
+            if metrics_unread(run) {
+                lines.push(format!(
+                    "{side} run {}: {file} could not read the servers' metrics pages, so its counts are unknown",
+                    dir.display()
+                ));
+            }
+        }
     }
+    lines
+}
+
+/// Fail, saying which runs, if any run's metrics could not be read: no
+/// check is judged on counts that are unknown.
+fn fail_unread(lines: &[String]) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let text = lines.join("\n");
+    println!("{text}");
+    if let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY") {
+        let mut summary = std::fs::read_to_string(&path).unwrap_or_default();
+        summary.push_str(&format!("## Ratio bench\n\n{text}\n"));
+        std::fs::write(&path, summary)?;
+    }
+    bail!(
+        "{} runs could not read the servers' metrics, so nothing was judged; see docs/PERFORMANCE.md, \"Ratio bench in CI\"",
+        lines.len()
+    )
 }
 
 /// A run's results; a file with no rows fails the comparison, so that a
@@ -595,6 +613,9 @@ fn main() -> Result<()> {
     };
     let warm: Vec<PathBuf> = args.warmup.iter().cloned().collect();
     let (w, a, b) = (runs(&warm)?, runs(&args.a)?, runs(&args.b)?);
+    let mut unread = unread_runs("A", &args.a, &a);
+    unread.extend(unread_runs("B", &args.b, &b));
+    fail_unread(&unread)?;
     let pick = |c: &Check, (land, swarm): &(Vec<Value>, Vec<Value>)| -> Vec<Option<f64>> {
         let runs = if c.source.file == "land.json" {
             land
@@ -604,15 +625,6 @@ fn main() -> Result<()> {
         runs.iter().map(|r| value(r, c.source)).collect()
     };
     let mut rows = judge_all(|c| [pick(c, &w), pick(c, &a), pick(c, &b)]);
-    let base_names = |c: &Check| {
-        let runs = if c.source.file == "land.json" {
-            &a.0
-        } else {
-            &a.1
-        };
-        runs.iter().any(|r| names(r, c.source))
-    };
-    unskip(&mut rows, base_names, args.a.len());
     let again = measure_again(&rows);
     let mut exit = 0;
     match (&args.extra_a, &args.extra_b) {
@@ -621,6 +633,10 @@ fn main() -> Result<()> {
                 runs(&args.a.iter().chain([ea]).cloned().collect::<Vec<_>>())?,
                 runs(&args.b.iter().chain([eb]).cloned().collect::<Vec<_>>())?,
             );
+            let (ea, eb) = (std::slice::from_ref(ea), std::slice::from_ref(eb));
+            let mut unread = unread_runs("A", ea, &runs(ea)?);
+            unread.extend(unread_runs("B", eb, &runs(eb)?));
+            fail_unread(&unread)?;
             rows = confirm(rows, |c| [pick(c, &w), pick(c, &a3), pick(c, &b3)]);
         }
         (Some(_), _) => {}
@@ -822,46 +838,42 @@ mod tests {
         assert!(!quiet.contains("More work per land"), "{quiet}");
     }
 
-    /// A count the swarm could not read is null. Only a base that does not
-    /// name it at all skips its check; a null in the base or in B alone
-    /// fails as missing.
+    /// A server without a metric writes null with `metrics_unread` false
+    /// (or absent, in older results): its check is skipped. A run whose
+    /// pages could not be read fails, on either side.
     #[test]
-    fn a_count_the_swarm_could_not_read_is_not_skipped() {
-        let c = check("swarm CAS losses");
-        assert!(names(&serde_json::json!({ "cas_losses": null }), c.source));
+    fn a_failed_scrape_fails_and_a_missing_metric_is_skipped() {
+        use serde_json::json;
+        let c = check("swarm statements per land");
+        let read = json!({ "statements_per_land": null, "metrics_unread": false });
+        let old = json!({ "statements_per_land": null });
+        let failed = json!({ "statements_per_land": null, "metrics_unread": true });
+        let b = json!({ "statements_per_land": 30.0, "metrics_unread": false });
+        let rows = judge_all(|k| {
+            if k.name == c.name {
+                let a = [&read, &old].map(|r| value(r, c.source)).to_vec();
+                [vec![], a, vec![value(&b, c.source); 2]]
+            } else {
+                [vec![], vec![Some(1.0); 2], vec![Some(1.0); 2]]
+            }
+        });
+        let row = rows.iter().find(|r| r.check.name == c.name).unwrap();
+        assert_eq!(row.verdict, Verdict::Skipped, "a base without the metric");
+        let dirs = [PathBuf::from("a1"), PathBuf::from("a2")];
+        let runs = |swarm: [&Value; 2]| (vec![json!([{}]); 2], swarm.map(Value::clone).to_vec());
+        assert!(unread_runs("A", &dirs, &runs([&read, &old])).is_empty());
         assert_eq!(
-            value(&serde_json::json!({ "cas_losses": null }), c.source),
-            None
+            unread_runs("A", &dirs, &runs([&read, &failed])),
+            ["A run a2: swarm.json could not read the servers' metrics pages, so its counts are unknown"]
         );
-        assert!(!names(&serde_json::json!({ "conflicts": 1 }), c.source));
-        assert!(names(&serde_json::json!([{ "cas_losses": 3 }]), c.source));
-        let only = |a: Vec<Option<f64>>, b: Vec<Option<f64>>| {
-            judge_all(|k| {
-                if k.name == c.name {
-                    [vec![], a.clone(), b.clone()]
-                } else {
-                    [vec![], vec![Some(1.0); 2], vec![Some(1.0); 2]]
-                }
-            })
-        };
-        let row = |rows: &[Row]| {
-            let r = rows.iter().find(|r| r.check.name == c.name).unwrap();
-            (r.verdict, r.shown.clone(), r.missing)
-        };
-        let mut rows = only(vec![None, None], vec![Some(9.0), Some(9.0)]);
-        unskip(&mut rows, |_| false, 2);
-        assert_eq!(row(&rows).0, Verdict::Skipped, "an older base");
-        unskip(&mut rows, |k| k.name == c.name, 2);
-        assert_eq!(
-            row(&rows),
-            (Verdict::Fail, "reported by 0 of 2 A runs".into(), true)
+        let bench = (
+            vec![json!([{ "metrics_unread": true }]), json!([{}])],
+            vec![b.clone(), b.clone()],
         );
-        assert!(!measure_again(&rows));
-        let rows = only(vec![Some(1.0), Some(1.0)], vec![Some(1.0), None]);
-        assert_eq!(
-            row(&rows),
-            (Verdict::Fail, "reported by 1 of 2 B runs".into(), true)
-        );
+        let lines = unread_runs("B", &dirs, &bench);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("B run a1: land.json"), "{lines:?}");
+        assert!(fail_unread(&[]).is_ok());
     }
 
     #[test]

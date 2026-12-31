@@ -12,6 +12,9 @@
   unknown (`-`, `null`) when a metrics page could not be read or none was
   given (`--metrics`), where it counted zeros, and reads the closing page once every agent has
   finished, as the lands it divides by are counted.
-- **Fixed.** `leep-perf-compare` skips a check only when the base runs do
-  not name its value; a count a swarm could not read (`null`) fails as not
-  reported, so a failed scrape cannot hide a regression.
+- **Fixed.** `leep-swarm` and `leep-land-bench` say in their results
+  (`metrics_unread`) when the servers' metrics pages could not be read, and
+  `leep-perf-compare` fails such a run, A or B, with a line naming it, so a
+  failed scrape is not skipped as a server without the metric.
+  `leep-land-bench` reports those counts as unknown too, where it counted a
+  page it could not read as zeros.
