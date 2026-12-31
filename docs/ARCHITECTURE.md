@@ -495,13 +495,25 @@ The read-ahead reaches no further below the walk than it can hold at those
 widths, less a batch's room: what it read beyond that (a second parent from
 an old branch, read with its merge) is let go, and once three allowances are
 held so is what lies furthest within reach, until a batch fits. A changeset
-let go is guessed again only within half the distance it was let go at, and
-is not let go again, so it is read at most twice. A walk that only goes down
-lets go of what it holds above where it is, and a walk through the ancestry
-cache of what it no longer needs read. So one log holds read ahead about
-three allowances, plus the answers of the two reads out (each at most an
-allowance and one changeset), plus the parents it asked for itself that
-were already let go once. While a read decodes it may hold up to twice its
+let go is guessed again once the walk is within half the distance it was
+let go at and within the reach then, and is not let go again, so it is
+answered at most twice (one the walk pops before it is guessed again is
+read then). Many wide old branch tips merged one by one, each with a few
+small changesets above its merge, are a known cost of this: a tip read
+again halfway down is held until the walk gets to it, below every merge
+still to come, so near the last merges the tips read again fill the limit
+and the walk adds no guesses: most of its reads then answer one changeset,
+the parent it asks for, until it reaches them.
+Deferring those second reads made branches side by side let go and read
+again many more changesets. A walk that only
+goes down lets go of what it holds above where it is and drops guesses it
+has passed, a walk through the ancestry cache of what it no longer needs
+read, and a walk of parents guesses nothing whose parents and generation it
+has kept, following those to their kept parents, a bounded number a read.
+So one log holds
+read ahead about three allowances, plus the answers of the two reads out
+(each at most an allowance and one changeset), plus the parents it asked
+for itself whose generation it did not know. While a read decodes it may hold up to twice its
 allowance and one changeset per part decoded side by side, and its raw
 rows: on Postgres those the server sent before its cut, about the allowance
 over the store's ratio of held to sent bytes, and on SQLite every row the
@@ -944,9 +956,15 @@ a tree node it copied, which a listing running meanwhile can miss. The pool is s
 since the changeset sweep (ADR 0059) can delete changesets, the source may
 later delete objects an older snapshot names, so nothing deleted at the
 source is deleted or hidden in the pool (packed objects included; issue
-#155). `restore` loads blobs, then metadata in one transaction,
-into empty stores only, refusing a newer schema and a damaged file, and the
-restored stores pass `verify`. Compressed changeset rows and their
+#155). `restore` takes the snapshot whose manifest records the latest
+snapshot time (names are the operator's and need not sort by time), loads
+blobs, then metadata in one transaction, into empty stores only, refusing a
+newer schema, a damaged file, and a blob source that is empty, missing or (the
+pool) short of what the snapshot found in it. It finds out whether the
+destination is empty, and whether its schema fits, before it copies anything
+and without migrating it or creating a schema, so a refused one is not
+migrated.
+The restored stores pass `verify`. Compressed changeset rows and their
 dictionaries are copied byte for byte. `backup-verify` checks a backup without
 restoring it. The format is in FORMATS.md; the drill and the runbook are in
 OPERATIONS.md.
@@ -1404,6 +1422,13 @@ recorded server `LEEP_SERVER` does not name (`server_match.rs`), a command
 that writes refuses before its first request and a read warns once; only
 `leep config server URL` moves a working copy to a new address
 ([ADR 0136](adr/0136-leep-server-against-the-working-copy.md), Proposed).
+The commands that also work outside a working copy (`log`, `refs`, `undo`
+and the like) go to the server alone only where no `.leep` is found; in a
+working copy that cannot be read (or whose `.leep` is not a folder) they,
+and the commands that would take a default from it, fail with its error
+and send nothing, even with `--server` (`depends_on_working_copy` in
+`cli.rs`); the rest of the session group goes on without its extras,
+with one warning.
 Credentials go only to the server they belong to (`credentials.rs`):
 `LEEP_TOKEN` and `LEEP_EXTRA_HEADERS` to the one `LEEP_SERVER` names, else
 the working copy's; the working copy's token to its server; the agent

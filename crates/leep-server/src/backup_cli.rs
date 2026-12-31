@@ -107,7 +107,8 @@ pub struct RestoreArgs {
     #[arg(long)]
     resume: bool,
     /// Restore a snapshot whose backup-time check found problems or was
-    /// skipped, without a `backup-verify` that passed since.
+    /// skipped, without a `backup-verify` that passed since, or from a pool
+    /// that holds fewer objects than the snapshot found in it.
     #[arg(long)]
     accept_failed_check: bool,
     /// Skip the check of the restored stores. Refused for a snapshot that only

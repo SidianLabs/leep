@@ -389,7 +389,7 @@ fn team_inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
             out.requests.push(e);
         }
         match page.next {
-            Some(n) => before = Some(n),
+            Some(n) => before = Some(older_cursor(before, n)?),
             None => break,
         }
     }
@@ -624,11 +624,24 @@ fn listed_requests(
             break;
         }
         match page.next {
-            Some(n) => before = Some(n),
+            Some(n) => before = Some(older_cursor(before, n)?),
             None => break,
         }
     }
     Ok((out, hidden, false))
+}
+
+/// Listings run newest first, so the next `before` cursor is an older
+/// (smaller) request id than the one asked with; one that is not would list
+/// the same requests again, counted twice.
+fn older_cursor(before: Option<u64>, next: u64) -> Result<u64> {
+    match before {
+        Some(b) if next >= b => Err(CliError::server(format!(
+            "the server answered `before={b}` with {next} as the next one, not an older \
+             request; stopped rather than list the same requests again"
+        ))),
+        _ => Ok(next),
+    }
 }
 
 fn query_wait_done(q: &mut Vec<(&str, String)>) {
@@ -899,6 +912,18 @@ mod tests {
     use leep_core::{ChangesetId, Hash};
 
     use super::*;
+
+    /// The next `before` cursor must name an older request than the one
+    /// asked with, or the same requests would be listed again.
+    #[test]
+    fn a_listing_cursor_must_go_back() {
+        assert_eq!(older_cursor(None, 9).unwrap(), 9);
+        assert_eq!(older_cursor(Some(9), 4).unwrap(), 4);
+        for next in [9, 12] {
+            let err = older_cursor(Some(9), next).unwrap_err();
+            assert!(err.to_string().contains("before=9"), "{err}");
+        }
+    }
 
     #[test]
     fn a_request_for_the_ref_that_holds_it_names_the_flag() {

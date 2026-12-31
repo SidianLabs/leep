@@ -563,11 +563,13 @@ impl Default for HeldPerSent {
 }
 
 impl HeldPerSent {
-    /// Bytes the server may send for `budget` held bytes.
+    /// Bytes the server may send for `budget` held bytes. Scaled before it
+    /// is divided, so only a budget below the ratio itself gives nothing,
+    /// not every one below sixteen times it.
     pub(crate) fn cut(&self, budget: usize) -> i64 {
         let r = self.0.load(std::sync::atomic::Ordering::Relaxed).max(1);
-        let b = u64::try_from(budget).unwrap_or(u64::MAX);
-        i64::try_from((b / r).saturating_mul(RATIO_ONE)).unwrap_or(i64::MAX)
+        let sent = budget as u128 * RATIO_ONE as u128 / r as u128;
+        i64::try_from(sent).unwrap_or(i64::MAX)
     }
 
     /// Take a read's own ratio into the estimate, weighted as much as all
@@ -656,7 +658,8 @@ async fn within_from_rows(
     Ok(within_decoding(codec, ratio, ids, rows, budget).await?.0)
 }
 
-/// [`within_from_rows`], with the held bytes it decoded in all.
+/// [`within_from_rows`], with the held bytes of every changeset it
+/// decoded, also those past where the answer ends.
 ///
 /// Decoding stops at the budget, so rows that hold far more than the ratio
 /// guessed cost at most twice the budget and one changeset per part running
@@ -670,8 +673,9 @@ async fn within_from_rows(
 /// one log page. A part stops when its own rows hold the budget, or when
 /// all parts together hold twice it; after the second the answer ends at
 /// the first row not decoded, which a cut read may do. Once the parts
-/// returned, in order, hold the budget or one stopped short, the rest are
-/// not run.
+/// returned, in order, hold the budget or one stopped short, no further
+/// part is started; those already decoding finish, and what they decoded
+/// is dropped.
 async fn within_decoding(
     codec: &Arc<codec::Codec>,
     ratio: &HeldPerSent,

@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::state::{atomic_write, DIR};
+use crate::state::{atomic_write_cache, DIR};
 
 pub const FILE: &str = "last-session.json";
 /// `0` turns the warning off.
@@ -98,7 +98,7 @@ pub fn check(root: &Path, key: Option<&str>, at: u64) -> Option<String> {
         at,
     };
     if let Ok(b) = serde_json::to_vec(&rec) {
-        let _ = atomic_write(&path, &b);
+        let _ = atomic_write_cache(&path, &b);
     }
     warning
 }

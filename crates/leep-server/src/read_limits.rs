@@ -555,7 +555,7 @@ fn log_is_filtered(uri: &Uri) -> bool {
         return false;
     };
     pairs.iter().any(|(k, v)| match k.as_str() {
-        "path" => !v.trim_matches('/').is_empty(),
+        "path" => !leep_core::path::normalize(v).is_empty(),
         "author" | "extra" => true,
         _ => false,
     })
@@ -829,6 +829,8 @@ mod tests {
             (Method::GET, "/v1/log/x?limit=20&fields=summary"),
             (Method::GET, "/v1/log/x?path=&limit=2"),
             (Method::GET, "/v1/log/x?path=%2F"),
+            (Method::GET, "/v1/log/x?path=."),
+            (Method::GET, "/v1/log/x?path=.%2F%2F."),
             (Method::GET, "/v1/files/x?prefix=a"),
             (Method::GET, "/v1/diff?to=x"),
             (Method::GET, "/v1/provenance/x?path=a"),

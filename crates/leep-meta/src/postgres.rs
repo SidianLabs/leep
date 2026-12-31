@@ -718,6 +718,13 @@ impl PostgresMetaStore {
     }
 }
 
+/// What the database `conn` is open on needs from the migrations, read
+/// without writing: the checks `connect_with` makes before it migrates, so
+/// a schema it would refuse is refused with the same error.
+pub(crate) async fn schema_report(conn: &mut PgConnection) -> Result<MigrationReport> {
+    migrate::drive(&mut PgSession(conn), MIGRATIONS, false).await
+}
+
 struct PgSession<'a>(&'a mut PgConnection);
 
 #[async_trait]

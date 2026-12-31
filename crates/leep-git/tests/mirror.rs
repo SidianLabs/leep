@@ -1336,6 +1336,99 @@ fn merge_mode_does_not_merge_back_what_leep_moved_back_from() {
     assert_eq!(*leep.merges.lock().unwrap(), 0);
 }
 
+/// With `--on-divergence merge`, a branch someone pushed another ref's
+/// export to, diverged from this ref, is merged: this ref never held that
+/// commit, so it is no undo. A diverged tip this ref did hold is still
+/// reported and not merged, also by a mirror that restarted and knows it
+/// only from the ref log.
+#[test]
+fn merge_mode_merges_another_refs_export_but_not_a_held_tip() {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(
+        vec![],
+        "one",
+        vec![leep.file("a", "1\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", c1);
+    leep.set_ref("release", c1);
+    let cfg = || Config {
+        refs: vec![
+            RefSpec::parse("main").unwrap(),
+            RefSpec::parse("release").unwrap(),
+        ],
+        ..merge_config(&f)
+    };
+    let mut m = mirror::Mirror::open(cfg(), &leep).unwrap();
+    assert!(m.run_once());
+    let a2 = leep.native(
+        vec![c1],
+        "main two",
+        vec![leep.file("b", "2\n", FileKind::Regular)],
+    );
+    let r2 = leep.native(
+        vec![c1],
+        "release two",
+        vec![leep.file("c", "2\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", a2);
+    leep.set_ref("release", r2);
+    assert!(m.run_once());
+    let main_export = remote_head(&f, "refs/heads/main").unwrap();
+
+    // Someone points the remote release at main's export.
+    clone_human(&f);
+    git(
+        &f.human,
+        &[
+            "push",
+            "-q",
+            "-f",
+            "origin",
+            &format!("{main_export}:refs/heads/release"),
+        ],
+    );
+    m.run_once();
+    m.run_once();
+    let (st, detail) = state(&m, "release");
+    assert_eq!(st, RefState::InSync, "{detail}");
+    assert_eq!(*leep.merges.lock().unwrap(), 1);
+    let merged = leep.get_ref("release").unwrap();
+    let mut parents = changeset(&leep, merged).parents;
+    parents.sort();
+    let mut want = vec![a2, r2];
+    want.sort();
+    assert_eq!(parents, want);
+    let remote_release = remote_head(&f, "refs/heads/release").unwrap();
+    assert_eq!(
+        git(&f.remote, &["merge-base", &main_export, &remote_release]),
+        main_export,
+        "the person's push is in what the remote holds"
+    );
+
+    // Undo the merge in Leep and land something else: the remote's tip is
+    // one release held, so it is reported, not merged back.
+    drop(m);
+    leep.set_ref("release", r2);
+    let r3 = leep.native(
+        vec![r2],
+        "release three",
+        vec![leep.file("d", "3\n", FileKind::Regular)],
+    );
+    leep.set_ref("release", r3);
+    let mut m = mirror::Mirror::open(cfg(), &leep).unwrap();
+    assert!(!m.run_once());
+    let (st, detail) = state(&m, "release");
+    assert_eq!(st, RefState::Diverged, "{detail}");
+    assert!(detail.contains("came from Leep"), "{detail}");
+    assert_eq!(*leep.merges.lock().unwrap(), 1);
+    assert_eq!(leep.get_ref("release"), Some(r3));
+    assert_eq!(
+        remote_head(&f, "refs/heads/release").unwrap(),
+        remote_release
+    );
+}
+
 fn land_branch(m: &mirror::Mirror, branch: &str) -> Option<mirror::LandBranchStatus> {
     m.status
         .lock()
@@ -2305,6 +2398,122 @@ fn a_leep_primary_ref_keeps_adr_0046s_rules_beside_a_git_primary_one() {
     assert_eq!(leep.get_ref("main"), Some(a2));
     assert_eq!(state(&m, "release").0, RefState::Rewound);
     assert_eq!(leep.get_ref("release"), Some(c1));
+}
+
+/// A person fast-forwards a branch to a commit the mirror exported for
+/// another ref. This ref never held it, so it is no undo: with
+/// `--allow-rewind` the mirror must not push the old tip back over it, and
+/// with `--import` the Leep ref moves forward to the commit's changeset.
+#[test]
+fn a_fast_forward_to_another_refs_export_is_no_rewind() {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(
+        vec![],
+        "one",
+        vec![leep.file("a", "1\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", c1);
+    leep.set_ref("release", c1);
+    let cfg = Config {
+        refs: vec![
+            RefSpec::parse("main").unwrap(),
+            RefSpec::parse("release").unwrap(),
+        ],
+        allow_rewind: vec!["release".into()],
+        ..config(&f, true)
+    };
+    let mut m = mirror::Mirror::open(cfg, &leep).unwrap();
+    assert!(m.run_once());
+    let a2 = leep.native(
+        vec![c1],
+        "two",
+        vec![leep.file("b", "2\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", a2);
+    assert!(m.run_once());
+    let exported = remote_head(&f, "refs/heads/main").unwrap();
+
+    // Someone fast-forwards release on the remote to main's export.
+    git(
+        f.human.parent().unwrap(),
+        &["clone", "-q", f.remote.to_str().unwrap(), "human"],
+    );
+    git(
+        &f.human,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{exported}:refs/heads/release"),
+        ],
+    );
+    m.run_once();
+    m.run_once();
+    let (st, detail) = state(&m, "release");
+    assert_ne!(st, RefState::Rewound, "{detail}");
+    assert_eq!(st, RefState::InSync, "{detail}");
+    assert_eq!(
+        remote_head(&f, "refs/heads/release").unwrap(),
+        exported,
+        "nothing was pushed over the fast-forward"
+    );
+    assert_eq!(leep.get_ref("release"), Some(a2));
+
+    // An undo of release in Leep is still a rewind, which --allow-rewind
+    // pushes back.
+    leep.set_ref("release", c1);
+    m.run_once();
+    let first = git(&f.remote, &["rev-parse", "refs/heads/release"]);
+    assert_ne!(first, exported, "{:?}", state(&m, "release"));
+    assert_eq!(leep.get_ref("release"), Some(c1));
+}
+
+/// A tag someone made with `git tag -a` on the commit Leep exports the
+/// tag to is in sync: the remote lists the tag object and its commit, and
+/// the commit is what counts. Nothing is pushed over it.
+#[test]
+fn an_annotated_tag_on_the_exported_commit_is_in_sync() {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(
+        vec![],
+        "one",
+        vec![leep.file("a", "1\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", c1);
+    let mut m = mirror::Mirror::open(config(&f, false), &leep).unwrap();
+    assert!(m.run_once());
+    let first = remote_head(&f, "refs/heads/main").unwrap();
+    git(
+        f.human.parent().unwrap(),
+        &["clone", "-q", f.remote.to_str().unwrap(), "human"],
+    );
+    git(
+        &f.human,
+        &[
+            "-c",
+            "user.name=p",
+            "-c",
+            "user.email=p@x",
+            "tag",
+            "-a",
+            "-m",
+            "v1",
+            "v1",
+            &first,
+        ],
+    );
+    git(&f.human, &["push", "-q", "origin", "refs/tags/v1"]);
+    let tag_object = remote_head(&f, "refs/tags/v1").unwrap();
+    assert_ne!(tag_object, first, "an annotated tag");
+
+    drop(m);
+    leep.set_ref("tags/v1", c1);
+    let mut m = mirror::Mirror::open(config(&f, false), &leep).unwrap();
+    assert!(m.run_once(), "{:?}", state(&m, "tags/v1"));
+    assert_eq!(state(&m, "tags/v1").0, RefState::InSync);
+    assert_eq!(remote_head(&f, "refs/tags/v1").unwrap(), tag_object);
 }
 
 #[test]
