@@ -2376,6 +2376,53 @@ fn a_fast_forward_to_another_refs_export_is_no_rewind() {
     assert_eq!(leep.get_ref("release"), Some(c1));
 }
 
+/// A tag someone made with `git tag -a` on the commit Leep exports the
+/// tag to is in sync: the remote lists the tag object and its commit, and
+/// the commit is what counts. Nothing is pushed over it.
+#[test]
+fn an_annotated_tag_on_the_exported_commit_is_in_sync() {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(
+        vec![],
+        "one",
+        vec![leep.file("a", "1\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", c1);
+    let mut m = mirror::Mirror::open(config(&f, false), &leep).unwrap();
+    assert!(m.run_once());
+    let first = remote_head(&f, "refs/heads/main").unwrap();
+    git(
+        f.human.parent().unwrap(),
+        &["clone", "-q", f.remote.to_str().unwrap(), "human"],
+    );
+    git(
+        &f.human,
+        &[
+            "-c",
+            "user.name=p",
+            "-c",
+            "user.email=p@x",
+            "tag",
+            "-a",
+            "-m",
+            "v1",
+            "v1",
+            &first,
+        ],
+    );
+    git(&f.human, &["push", "-q", "origin", "refs/tags/v1"]);
+    let tag_object = remote_head(&f, "refs/tags/v1").unwrap();
+    assert_ne!(tag_object, first, "an annotated tag");
+
+    drop(m);
+    leep.set_ref("tags/v1", c1);
+    let mut m = mirror::Mirror::open(config(&f, false), &leep).unwrap();
+    assert!(m.run_once(), "{:?}", state(&m, "tags/v1"));
+    assert_eq!(state(&m, "tags/v1").0, RefState::InSync);
+    assert_eq!(remote_head(&f, "refs/tags/v1").unwrap(), tag_object);
+}
+
 #[test]
 fn prefix_mirroring_leaves_main_and_tags_alone() {
     let f = fixture();
