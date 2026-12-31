@@ -384,10 +384,20 @@ impl FsBlobStore {
 /// Refresh the mtime of an existing blob so garbage collection's grace window
 /// counts from the latest upload. Returns false if the blob is absent.
 fn touch(path: &Path) -> std::io::Result<bool> {
+    touch_then(path, || {})
+}
+
+/// [`touch`], running `between` after the open and before the refresh.
+fn touch_then(path: &Path, between: impl FnOnce()) -> std::io::Result<bool> {
     match std::fs::OpenOptions::new().write(true).open(path) {
         Ok(f) => {
+            between();
             f.set_modified(std::time::SystemTime::now())?;
-            Ok(true)
+            // A repack moves a loose copy aside, then reads its mtime to
+            // decide whether to delete it. One moved after the open may get
+            // the refresh too late and be deleted: then it is not stored
+            // loose, and the caller writes it again.
+            path.try_exists()
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -740,6 +750,32 @@ impl BlobStore for FsBlobStore {
 mod tests {
     use super::*;
     use leep_core::memory::check_blob_store_contract;
+
+    /// A repack that moves a loose copy aside between `touch`'s open and
+    /// its refresh, and deletes it, leaves it not stored loose: `touch`
+    /// says so, and the put writes the blob again. One put back is there.
+    /// Unix only: elsewhere a file open here may keep its name until closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_moved_aside_during_a_touch_is_not_taken_as_refreshed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        let aside = dir.path().join("aside");
+        std::fs::write(&path, b"x").unwrap();
+        let deleted = touch_then(&path, || {
+            std::fs::rename(&path, &aside).unwrap();
+            std::fs::remove_file(&aside).unwrap();
+        });
+        assert!(!deleted.unwrap());
+        std::fs::write(&path, b"x").unwrap();
+        let put_back = touch_then(&path, || {
+            std::fs::rename(&path, &aside).unwrap();
+            std::fs::rename(&aside, &path).unwrap();
+        });
+        assert!(put_back.unwrap());
+        assert!(touch(&path).unwrap());
+        assert!(!touch(&aside).unwrap());
+    }
 
     #[tokio::test]
     async fn passes_contract_and_layout() {
