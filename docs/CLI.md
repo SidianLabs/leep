@@ -233,9 +233,10 @@ there, a second line names it from the root, as the argument to give in
 its place, so the revision and filters given stay as they are: ``from this
 directory, PATH is sub/PATH from the root: give it as `--path=sub/PATH` ``
 (`--follow=` after `--follow`). `leep provenance --path` that counts
-nothing says the same on stderr, and `leep last-change` that finds no such
-path gives the path alone in the hint of its 404, after `--` when it
-starts with `-`.
+nothing says the same on stderr, and `leep last-change`, `leep blame` and
+`leep cat` that find no such path give the path alone in the hint of their
+404, after `--` when it starts with `-`. None of them reads that other
+path itself.
 
 A revision or ref name with a `.` or `..` part (`..`, `a/../main`) names
 nothing: it is not sent, since a URL would take the part as a move to
@@ -1485,7 +1486,11 @@ for review names both `leep review request ID --ref REF` (the refused
 changeset, from the server's message; `@` when it names none) and this.
 
 `leep blame [REV] PATH` credits each line to the changeset that wrote it,
-across renames and merged branches (ADR 0065). When the server did not
+across renames and merged branches (ADR 0065). PATH is from the
+repository's root, and its empty and `.` parts are dropped, so
+`./src/x.rs` and `src//x.rs` blame `src/x.rs`. `leep cat` and `leep log
+-L` read a file's path the same way, as do the MCP tools `leep_blame` and
+`leep_read_file`. When the server did not
 follow part of the file's history, it prints a note on stderr and still
 exits 0: `too_large` names versions past the server's blame limits
 (`--blame-max-bytes`, `--blame-max-lines`), whose lines are credited to
