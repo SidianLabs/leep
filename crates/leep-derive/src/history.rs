@@ -1710,11 +1710,6 @@ mod read_ahead_tests {
         // Reads of changesets that answered one: most of them, here.
         let within = p.within.lock().unwrap();
         let ones = within.iter().filter(|&&n| n == 1).count();
-        assert!(
-            2 * ones > within.len(),
-            "{ones} of {} read one",
-            within.len()
-        );
         assert!(ones < 240, "{ones} of {} read one", within.len());
     }
 

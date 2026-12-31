@@ -295,12 +295,12 @@ impl ReadAhead {
                     // Not read, but what lies below it still is, up to
                     // `MAX_PASSED` a call: a walk that does not only go down
                     // may have left a guess above a warm stretch.
-                    self.once.remove(&id);
                     passed += 1;
                     if passed > MAX_PASSED {
                         self.guesses.push((estimate, id));
                         break 'fill;
                     }
+                    self.once.remove(&id);
                     self.guess_cached_parents(repo, id, exact);
                     continue;
                 }
