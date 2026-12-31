@@ -117,8 +117,16 @@ impl Remote {
             return Ok(BTreeMap::new());
         }
         let globs: Vec<String> = prefixes.iter().map(|p| format!("{p}*")).collect();
+        // A tag's `^{}` line, its commit when it is annotated, is listed
+        // only when asked for by that name.
+        let peeled: Vec<String> = refs
+            .iter()
+            .filter(|r| r.starts_with("refs/tags/"))
+            .map(|r| format!("{r}^{{}}"))
+            .collect();
         let mut args = vec!["ls-remote", "--", self.url.as_str()];
         args.extend(refs.iter().map(String::as_str));
+        args.extend(peeled.iter().map(String::as_str));
         args.extend(globs.iter().map(String::as_str));
         let (ok, out, err) = self.run(&args)?;
         if !ok {
@@ -127,21 +135,7 @@ impl Remote {
                 self.display_url()
             ));
         }
-        let mut found = BTreeMap::new();
-        for line in out.lines() {
-            let Some((sha, name)) = line.split_once('\t') else {
-                continue;
-            };
-            // ls-remote matches patterns against the tail of each name.
-            if refs.iter().any(|r| r == name)
-                || prefixes.iter().any(|p| name.starts_with(p.as_str()))
-            {
-                let oid = ObjectId::from_hex(sha.as_bytes())
-                    .map_err(|e| format!("bad ls-remote line {line:?}: {e}"))?;
-                found.insert(name.to_string(), oid);
-            }
-        }
-        Ok(found)
+        parse_ls_remote(&out, refs, prefixes)
     }
 
     /// Fetch remote refs into `refs/leep-mirror/remote/...` so their commits
@@ -283,9 +277,74 @@ fn last_line(s: &str) -> &str {
     s.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(s)
 }
 
+/// `git ls-remote` output, kept to `refs` and the refs under `prefixes`.
+/// An annotated tag is listed twice: the tag object, then its commit on a
+/// `^{}` line. The commit is kept, as it is what Leep exports a tag to, so
+/// a tag someone made with `git tag -a` on the same commit is in sync.
+fn parse_ls_remote(
+    out: &str,
+    refs: &[String],
+    prefixes: &[String],
+) -> Result<BTreeMap<String, ObjectId>, String> {
+    let mut found = BTreeMap::new();
+    let mut peeled = Vec::new();
+    for line in out.lines() {
+        let Some((sha, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let (name, is_peeled) = match name.strip_suffix("^{}") {
+            Some(base) => (base, true),
+            None => (name, false),
+        };
+        // ls-remote matches patterns against the tail of each name.
+        if refs.iter().any(|r| r == name) || prefixes.iter().any(|p| name.starts_with(p.as_str())) {
+            let oid = ObjectId::from_hex(sha.as_bytes())
+                .map_err(|e| format!("bad ls-remote line {line:?}: {e}"))?;
+            if is_peeled {
+                peeled.push((name.to_string(), oid));
+            } else {
+                found.insert(name.to_string(), oid);
+            }
+        }
+    }
+    for (name, oid) in peeled {
+        if name.starts_with("refs/tags/") && found.contains_key(&name) {
+            found.insert(name, oid);
+        }
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An annotated tag counts as the commit it names; a lightweight tag and
+    /// a branch as listed; refs not asked for are left out.
+    #[test]
+    fn ls_remote_peels_annotated_tags() {
+        let (tag, commit, light, branch) = (
+            "1111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222",
+            "3333333333333333333333333333333333333333",
+            "4444444444444444444444444444444444444444",
+        );
+        let out = format!(
+            "{branch}\trefs/heads/main\n\
+             {tag}\trefs/tags/v1\n\
+             {commit}\trefs/tags/v1^{{}}\n\
+             {light}\trefs/tags/v2\n\
+             {tag}\trefs/tags/other\n\
+             {commit}\trefs/tags/other^{{}}\n"
+        );
+        let refs = ["refs/heads/main", "refs/tags/v1", "refs/tags/v2"].map(String::from);
+        let found = parse_ls_remote(&out, &refs, &[]).unwrap();
+        let hex = |n: &str| found.get(n).map(|o| o.to_string());
+        assert_eq!(hex("refs/heads/main").as_deref(), Some(branch));
+        assert_eq!(hex("refs/tags/v1").as_deref(), Some(commit));
+        assert_eq!(hex("refs/tags/v2").as_deref(), Some(light));
+        assert_eq!(found.len(), 3);
+    }
 
     #[test]
     fn redact_strips_credentials_from_urls() {
