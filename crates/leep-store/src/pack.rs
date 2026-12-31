@@ -710,8 +710,10 @@ fn decompress_reserving(
 }
 
 /// [`decompress`] of an object longer than `reserve`: streamed into a
-/// buffer that starts at `reserve` and doubles, up to `len`, as output
-/// comes. zstd's one-shot decode writes only into what is reserved.
+/// buffer that starts at `reserve` and grows as output comes, doubling but
+/// never past `len`. zstd's one-shot decode writes only into what is
+/// reserved. The decoder also keeps its own window, up to 128 MiB
+/// ([`MAX_DELTA_WINDOW_LOG`]).
 fn decompress_growing(
     frame: &[u8],
     base: Option<&[u8]>,
@@ -731,15 +733,12 @@ fn decompress_growing(
     let mut out: Vec<u8> = Vec::with_capacity(reserve.max(1));
     let mut input = zstd_safe::InBuffer::around(frame);
     loop {
-        if out.len() == out.capacity() {
-            if out.len() >= len {
-                return Err(Error::Storage(format!(
-                    "corrupt pack entry: decodes past {len} bytes, which the index says"
-                )));
-            }
+        if out.len() == out.capacity() && out.len() < len {
             out.reserve_exact(out.len().min(len - out.len()));
         }
-        let pos = out.len();
+        // Called again with a full buffer too: what is left of the frame
+        // may be its end or its checksum, which need no room.
+        let (pos, read) = (out.len(), input.pos());
         let (left, wrote) = {
             let mut output = zstd_safe::OutBuffer::around_pos(&mut out, pos);
             let left = dctx
@@ -750,8 +749,12 @@ fn decompress_growing(
         if left == 0 {
             break;
         }
-        if input.pos() == frame.len() && !wrote && out.len() < out.capacity() {
-            return Err(Error::Storage("corrupt pack entry: frame cut short".into()));
+        if !wrote && input.pos() == read {
+            return Err(Error::Storage(if out.len() >= len {
+                format!("corrupt pack entry: decodes past {len} bytes, which the index says")
+            } else {
+                "corrupt pack entry: frame cut short".into()
+            }));
         }
     }
     if input.pos() != frame.len() {
@@ -1212,7 +1215,23 @@ mod tests {
                 &magic_data,
             ),
         ];
-        for (frame, base, want) in &frames {
+        // Frames with a checksum after the content, and without the content
+        // size, as zstd may write them: the buffer is full before the frame
+        // ends.
+        let flagged = |data: &[u8]| {
+            let mut cctx = zstd_safe::CCtx::create();
+            cctx.set_parameter(CParameter::ChecksumFlag(true)).unwrap();
+            cctx.set_parameter(CParameter::ContentSizeFlag(false))
+                .unwrap();
+            let mut out = Vec::with_capacity(zstd_safe::compress_bound(data.len()));
+            cctx.compress2(&mut out, data).unwrap();
+            out
+        };
+        let checked = [
+            (flagged(&data), None, &data),
+            (flagged(&magic_data), None, &magic_data),
+        ];
+        for (frame, base, want) in frames.iter().chain(&checked) {
             let base = base.map(Vec::as_slice);
             let n = want.len() as u64;
             for reserve in [1, 7, 100, MAX_RESERVE] {
