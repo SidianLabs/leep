@@ -831,7 +831,22 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Like [`atomic_write`]; `private` creates the file owner-only (0600 on unix)
 /// before any bytes are written, so a secret is never briefly world-readable.
+///
+/// The temp file's bytes are synced before the rename: otherwise a crash or
+/// power loss soon after can leave the new name on an empty or partly
+/// written file, and `.leep/state.json` or `config.json` unreadable. The
+/// folder is not synced, so such a crash may still leave the old file.
 pub fn atomic_write_mode(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
+    write_replacing(path, bytes, private, true)
+}
+
+/// [`atomic_write`] for a file that only saves work (a record of what was
+/// shown, a cache): losing it costs a repeat, so its bytes are not synced.
+pub fn atomic_write_cache(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_replacing(path, bytes, false, false)
+}
+
+fn write_replacing(path: &Path, bytes: &[u8], private: bool, durable: bool) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     // A leftover temp file would keep its old, possibly wider mode, and
@@ -849,16 +864,52 @@ pub fn atomic_write_mode(path: &Path, bytes: &[u8], private: bool) -> Result<()>
     // A full disk names the file: "no space left" alone says not what for.
     let named = |e: std::io::Error| CliError::from(e).writing(path, WriteTo::Own);
     opts.open(&tmp)
-        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            if durable {
+                f.sync_all()?;
+                #[cfg(test)]
+                writes::record(writes::Step::Synced, &tmp);
+            }
+            Ok(())
+        })
         .map_err(|e| {
             let _ = fs::remove_file(&tmp);
             named(e)
         })?;
+    #[cfg(test)]
+    writes::record(writes::Step::Renamed, &tmp);
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         named(e)
     })?;
     Ok(())
+}
+
+/// What [`write_replacing`] did to each temp file, in order, for the tests.
+#[cfg(test)]
+pub(crate) mod writes {
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Step {
+        Synced,
+        Renamed,
+    }
+
+    thread_local! {
+        static STEPS: std::cell::RefCell<Vec<(Step, PathBuf)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(step: Step, tmp: &Path) {
+        STEPS.with(|s| s.borrow_mut().push((step, tmp.to_path_buf())));
+    }
+
+    /// The steps recorded on this thread since the last call.
+    pub(crate) fn take() -> Vec<(Step, PathBuf)> {
+        STEPS.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
 }
 
 /// The `mtime_ns` of an entry whose cached hash must not be trusted: no
@@ -1170,11 +1221,13 @@ impl WorkCopy {
 
     pub fn save_config(&self) -> Result<()> {
         let b = serde_json::to_vec_pretty(&self.config)?;
-        atomic_write_mode(
-            &self.root.join(DIR).join("config.json"),
-            &b,
-            self.config.token.is_some(),
-        )
+        let path = self.root.join(DIR).join("config.json");
+        // A switch saves it twice, the second time unchanged: no write, and
+        // no sync, for bytes already there.
+        if fs::read(&path).is_ok_and(|on_disk| on_disk == b) {
+            return Ok(());
+        }
+        atomic_write_mode(&path, &b, self.config.token.is_some())
     }
 
     /// Save the state, first marking "racily clean" entries so the next
@@ -1324,6 +1377,46 @@ impl WorkCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The state and config are synced before the rename that puts them in
+    /// place; a cache is renamed unsynced.
+    #[test]
+    fn a_state_file_is_synced_before_its_rename() {
+        use writes::Step;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        writes::take();
+        atomic_write(&path, b"{}").unwrap();
+        let steps = writes::take();
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        assert_eq!(
+            steps,
+            [(Step::Synced, tmp.clone()), (Step::Renamed, tmp.clone())]
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"{}");
+        atomic_write_cache(&path, b"[]").unwrap();
+        assert_eq!(writes::take(), [(Step::Renamed, tmp)]);
+        assert_eq!(fs::read(&path).unwrap(), b"[]");
+    }
+
+    /// A config saved again unchanged is not written again; a changed one
+    /// is, synced.
+    #[test]
+    fn an_unchanged_config_is_not_written_again() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = WorkCopy::init(
+            d.path(),
+            serde_json::from_str(r#"{"server":"http://127.0.0.1:1"}"#).unwrap(),
+        )
+        .unwrap();
+        writes::take();
+        wc.save_config().unwrap();
+        assert_eq!(writes::take(), []);
+        wc.config.target_ref = "other".into();
+        wc.save_config().unwrap();
+        let steps: Vec<writes::Step> = writes::take().into_iter().map(|(s, _)| s).collect();
+        assert_eq!(steps, [writes::Step::Synced, writes::Step::Renamed]);
+    }
 
     /// `materializing_for` is optional both ways: a file without it loads,
     /// and a field this version does not know is ignored, as an older CLI
