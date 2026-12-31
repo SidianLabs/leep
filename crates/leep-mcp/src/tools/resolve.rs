@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::commit::{non_empty, timeless, Earlier, Edit, Lander, LOOK_UNTIL};
+use super::known::Against;
 use super::{parse_args, ToolError, ToolOutput, ToolResult};
 use crate::Server;
 
@@ -438,6 +439,21 @@ impl Server {
         }
         if pending.conflicts.keys().any(|p| !seen.contains(p)) {
             return Err(self.unresolved(&pending, &seen));
+        }
+        // Files added that are no conflict replace those at `onto` whole: one
+        // newer there than the client's copy would be undone (`known`).
+        let added: BTreeMap<RepoPath, FileChange> = (changes.iter())
+            .filter(|(p, _)| seen.contains(*p) && !pending.conflicts.contains_key(*p))
+            .map(|(p, c)| (p.clone(), c.clone()))
+            .collect();
+        if !added.is_empty() {
+            let told = |e| self.told_of(e, &pending);
+            let files = self.files_at(pending.onto, added.keys()).map_err(told)?;
+            let against = Against::Onto {
+                conflict_id: &pending.id,
+            };
+            self.check_unseen(pending.onto, against, &added, &files, false)
+                .map_err(told)??;
         }
         // A merge is made even when every path is as `onto` has it: it
         // records that `from` is merged.

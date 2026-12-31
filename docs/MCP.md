@@ -571,34 +571,61 @@ the ref's history (`leep_log` with `rev` set to the ref and `fresh: true`;
 **Without `base`.** The head of `target_ref` is then the base, and each
 file sent replaces the whole file there. So that a copy read before another
 agent changed the file cannot undo that change without a conflict, the MCP
-server remembers, for each path, the version `leep_read_file` last served
-(the revision and the file's content) and the last few versions this process
-landed itself (in `leep_commit_and_land`, and the resolved files of
-`leep_resolve_and_land`; a version counts once an answer says it landed, and
-its revision is where it landed). Before such a land it reads each changed
-file at the head, and refuses the call, before anything is stored and with
-`force` too, when a file differs from all of them and one of them is an
-older state of the file at the head: seen at a changeset in the head's
-history, or at one whose common ancestor with the head has that same version
-(a file read on a review ref before it changed on `main`). A version the
-head's line never had (a file the client made on another ref) says nothing of
-this head, and the file is then as one never read. `already_landed` counts
-as landed for the changeset it names. The refusal names each file, the
-revision it was read at (or the changeset it was last sent in) and the head,
-and gives the two ways on: read the file again at the head and redo the edit,
-or call again with the revision read as `base`, so that the server merges or
-reports a conflict. A file the client landed itself is not refused, even when
-the ref moved on other files meanwhile; one the server merged with another
-agent's change is, as the client has not seen the merged file. A read cut at
-the 256 KiB cap, or of a binary file whose content is not returned, counts as
-a read of that version: what is checked is the version, not how much of it
-the client saw. A file this process neither read nor sent (never read, or
-read before a restart, or dropped from the memory, which keeps the last
-4,096 paths) is not refused; the answer of a land that replaced or deleted
-such a file lists it in `replaced_unread` and says so in a line after the
-answer. With `base` given nothing of this applies: the server merges from
-it. `leep_resolve_and_land` builds on the report's `onto`, so it is not
-checked either.
+server remembers, for each path, the last four versions `leep_read_file`
+served (the revision and the file's content) or a conflict report showed
+whole (the ref's side, as at `onto`), and the last four versions this
+process landed itself (in `leep_commit_and_land`, and the files sent to
+`leep_resolve_and_land`; a version counts once an answer says it landed,
+`landed` or `already_landed`, and its revision is where it landed). Only
+these count: a file seen only through `leep_diff`, `leep_context` or search
+results, or in another process (a `leep` working copy, another MCP server),
+is not known here; read it with `leep_read_file`, or give `base`.
+
+Before such a land the server reads each changed file at the head. A file
+the call leaves as the head has it is never refused. Otherwise the call is
+refused, before anything is stored and with `force` too, when:
+
+- no version kept is the head's, and one of them is an older state of the
+  file at the head: seen at a changeset in the head's history, or at one
+  whose common ancestor with the head has that same version (a file read on
+  a review ref before it changed on `main`); or
+- one is the head's, but another version was seen at a changeset in the
+  head's history, and the head's version was not seen at or after it: the
+  file was put back since (a revert). This goes by history, not by the
+  order of reading, so a look at an old revision to compare refuses nothing.
+
+A version the head's line never had (a file the client made on another ref)
+says nothing of this head, and the file is then as one never read. The
+refusal names each file, the revision it was read at (or the changeset it
+landed as) and the head, and gives the two ways on: read the file again at
+the head and redo the edit, or call again with the revision read as `base`,
+so that the server merges or reports a conflict. A file the client landed
+itself is not refused, even when the ref moved on other files meanwhile; one
+the server merged with another agent's change is, as the client has not
+seen the merged file. A read cut at the 256 KiB cap, or of a binary file
+whose content is not returned, counts as a read of that version: what is
+checked is the version, not how much of it the client saw.
+
+A call made again is checked too, unless it repeats one that stored its
+changeset and did not land it (stopped by the pre-flight check, or refused
+for review): that changeset lands, rebased by the server. When an earlier
+call with the same changes got no answer, it may have landed, and the
+refusal says so instead of that nothing was done.
+
+A file this process neither read nor landed (never read, or read before a
+restart, or dropped from the memory, which keeps the last 4,096 paths) is
+not refused; the answer of a land that replaced or deleted such a file lists
+it in `replaced_unread` and says so in a line after the answer. With `base`
+given nothing of this applies: the server merges from it.
+`leep_resolve_and_land` builds on the report's `onto`: the files it is given
+that are not conflicts are checked there the same way, and its refusal says
+to call again with the same `conflict_id`, or to leave them out and change
+them afterwards with `base`.
+
+The check costs one file lookup per changed path at the head, where a land
+without it looked up only the files whose kind it keeps, and a
+common-ancestor lookup per pair of revisions it compares (once per call),
+with a file lookup at that ancestor for a version seen on another line.
 
 **Notices addressed to the agent** (ADR 0096 amendment, "Notices
 addressed to you"). The same asks bring, under "Notices for you, and about

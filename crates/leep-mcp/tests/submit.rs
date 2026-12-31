@@ -1292,3 +1292,99 @@ fn a_repeated_merge_refused_early_says_the_first_may_have_applied() {
     let r = merge();
     assert_eq!(r["structuredContent"]["status"], "merged", "{r}");
 }
+
+/// Another client of the same server, with its own session.
+fn other(url: &str) -> Server {
+    let mut c = config(url);
+    c.author = "bob".into();
+    c.agent_session = Some("sess-bob".into());
+    Server::new(c)
+}
+
+/// A call made again without request_id after its answer was lost is
+/// checked as any land without base: when another client changed the file
+/// since, it is refused, and the refusal says the first may have landed
+/// instead of that nothing happened.
+#[test]
+fn a_repeat_after_a_lost_answer_is_checked_and_says_the_first_may_have_landed() {
+    for between in [false, true] {
+        let (s, net, url) = rig_at();
+        net.lock().unwrap().way = Way::LostWithAll;
+        unsure(
+            &commit(&s, "mine", "a.txt", "one\nmine\n", json!({})),
+            "lost",
+        );
+        {
+            let mut n = net.lock().unwrap();
+            n.way = Way::Clear;
+            n.down = false;
+        }
+        if between {
+            let b = other(&url);
+            let r = commit(
+                &b,
+                "theirs",
+                "a.txt",
+                "one\nmine\ntheirs\n",
+                json!({ "force": true }),
+            );
+            landed(&b, &r);
+        }
+        let r = commit(&s, "mine", "a.txt", "one\nmine\n", json!({}));
+        let t = text(&r);
+        if between {
+            assert_eq!(r["isError"], true, "{t}");
+            assert!(t.contains("may have landed"), "{t}");
+            assert!(t.contains("\n- a.txt: landed by this client as"), "{t}");
+            assert!(!t.contains("othing was stored"), "{t}");
+            let main = call(
+                &s,
+                "leep_read_file",
+                json!({ "path": "a.txt", "rev": "main" }),
+            );
+            assert_eq!(text(&main), "one\nmine\ntheirs\n");
+        } else {
+            // Its content is the head's: nothing of it is undone.
+            assert!(!t.contains("replaces the whole file"), "{t}");
+        }
+    }
+}
+
+/// A land rebased by the server whose answer was lost: the repeat's answer
+/// names the changeset this process made, `landed` for the same call and
+/// `already_landed` for other changes under the same request, and what
+/// landed counts as this client's, so an edit of it without base is not
+/// refused.
+#[test]
+fn a_rebased_land_whose_answer_was_lost_counts_as_landed_by_its_repeat() {
+    for (again, status) in [
+        ("one\nmine\n", "landed"),
+        ("one\nmine, again\n", "already_landed"),
+    ] {
+        let (s, net, url) = rig_at();
+        let r = call(&s, "leep_resolve", json!({ "rev": "main" }));
+        let base = r["structuredContent"]["id"].as_str().unwrap().to_string();
+        let b = other(&url);
+        landed(
+            &b,
+            &commit(&b, "bob", "b.txt", "bee\n", json!({ "force": true })),
+        );
+        let mine = json!({ "base": base, "request_id": "r-1" });
+        net.lock().unwrap().way = Way::LostWithAll;
+        unsure(
+            &commit(&s, "mine", "a.txt", "one\nmine\n", mine.clone()),
+            "lost",
+        );
+        {
+            let mut n = net.lock().unwrap();
+            n.way = Way::Clear;
+            n.down = false;
+        }
+        let r = commit(&s, "mine", "a.txt", again, mine);
+        let v = &r["structuredContent"];
+        assert_eq!(v["status"], status, "{}", text(&r));
+        assert_ne!(v["landed"], v["changeset"], "rebased: {v}");
+        let r = commit(&s, "more", "a.txt", "one\nmine\nmore\n", json!({}));
+        landed(&s, &r);
+    }
+}

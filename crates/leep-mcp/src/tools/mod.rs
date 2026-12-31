@@ -720,10 +720,12 @@ pub fn definitions() -> Vec<Value> {
              (recording agent provenance) and lands it on target_ref. `base` is the revision you \
              read the files from (default: current head of target_ref); if the ref has moved, \
              non-overlapping changes are merged automatically. Without base, a file you read \
-             here with leep_read_file (or sent before) that changed at the head since is refused, \
-             force or not, so an older copy never undoes another agent's change: read it again, \
-             or give the revision you read it at as base. On conflict NOTHING is landed and the \
-             result lists each conflicting path with base/ours/theirs text and a `conflict_id`; \
+             here with leep_read_file (or saw whole in a conflict report, or landed from here) \
+             that changed at the head since is refused, force or not, so an older copy never \
+             undoes another agent's change: read it again, or give the revision you read it at \
+             as base. Files seen only through leep_diff, leep_context or search results, or in \
+             another process, are not known here: read them with leep_read_file first, or give \
+             base. On conflict NOTHING is landed and the result lists each conflicting path with base/ours/theirs text and a `conflict_id`; \
              finish it with leep_resolve_and_land, sending only the conflicting files. Landing onto a ref that does not exist needs create_ref:true. Text \
              files only. If a call fails without an answer (timeout, lost connection), it may \
              have landed: call again with `changeset` set to the id the error names, or with \
@@ -766,7 +768,7 @@ pub fn definitions() -> Vec<Value> {
                             "additionalProperties": false
                         }
                     },
-                    "base": { "type": "string", "description": "Revision the changes are based on: the id you read the files at. Default: head of target_ref, after checking that no file you read here or sent changed there since. Required when target_ref does not exist yet, unless the repository is empty (no main and no other ref) or target_ref is main and there is no main yet: give the head you read (main's, or the base leep_task_start recorded)." },
+                    "base": { "type": "string", "description": "Revision the changes are based on: the id you read the files at. Default: head of target_ref, after checking that no file you read here with leep_read_file (or saw whole in a conflict report, or landed from here) changed there since; files seen only through leep_diff, leep_context, search results or another process are not known, so give base for those. Required when target_ref does not exist yet, unless the repository is empty (no main and no other ref) or target_ref is main and there is no main yet: give the head you read (main's, or the base leep_task_start recorded)." },
                     "target_ref": { "type": "string", "description": "Ref to land on (default `main`)." },
                     "create_ref": { "type": "boolean", "description": "Create target_ref if it does not exist (default false, so a mistyped ref is an error). The first land onto `main` of an empty repository creates it without this. A new ref starts from `base`; one with no history can be made only in an empty repository, or as the first `main` when other refs exist." },
                     "prompt": { "type": "string", "description": "The request that led to this change, recorded as provenance." },

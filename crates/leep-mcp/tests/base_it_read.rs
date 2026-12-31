@@ -1,5 +1,5 @@
 //! A land without `base` is checked against the versions of each file this
-//! process read or sent, so that another agent's newer change is never
+//! process read or landed, so that another agent's newer change is never
 //! undone by a whole file read before it.
 
 mod common;
@@ -32,7 +32,11 @@ fn head(s: &Server) -> String {
 }
 
 fn read(s: &Server, path: &str) -> String {
-    let r = call(s, "leep_read_file", json!({ "path": path, "rev": "main" }));
+    read_at(s, path, "main")
+}
+
+fn read_at(s: &Server, path: &str, rev: &str) -> String {
+    let r = call(s, "leep_read_file", json!({ "path": path, "rev": rev }));
     assert_eq!(r["isError"], false, "{}", text(&r));
     text(&r)
 }
@@ -126,10 +130,7 @@ fn a_file_changed_since_it_was_read_is_refused_with_or_without_force() {
         json!({}),
     );
     let t = refused(&r, &["a.txt"]);
-    assert!(
-        t.contains("a.txt: last sent by this client in changeset"),
-        "{t}"
-    );
+    assert!(t.contains("a.txt: landed by this client as"), "{t}");
 }
 
 #[test]
@@ -369,4 +370,171 @@ fn a_file_from_another_ref_counts_only_as_an_older_state_of_the_head() {
     );
     let t = refused(&r, &["d.txt"]);
     assert!(t.contains(&format!("d.txt: read at {at}")), "{t}");
+}
+
+#[test]
+fn a_file_put_back_since_it_was_read_is_refused() {
+    let (a, b) = setup();
+    let old = read(&a, "a.txt");
+    landed(&land(
+        &b,
+        "bob changes two",
+        json!([{ "path": "a.txt", "content": old.replace("two", "TWO") }]),
+        json!({}),
+    ));
+    let read_at_new = head(&a);
+    let new = read(&a, "a.txt");
+    landed(&land(
+        &b,
+        "bob takes it back",
+        json!([{ "path": "a.txt", "content": old }]),
+        json!({}),
+    ));
+    // The head has the version alice read first: her copy of the newer one
+    // would undo bob's revert.
+    let r = land(
+        &a,
+        "alice changes seven",
+        json!([{ "path": "a.txt", "content": new.replace("seven", "SEVEN") }]),
+        json!({}),
+    );
+    let t = refused(&r, &["a.txt"]);
+    assert!(t.contains(&format!("a.txt: read at {read_at_new}")), "{t}");
+    assert!(t.contains("put back to an older version"), "{t}");
+    // Read again, it lands.
+    let now = read(&a, "a.txt");
+    landed(&land(
+        &a,
+        "alice changes seven",
+        json!([{ "path": "a.txt", "content": now.replace("seven", "SEVEN") }]),
+        json!({}),
+    ));
+}
+
+#[test]
+fn a_look_at_an_old_revision_refuses_nothing() {
+    let (a, b) = setup();
+    let first = head(&a);
+    landed(&land(
+        &b,
+        "bob changes two",
+        json!([{ "path": "a.txt", "content": "one\nTWO\n" }]),
+        json!({}),
+    ));
+    // Alice reads the head, then the old revision to compare.
+    let now = read(&a, "a.txt");
+    assert_eq!(
+        read_at(&a, "a.txt", &first),
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\n"
+    );
+    let r = land(
+        &a,
+        "alice adds three",
+        json!([{ "path": "a.txt", "content": format!("{now}three\n") }]),
+        json!({}),
+    );
+    landed(&r);
+    assert!(data(&r).get("replaced_unread").is_none(), "{}", text(&r));
+    // In the other order too: the old one first, then the head.
+    read(&b, "a.txt");
+    let r = land(
+        &b,
+        "bob adds four",
+        json!([{ "path": "a.txt", "content": "one\nTWO\nthree\nfour\n" }]),
+        json!({}),
+    );
+    let second = landed(&r);
+    read(&a, "a.txt");
+    read_at(&a, "a.txt", &first);
+    read_at(&a, "a.txt", &second);
+    landed(&land(
+        &a,
+        "alice adds five",
+        json!([{ "path": "a.txt", "content": "one\nTWO\nthree\nfour\nfive\n" }]),
+        json!({}),
+    ));
+}
+
+/// A conflicted land of `a.txt` by alice, who read both files at the start,
+/// after bob changed both: the conflict's answer.
+fn conflicted(a: &Server, b: &Server) -> (Value, String) {
+    let start = head(a);
+    let mine = read(a, "a.txt");
+    read(a, "b.txt");
+    landed(&land(
+        b,
+        "bob changes one and b",
+        json!([
+            { "path": "a.txt", "content": mine.replace("one", "ONE-bob") },
+            { "path": "b.txt", "content": "bee\nbob\n" },
+        ]),
+        json!({}),
+    ));
+    let r = land(
+        a,
+        "alice changes one",
+        json!([{ "path": "a.txt", "content": mine.replace("one", "ONE-alice") }]),
+        json!({ "base": start }),
+    );
+    let v = r["structuredContent"].clone();
+    assert_eq!(v["status"], "conflict", "{}", text(&r));
+    (v, start)
+}
+
+#[test]
+fn a_resolution_is_checked_for_the_files_it_adds() {
+    let (a, b) = setup();
+    let (v, start) = conflicted(&a, &b);
+    let id = v["conflict_id"].as_str().unwrap();
+    let onto = v["onto"].as_str().unwrap();
+    let resolved = "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+    let r = call(
+        &a,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": id, "force": true, "resolutions": [
+            { "path": "a.txt", "content": resolved },
+            { "path": "b.txt", "content": "bee\nalice\n" },
+        ] }),
+    );
+    let t = refused(&r, &["b.txt"]);
+    assert!(!t.contains("\n- a.txt"), "the conflict is not checked: {t}");
+    assert!(t.contains(&format!("b.txt: read at {start}")), "{t}");
+    assert!(t.contains(&format!("`onto`, {onto}")), "{t}");
+    assert!(t.contains(&format!("conflict_id, \"{id}\"")), "{t}");
+    assert_eq!(head(&a), onto, "nothing landed");
+    // Read again at `onto`, it lands with the same conflict_id.
+    let theirs = read_at(&a, "b.txt", onto);
+    let r = call(
+        &a,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": id, "force": true, "resolutions": [
+            { "path": "a.txt", "content": resolved },
+            { "path": "b.txt", "content": format!("{theirs}alice\n") },
+        ] }),
+    );
+    landed(&r);
+    // What it landed is known: an edit of it without base lands.
+    landed(&land(
+        &a,
+        "alice again",
+        json!([{ "path": "b.txt", "content": "bee\nbob\nalice\nmore\n" }]),
+        json!({}),
+    ));
+}
+
+#[test]
+fn a_side_a_conflict_report_showed_counts_as_read_there() {
+    let (a, b) = setup();
+    let (v, _) = conflicted(&a, &b);
+    let ours = v["conflicts"][0]["ours"]["text"].as_str().unwrap();
+    // Alice gives up the resolution and edits main's a.txt as the report
+    // showed it.
+    let r = land(
+        &a,
+        "alice on bob's a",
+        json!([{ "path": "a.txt", "content": format!("{ours}alice\n") }]),
+        json!({}),
+    );
+    landed(&r);
+    assert!(data(&r).get("replaced_unread").is_none(), "{}", text(&r));
 }

@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::conflicts_first::WayOn;
+use super::known::{Against, Gives};
 use super::resolve::conflict_request;
 use super::session::notices_text;
 use super::{as_text, parse_args, truncate, ToolError, ToolOutput, ToolResult, DEFAULT_REF};
@@ -804,19 +805,15 @@ impl Server {
                 }
             },
         };
-        // Without `base` the head is the base, and a whole file read before
-        // it moved would undo what changed since: refused before anything
-        // is stored, force or not (`known`).
-        let unseen = match (based, parent) {
-            (false, Some(head)) => Some(
-                self.check_unseen(head, &target_ref, &changes)
-                    .map_err(told)??,
-            ),
+        // Without `base` the head is the base: each file there, for the
+        // check below and the kinds kept.
+        let at_files = match (based, parent) {
+            (false, Some(head)) => Some(self.files_at(head, changes.keys()).map_err(told)?),
             _ => None,
         };
         for path in inherit_kind {
-            let kind = match unseen.as_ref().and_then(|c| c.at_head.get(&path)) {
-                Some(info) => info.as_ref().map(|f| f.kind),
+            let kind = match &at_files {
+                Some(files) => files.get(&path).cloned().flatten().map(|f| f.kind),
                 None => self.existing_kind(parent, &path).map_err(told)?,
             };
             if let Some(kind) = kind {
@@ -852,6 +849,23 @@ impl Server {
             extra,
         };
         let key = refusal_key(&cs, given, based);
+        // A whole file read before the head moved would undo what changed
+        // since: refused before anything is stored, force or not (`known`).
+        // Not a repeat of a call that stored its changeset and did not land
+        // it (stopped, or refused for review): that one lands, rebased.
+        let unseen = match (&at_files, parent) {
+            (Some(files), Some(head)) if !self.repeats_stored(&cs, &key, &target_ref) => {
+                let unsure = self.repeats_unanswered(&cs.changes, &target_ref);
+                let against = Against::Head {
+                    target_ref: &target_ref,
+                };
+                Some(
+                    self.check_unseen(head, against, &cs.changes, files, unsure)
+                        .map_err(told)??,
+                )
+            }
+            _ => None,
+        };
         self.made(cs.id(), &cs.changes);
         let onecall = self.submit(
             &cs,
@@ -1628,6 +1642,34 @@ impl Server {
         )
     }
 
+    /// Whether a call making `cs` (`key`) for `target_ref` repeats one that
+    /// stored its changeset and did not land it: the pre-flight check
+    /// stopped it, or the server refused it for review.
+    fn repeats_stored(&self, cs: &Changeset, key: &Changeset, target_ref: &str) -> bool {
+        self.stopped
+            .lock()
+            .unwrap()
+            .reusable(cs, target_ref)
+            .is_some()
+            || (self.awaiting_review.lock().unwrap())
+                .reusable(key, target_ref)
+                .is_some()
+    }
+
+    /// Whether a land of `changes` onto `target_ref` repeats one this
+    /// process sent and got no answer for: it may have landed.
+    fn repeats_unanswered(
+        &self,
+        changes: &BTreeMap<RepoPath, FileChange>,
+        target_ref: &str,
+    ) -> bool {
+        let gives = Gives::of(changes);
+        let made = self.made.lock().unwrap();
+        self.unanswered.lock().unwrap().values().any(|u| {
+            u.target_ref == target_ref && u.changesets.iter().any(|c| made.get(c) == Some(&gives))
+        })
+    }
+
     /// Kind of `path` at `parent`, if the file exists there.
     pub(super) fn existing_kind(
         &self,
@@ -1937,6 +1979,15 @@ impl Server {
                 let took = serde_json::to_string(&full).map_or(usize::MAX, |t| t.len());
                 if i == 0 || used.saturating_add(took) <= limits.text {
                     used = used.saturating_add(took);
+                    // The ref's side, shown whole (or shown absent): the
+                    // client has seen the file as it is at `ours_at`.
+                    match &c.ours {
+                        Some(o) if full["ours"]["truncated"] == json!(false) => {
+                            self.served_path(&c.path, ours_at, Some(o.content))
+                        }
+                        None => self.served_path(&c.path, ours_at, None),
+                        Some(_) => {}
+                    }
                     item = Some(full);
                 }
             }
