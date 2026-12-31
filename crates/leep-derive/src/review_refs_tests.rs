@@ -91,7 +91,8 @@ async fn a_path_names_the_open_refs_that_change_it() {
 }
 
 /// A directory names the files below it, never a neighbour that only
-/// starts with its name; a trailing `/` is the same directory.
+/// starts with its name; a trailing `/`, or an empty or `.` component, names
+/// the same path.
 #[tokio::test]
 async fn a_directory_names_only_what_is_below_it() {
     let r = roomy();
@@ -120,7 +121,22 @@ async fn a_directory_names_only_what_is_below_it() {
         named(&warm(&r, "dz").await),
         vec![("review/d", vec!["dz"], 1)]
     );
-    for bad in ["", "/", "a/../b"] {
+    // Empty and `.` components name the same path.
+    for same in ["./d", "d//", "/./d/."] {
+        assert_eq!(
+            named(&warm(&r, same).await),
+            vec![("review/d", vec!["d/x", "d/y"], 2)],
+            "{same:?}"
+        );
+    }
+    for same in ["./d/x", "d//x", "d/./x"] {
+        assert_eq!(
+            named(&warm(&r, same).await),
+            vec![("review/d", vec!["d/x"], 1)],
+            "{same:?}"
+        );
+    }
+    for bad in ["", "/", ".", "./", "a/../b"] {
         let err = r.review_refs_for(bad, None, None).await.unwrap_err();
         assert!(
             matches!(err, Error::Invalid(_) | Error::InvalidPath(..)),
