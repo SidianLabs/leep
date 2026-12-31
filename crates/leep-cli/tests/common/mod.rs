@@ -2346,8 +2346,9 @@ fn pairs(raw: &Option<String>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for kv in raw.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-        // Enough decoding for the `:` the client escapes.
-        out.push((k.to_string(), v.replace("%3A", ":").replace("%3a", ":")));
+        // Enough decoding for the `:` and `/` the client escapes.
+        let v = v.replace("%3A", ":").replace("%3a", ":");
+        out.push((k.to_string(), v.replace("%2F", "/").replace("%2f", "/")));
     }
     out
 }

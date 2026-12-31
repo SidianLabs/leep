@@ -1380,7 +1380,8 @@ fn a_verdict_on_a_number_with_no_request_says_so() {
 
 /// `log --path`, `provenance --path` and `last-change` read a path from the
 /// repository's root. Typed from a subdirectory as a path from there, it
-/// finds nothing; the answer then names the path it is from the root.
+/// finds nothing; the answer then names the path it is from the root, as
+/// the argument to give instead, so the revision and the rest still apply.
 #[test]
 fn a_path_typed_from_a_subdirectory_is_named_from_the_root() {
     let leep = Leep::new();
@@ -1389,47 +1390,61 @@ fn a_path_typed_from_a_subdirectory_is_named_from_the_root() {
         None,
         &[
             ("sub/a.txt", "1\n", FileKind::Regular),
+            ("-d/b.txt", "1\n", FileKind::Regular),
             ("top.txt", "1\n", FileKind::Regular),
         ],
         &[],
     );
     let wc = init(&leep, &mock);
     let sub = wc.path().join("sub");
-    let out = leep.run(&sub, &["log", "--path", "a.txt"]);
-    assert!(out.status.success());
-    let err = text(&out.stderr);
-    assert!(
-        err.contains("no changeset in this history changes a.txt"),
-        "{err}"
-    );
-    assert!(
-        err.contains(
-            "from this directory, a.txt is sub/a.txt from the root: `leep log --path sub/a.txt`"
+    let note = "from this directory, a.txt is sub/a.txt from the root: give it as";
+    // Each command as typed, the argument its answer suggests, and that
+    // argument given with the same revision.
+    let cases: [(&[&str], &str, &[&str]); 3] = [
+        (
+            &["log", "main", "--path", "a.txt"],
+            "`--path=sub/a.txt`",
+            &["log", "main", "--path=sub/a.txt"],
         ),
-        "{err}"
-    );
-    let out = leep.run(&sub, &["provenance", "--path", "a.txt"]);
-    assert!(out.status.success());
-    assert!(text(&out.stdout).starts_with("no matching changesets\n"));
-    let err = text(&out.stderr);
-    assert!(err.contains("`leep provenance --path sub/a.txt`"), "{err}");
-    let out = leep.run(&sub, &["last-change", "a.txt"]);
-    assert_eq!(out.status.code(), Some(4));
-    let err = text(&out.stderr);
-    assert!(err.contains("`leep last-change sub/a.txt`"), "{err}");
-    // The path from the root answers, and says nothing more.
-    for args in [
-        &["log", "--path", "sub/a.txt"][..],
-        &["provenance", "--path", "sub/a.txt"],
-        &["last-change", "sub/a.txt"],
-    ] {
-        let out = leep.run(&sub, args);
-        assert!(out.status.success(), "{args:?}");
+        (
+            &["provenance", "main", "--path", "a.txt"],
+            "`--path=sub/a.txt`",
+            &["provenance", "main", "--path=sub/a.txt"],
+        ),
+        (
+            &["last-change", "--rev", "main", "a.txt"],
+            "`sub/a.txt`",
+            &["last-change", "--rev", "main", "sub/a.txt"],
+        ),
+    ];
+    for (typed, arg, given) in cases {
+        let out = leep.run(&sub, typed);
+        let err = text(&out.stderr);
+        assert!(err.contains(&format!("{note} {arg}")), "{typed:?}: {err}");
+        let out = leep.run(&sub, given);
+        assert!(out.status.success(), "{given:?}: {}", text(&out.stderr));
+        let said = text(&out.stdout);
+        assert!(
+            !said.is_empty() && !said.starts_with("no matching"),
+            "{given:?}: {said}"
+        );
         assert!(
             !text(&out.stderr).contains("from this directory"),
-            "{args:?}"
+            "{given:?}"
         );
     }
+    // A path from the root that starts with `-` goes after `--`.
+    let dash = wc.path().join("-d");
+    let out = leep.run(&dash, &["last-change", "--rev", "main", "b.txt"]);
+    assert_eq!(out.status.code(), Some(4));
+    let err = text(&out.stderr);
+    assert!(err.contains("give it as `-- -d/b.txt`"), "{err}");
+    let out = leep.run(&dash, &["last-change", "--rev", "main", "--", "-d/b.txt"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = leep.run(&dash, &["log", "--path", "b.txt"]);
+    assert!(text(&out.stderr).contains("give it as `--path=-d/b.txt`"));
+    let out = leep.run(&dash, &["log", "--path=-d/b.txt"]);
+    assert!(out.status.success() && !text(&out.stdout).is_empty());
     // Nothing to name: at the root, or a path that is not here either.
     for (cwd, path) in [(wc.path(), "a.txt"), (sub.as_path(), "nowhere.txt")] {
         let out = leep.run(cwd, &["log", "--path", path]);

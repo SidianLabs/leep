@@ -229,10 +229,13 @@ still exits 0, and says nothing with `--json`, `-n 0` or `--after`, or when
 the answer is not the whole history of the head asked for (a server cut it
 short, or `--stale-ok` took it from an older changeset). When PATH, read
 from the current directory instead, is another file or folder that exists
-there, a second line names it from the root: ``from this directory, PATH is
-sub/PATH from the root: `leep log --path sub/PATH` ``. `leep provenance
---path` that counts nothing says the same on stderr, and `leep last-change`
-that finds no such path gives it as the hint of its 404.
+there, a second line names it from the root, as the argument to give in
+its place, so the revision and filters given stay as they are: ``from this
+directory, PATH is sub/PATH from the root: give it as `--path=sub/PATH` ``
+(`--follow=` after `--follow`). `leep provenance --path` that counts
+nothing says the same on stderr, and `leep last-change` that finds no such
+path gives the path alone in the hint of its 404, after `--` when it
+starts with `-`.
 
 A revision or ref name with a `.` or `..` part (`..`, `a/../main`) names
 nothing: it is not sent, since a URL would take the part as a move to
