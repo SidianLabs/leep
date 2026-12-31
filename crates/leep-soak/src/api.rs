@@ -125,6 +125,7 @@ impl Api {
         body: Option<&[u8]>,
     ) -> Result<Resp, String> {
         let t0 = Instant::now();
+        let from = self.sh.now_secs();
         let mut rq = self
             .client
             .request(method.clone(), format!("{}{path}", self.base));
@@ -155,12 +156,12 @@ impl Api {
             .map(str::to_string);
         let bytes = res.bytes().await.map_err(|e| describe(&e))?;
         let dt = t0.elapsed();
-        self.sh.stats.record(
-            route,
-            status,
-            dt.as_micros().min(u128::from(u32::MAX)) as u32,
-            self.sh.now_secs() as u32,
-        );
+        let micros = dt.as_micros().min(u128::from(u32::MAX)) as u32;
+        let to = self.sh.now_secs();
+        self.sh.stats.record(route, status, micros, to as u32);
+        if route == "land" {
+            self.sh.stats.land_span(route, from, to, micros);
+        }
         Ok(Resp {
             status,
             body: bytes.to_vec(),

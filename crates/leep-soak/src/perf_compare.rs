@@ -344,6 +344,39 @@ fn value(run: &Value, source: Source) -> Option<f64> {
     v.as_f64()
 }
 
+/// Whether `run` names the value, even as null: a swarm writes null for a
+/// count it could not read, and only a base that does not name a value at
+/// all is too old to be judged on it.
+fn names(run: &Value, source: Source) -> bool {
+    let mut v = match run {
+        Value::Array(rows) => match rows.first() {
+            Some(v) => v,
+            None => return false,
+        },
+        v => v,
+    };
+    for key in source.path {
+        match v.get(key) {
+            Some(next) => v = next,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Fail the skipped rows whose value some base run names: the base knows
+/// it but could not read it (null), and a skip would hide what B did.
+fn unskip(rows: &mut [Row], base_names: impl Fn(&Check) -> bool, base_runs: usize) {
+    for r in rows
+        .iter_mut()
+        .filter(|r| r.verdict == Verdict::Skipped && base_names(r.check))
+    {
+        r.verdict = Verdict::Fail;
+        r.shown = format!("reported by 0 of {base_runs} A runs");
+        r.missing = true;
+    }
+}
+
 /// A run's results; a file with no rows fails the comparison, so that a
 /// generator or server that wrote nothing cannot read as checks skipped.
 fn load(dir: &std::path::Path, file: &str) -> Result<Value> {
@@ -571,6 +604,15 @@ fn main() -> Result<()> {
         runs.iter().map(|r| value(r, c.source)).collect()
     };
     let mut rows = judge_all(|c| [pick(c, &w), pick(c, &a), pick(c, &b)]);
+    let base_names = |c: &Check| {
+        let runs = if c.source.file == "land.json" {
+            &a.0
+        } else {
+            &a.1
+        };
+        runs.iter().any(|r| names(r, c.source))
+    };
+    unskip(&mut rows, base_names, args.a.len());
     let again = measure_again(&rows);
     let mut exit = 0;
     match (&args.extra_a, &args.extra_b) {
@@ -778,6 +820,48 @@ mod tests {
         assert!(out.contains("does more work on purpose"), "{out}");
         let quiet = render(&judge_readings(at, |_, a, b| (a, b)));
         assert!(!quiet.contains("More work per land"), "{quiet}");
+    }
+
+    /// A count the swarm could not read is null. Only a base that does not
+    /// name it at all skips its check; a null in the base or in B alone
+    /// fails as missing.
+    #[test]
+    fn a_count_the_swarm_could_not_read_is_not_skipped() {
+        let c = check("swarm CAS losses");
+        assert!(names(&serde_json::json!({ "cas_losses": null }), c.source));
+        assert_eq!(
+            value(&serde_json::json!({ "cas_losses": null }), c.source),
+            None
+        );
+        assert!(!names(&serde_json::json!({ "conflicts": 1 }), c.source));
+        assert!(names(&serde_json::json!([{ "cas_losses": 3 }]), c.source));
+        let only = |a: Vec<Option<f64>>, b: Vec<Option<f64>>| {
+            judge_all(|k| {
+                if k.name == c.name {
+                    [vec![], a.clone(), b.clone()]
+                } else {
+                    [vec![], vec![Some(1.0); 2], vec![Some(1.0); 2]]
+                }
+            })
+        };
+        let row = |rows: &[Row]| {
+            let r = rows.iter().find(|r| r.check.name == c.name).unwrap();
+            (r.verdict, r.shown.clone(), r.missing)
+        };
+        let mut rows = only(vec![None, None], vec![Some(9.0), Some(9.0)]);
+        unskip(&mut rows, |_| false, 2);
+        assert_eq!(row(&rows).0, Verdict::Skipped, "an older base");
+        unskip(&mut rows, |k| k.name == c.name, 2);
+        assert_eq!(
+            row(&rows),
+            (Verdict::Fail, "reported by 0 of 2 A runs".into(), true)
+        );
+        assert!(!measure_again(&rows));
+        let rows = only(vec![Some(1.0), Some(1.0)], vec![Some(1.0), None]);
+        assert_eq!(
+            row(&rows),
+            (Verdict::Fail, "reported by 1 of 2 B runs".into(), true)
+        );
     }
 
     #[test]

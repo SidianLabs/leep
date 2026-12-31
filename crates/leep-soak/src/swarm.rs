@@ -826,9 +826,13 @@ async fn history_rows(pool: &sqlx::PgPool) -> Result<i64> {
     Ok(n)
 }
 
-/// Every server's metrics page, or `None` if one could not be read: a
-/// missing page counted as zeros would make a window's deltas wrong.
+/// Every server's metrics page, or `None` if one could not be read or none
+/// was named (`--metrics`): a missing page counted as zeros would make a
+/// window's deltas wrong.
 async fn scrape(client: &Client, metrics: &[String]) -> Option<String> {
+    if metrics.is_empty() {
+        return None;
+    }
     let mut all = String::new();
     for m in metrics {
         let r = client.get(format!("{m}/metrics")).send().await.ok()?;
@@ -1585,12 +1589,13 @@ mod tests {
         (format!("http://{addr}"), seen)
     }
 
-    /// A metrics page that cannot be read makes the scrape `None`, so the
-    /// window's deltas are unknown rather than counted from zero.
+    /// A metrics page that cannot be read, or none to read, makes the scrape
+    /// `None`, so the window's deltas are unknown rather than counted from
+    /// zero.
     #[tokio::test]
     async fn a_failed_scrape_is_none_not_an_empty_page() {
         let client = Client::new();
-        assert_eq!(scrape(&client, &[]).await.as_deref(), Some(""));
+        assert_eq!(scrape(&client, &[]).await, None);
         let dead = vec!["http://127.0.0.1:9".to_string()];
         assert_eq!(scrape(&client, &dead).await, None);
     }

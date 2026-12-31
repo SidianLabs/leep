@@ -133,8 +133,10 @@ cannot fail later. An alarm the third pair does not confirm passes,
 marked "alarm not confirmed by a third pair", with a GitHub warning
 annotation naming the check: several of those in a row on one check are
 worth a look. A value missing from the third pair fails, and the script
-runs at most one extra pair (ADR 0081, amendment of 2026-12-27). A value that no A run reports (statements, before ADR 0081)
+runs at most one extra pair (ADR 0081, amendment of 2026-12-27). A value that no A run names (statements, before ADR 0081)
 is skipped, and the totals name it and leave it out of the judged checks.
+A count a swarm could not read from the servers' metrics is null in its
+results: named, so not skipped, but not reported either.
 A value that some runs of one side report and others do not, or that A
 reports and B does not, fails, as does a results file with no rows and
 lands/s of zero on the B side. `scripts/perf-ratio.sh` stops with an error
