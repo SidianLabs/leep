@@ -510,6 +510,45 @@ async fn hand_written_pack_reads() {
     }
 }
 
+/// A pack whose index names a wrong length for an object reads as a
+/// storage error, in either index layout, not a panic or an abort.
+#[tokio::test]
+async fn a_wrong_length_in_the_index_is_a_storage_error() {
+    let base = b"the quick brown fox jumps over the lazy dog".repeat(4);
+    let whole = pack::compress_whole(&base, 3).unwrap();
+    let mut packfile = b"LEEPPAK1".to_vec();
+    packfile.extend_from_slice(&whole);
+    let hb = Hash::of_blob(&base);
+    let pack_len = packfile.len() as u64;
+    let pack_hash = *blake3::hash(&packfile).as_bytes();
+    for len in [u64::MAX, base.len() as u64 + 1] {
+        let entries = vec![IdxEntry {
+            hash: hb,
+            offset: 8,
+            stored_len: whole.len() as u64,
+            len,
+            base: None,
+            modified: 1_000,
+        }];
+        for idx in [
+            pack::encode_idx1(pack_len, pack_hash, &entries),
+            PackIndex::encode(pack_len, pack_hash, &entries).unwrap(),
+        ] {
+            let id = pack::pack_id(&idx);
+            let dir = tempfile::tempdir().unwrap();
+            let packs = dir.path().join("packs");
+            std::fs::create_dir_all(&packs).unwrap();
+            std::fs::write(packs.join(format!("{id}.pack")), &packfile).unwrap();
+            std::fs::write(packs.join(format!("{id}.idx")), &idx).unwrap();
+            let store = FsBlobStore::with_decoded_cache(dir.path(), 0);
+            match store.get(&hb).await {
+                Err(Error::Storage(msg)) => assert!(msg.contains("corrupt"), "{msg}"),
+                other => panic!("expected a storage error, got {other:?}"),
+            }
+        }
+    }
+}
+
 /// Write a pack whose index has the original `LEEPIDX1` layout, as stores
 /// packed before `LEEPIDX2` hold. Each object is a delta against the one
 /// before it. Returns the pack id.
