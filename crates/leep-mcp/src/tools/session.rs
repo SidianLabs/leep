@@ -371,7 +371,7 @@ impl Server {
 
     /// This server's principal: the token's name, `anonymous` without
     /// authentication; asked of the server once.
-    fn principal(&self) -> String {
+    pub(super) fn principal(&self) -> String {
         self.principal
             .get_or_init(|| match self.client.whoami() {
                 Ok(w) => w.name.unwrap_or_else(|| "anonymous".into()),
