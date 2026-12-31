@@ -48,6 +48,17 @@ pub struct CoordinatorConfig {
     pub renew: Duration,
     /// A lease with no land for this long is released.
     pub idle_release: Duration,
+    /// How long a lease whose ref has a leader running counts as used after
+    /// its last use (a land routed, an attempt started), in place of
+    /// `idle_release`: one attempt may outlast `idle_release` with no new
+    /// land, and its lease must not go meanwhile. Bounded, so a leader that
+    /// hangs still gives the lease up. By default the longest an attempt can
+    /// still move its ref after it starts ([`MAX_BATCH_LIFETIME`] and
+    /// [`MAX_MOVE_TIME`]).
+    ///
+    /// [`MAX_BATCH_LIFETIME`]: crate::land::MAX_BATCH_LIFETIME
+    /// [`MAX_MOVE_TIME`]: crate::land::MAX_MOVE_TIME
+    pub busy_release: Duration,
     /// How long one land keeps trying to reach the server holding its
     /// ref's lease before it is answered 409.
     pub forward_wait: Duration,
@@ -61,6 +72,7 @@ impl CoordinatorConfig {
             ttl: Duration::from_secs(2),
             renew: Duration::from_millis(500),
             idle_release: Duration::from_secs(30),
+            busy_release: crate::land::MAX_BATCH_LIFETIME + crate::land::MAX_MOVE_TIME,
             forward_wait: Duration::from_secs(30),
         }
     }
@@ -167,6 +179,8 @@ struct Seen {
 #[derive(Default)]
 struct State {
     held: HashMap<String, Held>,
+    /// Refs with a leader running here, and how many.
+    busy: HashMap<String, usize>,
     seen: HashMap<String, Seen>,
     stopped: bool,
 }
@@ -257,11 +271,21 @@ impl LandCoordinator {
             // No lease read longer ago can still be live, nor is one used.
             s.seen
                 .retain(|_, seen| now.duration_since(seen.read_at) < self.cfg.ttl);
+            let busy_after = self.cfg.idle_release.max(self.cfg.busy_release);
             let (idle, renew): (Vec<_>, Vec<_>) = s
                 .held
                 .iter()
-                .map(|(r, h)| ((r.clone(), h.epoch), h.last_used))
-                .partition(|(_, used)| now.duration_since(*used) >= self.cfg.idle_release);
+                .map(|(r, h)| {
+                    let after = match s.busy.contains_key(r) {
+                        true => busy_after,
+                        false => self.cfg.idle_release,
+                    };
+                    (
+                        (r.clone(), h.epoch),
+                        now.duration_since(h.last_used) >= after,
+                    )
+                })
+                .partition(|(_, idle)| *idle);
             (
                 renew.into_iter().map(|(k, _)| k).collect(),
                 idle.into_iter().map(|(k, _)| k).collect(),
@@ -543,6 +567,40 @@ impl LandCoordinator {
     /// Epoch of the lease this process holds on `r`, if any.
     pub fn held_epoch(&self, r: &str) -> Option<u64> {
         self.lock().held.get(r).map(|h| h.epoch)
+    }
+
+    /// Count `r`'s lease as used, up to `busy_release` after its last use,
+    /// while the returned guard lives: the ref's queue has a leader here.
+    pub(crate) fn busy(self: &Arc<Self>, r: &str) -> Busy {
+        *self.lock().busy.entry(r.to_string()).or_default() += 1;
+        Busy {
+            coord: Arc::clone(self),
+            r: r.to_string(),
+        }
+    }
+}
+
+/// A leader running on a ref (see [`LandCoordinator::busy`]).
+pub(crate) struct Busy {
+    coord: Arc<LandCoordinator>,
+    r: String,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut s = self.coord.lock();
+        // Used until now: `idle_release` counts from the leader's end, not
+        // from the start of its last attempt.
+        if let Some(h) = s.held.get_mut(&self.r) {
+            h.last_used = Instant::now();
+        }
+        if let Some(n) = s.busy.get_mut(&self.r) {
+            *n -= 1;
+            // Gone at zero, so names of refs led once do not pile up.
+            if *n == 0 {
+                s.busy.remove(&self.r);
+            }
+        }
     }
 }
 
