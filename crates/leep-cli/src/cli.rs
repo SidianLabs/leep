@@ -790,7 +790,26 @@ fn run_locked(
     let cache = cache.holding();
     if let Command::Init(args) = &cli.command {
         let given = given_server(&cli).map(|(s, _)| s);
-        let server = given.as_deref().unwrap_or(DEFAULT_SERVER);
+        // A folder that was a working copy names its server still: asked
+        // there, not at the default, an answer is about that server.
+        let dir = args.dir.clone().unwrap_or_else(|| ".".into());
+        let recorded = given
+            .is_none()
+            .then(|| WorkCopy::recorded_config(&dir).map(|c| c.server))
+            .flatten();
+        if let Some(r) = &recorded {
+            if !cli.json {
+                eprintln!(
+                    "leep: using the server {} named in {}",
+                    leep_core::redact::url(r),
+                    dir.join(state::DIR).join("config.json").display()
+                );
+            }
+        }
+        let server = given
+            .as_deref()
+            .or(recorded.as_deref())
+            .unwrap_or(DEFAULT_SERVER);
         let creds = creds_for(&cli, None, server, crate::credentials::Place::NewFolder);
         // Only an explicit `--token` is persisted, never an ambient env var.
         let store = cli.token.as_deref().is_some_and(|t| !t.trim().is_empty());
@@ -834,8 +853,14 @@ fn run_locked(
             && takes_extras_from_working_copy(&cli.command)
             && damaged_copy_at(&cwd).is_some()
         {
+            let server = match given_server(&cli) {
+                None if damaged_server(&cwd).is_some() => {
+                    " (its server, from .leep/config.json, is still asked)"
+                }
+                _ => "",
+            };
             eprintln!(
-                "leep: warning: {}; going on without its ref, base and session",
+                "leep: warning: {}; going on without its ref, base and session{server}",
                 not_a_folder(&cwd).unwrap_or_else(|| e.message().to_string())
             );
         }
@@ -850,10 +875,13 @@ fn run_locked(
             return Err(server_match::workspace_refusal(&w.config.server, flag));
         }
     }
+    // Where only state.json is bad, config.json still names the server.
+    let recorded = wc.is_err().then(|| damaged_server(&cwd)).flatten();
     let server_for = |wc: Option<&WorkCopy>| -> Result<String> {
         given_server(&cli)
             .map(|(s, _)| s)
             .or_else(|| wc.map(|w| w.config.server.clone()))
+            .or_else(|| recorded.clone())
             .ok_or_else(|| {
                 CliError::user(
                     "no server given, and this is not a leep working copy that names one",
@@ -1153,10 +1181,16 @@ fn damaged_error(e: CliError, cwd: &std::path::Path) -> CliError {
         Some(m) => CliError::user(m),
         None => e,
     };
-    e.with_hint(
-        "repair or remove it; to ask the server alone, run the command from outside the \
-         working copy, with --server URL or LEEP_SERVER",
-    )
+    match damaged_copy_at(cwd) {
+        Some(root) => e.with_hint(state::damaged_hint(&root)),
+        None => e,
+    }
+}
+
+/// The server a working copy that cannot be read still names in its
+/// config.json: commands that go on without the working copy ask it.
+fn damaged_server(cwd: &std::path::Path) -> Option<String> {
+    WorkCopy::recorded_config(&damaged_copy_at(cwd)?).map(|c| c.server)
 }
 
 /// Commands that also work outside a working copy, on the server alone.

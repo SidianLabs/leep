@@ -1126,6 +1126,49 @@ pub fn linked_parent(root: &Path, path: &str) -> bool {
     false
 }
 
+/// The one hint for a working copy at `root` whose records cannot be read
+/// (a bad or missing state.json or config.json, a `.leep` that is no
+/// folder), the same from every command: what is safe, and the steps that
+/// keep the edited files. A fresh working copy in a new folder, with this
+/// folder's files copied over it, needs no list of what changed and moves
+/// nothing here. The server and ref come from config.json while it can be
+/// read.
+pub fn damaged_hint(root: &Path) -> String {
+    let config = WorkCopy::recorded_config(root);
+    let server = config.as_ref().map_or("URL".to_string(), |c| {
+        leep_core::redact::without_credentials(&c.server)
+    });
+    let target = config
+        .as_ref()
+        .map_or("REF".to_string(), |c| c.target_ref.clone());
+    let name = root
+        .file_name()
+        .map_or("copy".into(), |n| n.to_string_lossy().into_owned());
+    let fresh = root.with_file_name(format!("{name}-fresh"));
+    let (here, there) = (shell_path(root), shell_path(&fresh));
+    format!(
+        "leep changed none of the files here. To go on with your edits, make a working copy \
+         in a new folder, `leep init --server {server} --ref {target} {there}`, copy this \
+         folder's files over it, all but .leep (for example `rsync -a --exclude=.leep {here}/ \
+         {there}/`), and work there: `leep status` there shows your edits as changes (a file \
+         you deleted here comes back there; delete it again). Meanwhile, to ask the server \
+         alone, run the command from outside the working copy with --server {server}"
+    )
+}
+
+/// `p` as a shell word to paste.
+fn shell_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    let safe = s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '\\'));
+    if safe {
+        s
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
 impl WorkCopy {
     /// The paths `leep status` marks conflicted: every unresolved one, and
     /// each with markers recorded that still has a marker line. A file
@@ -1151,9 +1194,12 @@ impl WorkCopy {
 
     pub fn init(root: &Path, config: Config) -> Result<Self> {
         let dir = root.join(DIR);
-        if dir.exists() {
+        if dir.symlink_metadata().is_ok() {
             let err = CliError::user(format!("{} is already a leep working copy", root.display()));
-            let hint = Self::open(root).ok().and_then(|wc| wc.unfinished_hint());
+            let hint = match Self::open(root) {
+                Ok(wc) => wc.unfinished_hint(),
+                Err(_) => Some(damaged_hint(root)),
+            };
             return Err(match hint {
                 Some(h) => err.with_hint(h),
                 None => err,
@@ -1190,12 +1236,30 @@ impl WorkCopy {
         })
     }
 
+    /// The config a working copy at `root` records, if it can still be
+    /// read when the rest of it cannot.
+    pub fn recorded_config(root: &Path) -> Option<Config> {
+        let bytes = crate::records::read_plain(&root.join(DIR).join("config.json"), None).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
     /// Find the working copy containing `start` by walking up to a `.leep`.
+    /// The nearest one in any form is the working copy: one that is not a
+    /// folder (a file, a dangling link) is a damaged one, not a reason to
+    /// look further up.
     pub fn discover(start: &Path) -> Result<Self> {
         let start = crate::paths::canonical(start)?;
         for dir in start.ancestors() {
-            if dir.join(DIR).is_dir() {
+            let leep = dir.join(DIR);
+            if leep.is_dir() {
                 return Self::open(dir);
+            }
+            if leep.symlink_metadata().is_ok() {
+                return Err(CliError::user(format!(
+                    "{} is not a folder, so this is no working copy that can be read",
+                    leep.display()
+                ))
+                .with_hint(damaged_hint(dir)));
             }
         }
         Err(CliError::user(
@@ -1210,14 +1274,15 @@ impl WorkCopy {
     pub fn open(root: &Path) -> Result<Self> {
         crate::records::check_dir(root)?;
         let dir = root.join(DIR);
+        let damaged = |m: String| CliError::user(m).with_hint(damaged_hint(root));
         let read = |name: &str| -> Result<Vec<u8>> {
             crate::records::read_plain(&dir.join(name), None)
-                .map_err(|e| CliError::user(format!("cannot read .leep/{name}: {e}")))
+                .map_err(|e| damaged(format!("cannot read .leep/{name}: {e}")))
         };
         let config: Config = serde_json::from_slice(&read("config.json")?)
-            .map_err(|e| CliError::user(format!("bad .leep/config.json: {e}")))?;
+            .map_err(|e| damaged(format!("bad .leep/config.json: {e}")))?;
         let mut state: State = serde_json::from_slice(&read("state.json")?)
-            .map_err(|e| CliError::user(format!("bad .leep/state.json: {e}")))?;
+            .map_err(|e| damaged(format!("bad .leep/state.json: {e}")))?;
         config.check_paths()?;
         state.check_paths()?;
         if state

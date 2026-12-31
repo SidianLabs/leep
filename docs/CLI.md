@@ -559,9 +559,21 @@ checkout, so, without `--server`
   warning on stderr that names the working copy's error (the `LEEP_SERVER`
   warning above, when that one is printed). A `.leep` that is not a folder
   (a file, or a link to nothing) counts as a working copy that cannot be
-  read. The error says to repair or remove it, or to run the command from
-  outside the working copy to ask the server alone. Outside any working
-  copy nothing is checked.
+  read; so does a missing state.json or config.json. Every command there
+  gives the same hint: leep changed none of the files, and to go on with
+  the edits, `leep init --server URL --ref REF DIR-fresh` makes a working
+  copy in a new folder (the server and ref from `.leep/config.json` while
+  it can be read), the folder's files are copied over it, all but `.leep`
+  (`rsync -a --exclude=.leep DIR/ DIR-fresh/`), and `leep status` there
+  shows the edits as changes (a deleted file comes back there and is
+  deleted again); meanwhile, a command run from outside the working copy
+  with `--server` asks the server alone. Where only state.json is bad, the
+  commands that go on without the working copy ask the server its
+  config.json names (unless `--server` or `LEEP_SERVER` names one), and
+  their warning says so; `leep init` in such a folder asks that server too,
+  saying so on stderr, before it refuses (`DIR is already a leep working
+  copy`, with the same hint). Outside any working copy nothing is
+  checked.
 - `--server URL` is always meant and is not checked, except by
   `workspace add`: a workspace records its origin's server, so
   `--server` naming another server is refused before anything is made.
