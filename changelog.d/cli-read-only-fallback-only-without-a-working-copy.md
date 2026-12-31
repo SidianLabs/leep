@@ -9,9 +9,12 @@
   used to warn and read on; ADR 0136 is amended). The error says to run
   the command from outside the working copy to ask the server alone. The
   same holds for the commands that take a default from the working copy:
-  `session start`, `update`, `end` and `show` without an id or session
-  key, `who --overlaps` without a session key, `note add` without `--at`,
-  `note list` and `context` without `--ref`, and `work start`. A `.leep`
-  that is not a folder counts as damaged. Outside any working copy the
-  commands go to the server as before, and `undo` there needs a ref
-  (`leep undo main`).
+  `session start`, `session update` without a session key, `session end`
+  and `show` without an id or session key, `who --overlaps` without a
+  session key, `note add` without `--at`, `note list` and `context`
+  without `--ref`, and `work start`. The rest of that group (`whoami`,
+  `watch`, `session list`, `who`, the note commands that take an id, and
+  the like) takes only extras from the working copy: it goes on without
+  them and says so in one warning. A `.leep` that is not a folder counts
+  as damaged. Outside any working copy the commands go to the server as
+  before, and `undo` there needs a ref (`leep undo main`).

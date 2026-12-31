@@ -62,11 +62,13 @@ Commit 1 (this change):
   An explicit `--server` fails there too, and the error says to run the
   command from outside the working copy to ask the server alone. The
   commands that take a default from the working copy (`session start`,
-  `session update`, `end` and `show` with no id or session key, `who
+  `session update` with no session key, `end` and `show` with no id or
+  session key, `who
   --overlaps` with no session key, `note add` with no `--at`, `note list`
   and `context` with no `--ref`, `work start`) fail the same way; those
-  that need nothing from it (`whoami`, `watch`, `session list`, `who`,
-  notes by id) go on. A `.leep` that is not a folder counts as a working
+  that take only extras from it (`whoami`, `watch`, `session list`,
+  `who`, notes by id) go on without them, after one warning naming its
+  error. A `.leep` that is not a folder counts as a working
   copy that cannot be read. Outside a working copy `undo` needs a ref.
 - **Commands dispatched before the check.** `run_with` answers some
   commands before it discovers the working copy. On a mismatch:

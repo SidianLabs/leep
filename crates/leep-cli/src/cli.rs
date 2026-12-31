@@ -821,11 +821,25 @@ fn run_locked(
     // In a working copy, LEEP_SERVER must name its own server unless
     // --server says otherwise (ADR 0136): a command that would write
     // refuses before it sends anything; one that reads says so once.
-    server_match::gate(
+    let warned = server_match::gate(
         cli.server.as_deref(),
         &wc,
         server_match::refuses(&cli.command),
     )?;
+    // The others take only extras from the working copy (its ref, base and
+    // session in whoami, the "(this session)" mark, where a note is judged):
+    // they go on without them, and say so once.
+    if let Err(e) = &wc {
+        if !warned
+            && takes_extras_from_working_copy(&cli.command)
+            && damaged_copy_at(&cwd).is_some()
+        {
+            eprintln!(
+                "leep: warning: {}; going on without its ref, base and session",
+                not_a_folder(&cwd).unwrap_or_else(|| e.message().to_string())
+            );
+        }
+    }
     if let (
         Command::Workspace(crate::commands::workspace::WorkspaceCmd::Add(_)),
         Some(flag),
@@ -1063,7 +1077,25 @@ fn run_locked(
 /// decided as a group); of the others, those that take the ref, base or
 /// session from the working copy when no flag or `LEEP_AGENT_SESSION`
 /// gives it. `whoami`, `watch`, `session list`, `who` without
-/// `--overlaps` and notes by id do not.
+/// `--overlaps` and notes by id take only extras from it
+/// ([`takes_extras_from_working_copy`]) and go on with a warning.
+/// The commands of the session group, and `whoami`, that read extras from
+/// the working copy (its ref, base or session) when there is one: in one
+/// that cannot be read they go on without them, with a warning, unless
+/// [`depends_on_working_copy`] refused them.
+fn takes_extras_from_working_copy(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Whoami
+            | Command::Session(_)
+            | Command::Who(_)
+            | Command::Note(_)
+            | Command::Watch(_)
+            | Command::Context(_)
+            | Command::Work(_)
+    )
+}
+
 fn depends_on_working_copy(cmd: &Command) -> bool {
     use crate::commands::note::NoteCmd;
     use crate::commands::session::SessionCmd;
@@ -1103,16 +1135,23 @@ fn damaged_copy_at(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
     }
 }
 
+/// For a `.leep` above `cwd` that is no folder, the words that say so.
+fn not_a_folder(cwd: &std::path::Path) -> Option<String> {
+    let leep = damaged_copy_at(cwd)?.join(state::DIR);
+    (leep.symlink_metadata().is_ok() && !leep.is_dir()).then(|| {
+        format!(
+            "{} is not a folder, so this is no working copy that can be read",
+            leep.display()
+        )
+    })
+}
+
 /// The error for a command refused in a working copy that cannot be read:
 /// its own error, or for a `.leep` that is no folder one that says so.
 fn damaged_error(e: CliError, cwd: &std::path::Path) -> CliError {
-    let found = damaged_copy_at(cwd).map(|d| d.join(state::DIR));
-    let e = match found {
-        Some(leep) if leep.symlink_metadata().is_ok() && !leep.is_dir() => CliError::user(format!(
-            "{} is not a folder, so this is no working copy that can be read",
-            leep.display()
-        )),
-        _ => e,
+    let e = match not_a_folder(cwd) {
+        Some(m) => CliError::user(m),
+        None => e,
     };
     e.with_hint(
         "repair or remove it; to ask the server alone, run the command from outside the \

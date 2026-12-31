@@ -95,14 +95,32 @@ impl Env {
             assert!(err.contains("from outside the"), "{what}, {args:?}: {err}");
             assert_eq!(self.requests(), Vec::<String>::new(), "{what}, {args:?}");
         }
-        // Those whose answer does not depend on it still ask the server.
+        // Those that take only extras from it still ask the server, and
+        // say once that it cannot be read: under LEEP_SERVER the gate's
+        // warning does, with --server this one.
         let unaffected: [&[&str]; 3] = [&["whoami"], &["who"], &["note", "list", "--ref", "main"]];
         for args in unaffected {
-            self.forget_requests();
-            let out = self.run(&self.repo(), args);
-            let err = text(&out.stderr);
-            assert!(!err.contains("from outside the"), "{what}, {args:?}: {err}");
-            assert!(!self.requests().is_empty(), "{what}, {args:?}: {err}");
+            for flag in [false, true] {
+                let mut full: Vec<&str> = if flag { vec!["--server", &url] } else { vec![] };
+                full.extend_from_slice(args);
+                self.forget_requests();
+                let out = self.run(&self.repo(), &full);
+                let err = text(&out.stderr);
+                assert!(!err.contains("from outside the"), "{what}, {full:?}: {err}");
+                assert!(!self.requests().is_empty(), "{what}, {full:?}: {err}");
+                let warnings: Vec<&str> = err
+                    .lines()
+                    .filter(|l| l.starts_with("leep: warning:"))
+                    .collect();
+                assert_eq!(warnings.len(), 1, "{what}, {full:?}: {err}");
+                assert!(warnings[0].contains(file), "{what}, {full:?}: {err}");
+                if flag {
+                    assert!(
+                        warnings[0].contains("going on without its ref, base and session"),
+                        "{what}, {full:?}: {err}"
+                    );
+                }
+            }
         }
     }
 }
@@ -170,6 +188,16 @@ fn a_leep_that_is_no_folder_counts_as_damaged() {
         assert!(err.contains("from outside the"), "{args:?}: {err}");
         assert_eq!(env.requests(), Vec::<String>::new(), "{args:?}");
     }
+    // whoami goes on, saying why it has no working copy, once.
+    let out = env.run(&stray, &["whoami"]);
+    let err = text(&out.stderr);
+    let warnings: Vec<&str> = err
+        .lines()
+        .filter(|l| l.starts_with("leep: warning:"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{err}");
+    assert!(warnings[0].contains("is not a folder"), "{err}");
+    assert!(warnings[0].contains("going on without"), "{err}");
     #[cfg(unix)]
     {
         std::fs::remove_file(stray.join(".leep")).unwrap();

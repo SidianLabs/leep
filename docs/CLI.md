@@ -541,11 +541,15 @@ checkout, so, without `--server`
   anything is sent, with or without `LEEP_SERVER` or `--server`: they
   would otherwise answer for `main` in place of its ref. So do the
   commands that take a default from the working copy when none is given:
-  `session start`, and `session update`, `end` and `show` without an id or
-  a session key; `who --overlaps` without a session key; `note add`
+  `session start`; `session update` without a session key; `session end`
+  and `show` without an id or a session key; `who --overlaps` without a session key; `note add`
   without `--at`; `note list` and `context` without `--ref`; and
   `work start`. `whoami`, `watch`, `session list`, `who`, and the note
-  commands that take an id go on to the server. A `.leep` that is not a
+  commands that take an id take only extras from the working copy (its
+  ref, base and session in `whoami`, the "(this session)" mark, the base
+  a note is judged at): they go on to the server without them, after one
+  warning on stderr that names the working copy's error (the `LEEP_SERVER`
+  warning above, when that one is printed). A `.leep` that is not a
   folder (a file, or a link to nothing) counts as a working copy that
   cannot be read. The error says to repair or remove it, or to run the
   command from outside the working copy to ask the server alone.
