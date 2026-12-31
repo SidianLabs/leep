@@ -2050,7 +2050,7 @@ async fn last_change(
     headers: HeaderMap,
     Query(q): Query<PathQuery>,
 ) -> ApiResult<Response> {
-    let path = RepoPath::new(q.path.trim_matches('/'))?;
+    let path = RepoPath::new(leep_core::path::normalize(&q.path))?;
     let Answered {
         value: (changeset, concurrent),
         answered_at,

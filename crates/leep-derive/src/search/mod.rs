@@ -624,18 +624,6 @@ impl Walk {
     }
 }
 
-/// The directory or file a search is restricted to, as a repository path:
-/// empty and `.` components are dropped, so `src//lib`, `./src` and `/src/`
-/// search what they name. `..` is kept: no tree holds an entry of that
-/// name, so it finds nothing, as before.
-pub(crate) fn normal_search_path(path: &str) -> String {
-    let parts: Vec<&str> = path
-        .split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .collect();
-    parts.join("/")
-}
-
 /// Whether `check_file` consults the file's index row.
 fn needs_row(f: &FileRef) -> bool {
     f.kind != FileKind::Symlink && f.size <= MAX_INDEXED_BYTES
@@ -673,7 +661,7 @@ impl Repo {
                 q.pattern.as_str(),
                 q.regex,
                 q.case_insensitive,
-                normal_search_path(&q.path),
+                leep_core::path::normalize(&q.path),
                 q.glob.as_deref(),
             ),
         )
@@ -765,8 +753,8 @@ impl Repo {
         let pred = self.search_pred_cached(parent);
         let walk = async {
             let root = self.root_tree(id).await?;
-            let start = normal_search_path(&q.path);
-            let start = start.as_str();
+            let start = leep_core::path::normalize(&q.path);
+            let start = start.as_ref();
             let mut walk = Walk {
                 opener: Arc::new(Opener {
                     repo: self.clone(),

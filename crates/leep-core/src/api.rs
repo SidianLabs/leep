@@ -27,7 +27,7 @@
 //! | GET  | `/v1/blame/{id}?path=p` | – | [`BlameResponse`] (with per-changeset [`ChangesetSummary`]) |
 //! | GET  | `/v1/log/{id}/lines?path=p&start=s&end=e&limit=n&after=cursor` | – | [`LineLogResponse`] (the changesets that changed lines `s` to `e` of file `p`, newest first, through renames and merges, each with the range's text before and after; `limit` defaults to 100, capped at 1000; a page also ends at 64 MiB read, 5 s or 4 MiB of text as sent, after at least one version's step, which can pass the bytes and time by what ADR 0144 says; a range past the end, a file at `id` that is not text, over 16 MiB or over 1,000,000 lines, or a bad `after` is 400; a blame-class read; servers that list `line-log` in `features`; ADR 0144) |
 //! | GET  | `/v1/provenance/{id}?path=prefix&limit=n` | – | [`ProvenanceResponse`] (who and what made the changesets reachable from `id`; `limit` defaults to 10000, capped at 10000) |
-//! | GET  | `/v1/search/{rev}?q=text&regex=bool&i=bool&path=dir&glob=g&limit=n&after=cursor` | – | [`SearchResponse`] (`rev` = ref name or full id; `limit` defaults to 100, capped at 1000; booleans are `true` or `false`; `path` is a directory or file, with empty and `.` components dropped; a bad regex is 400, an unknown `rev` 404; `after` is a page cursor) |
+//! | GET  | `/v1/search/{rev}?q=text&regex=bool&i=bool&path=dir&glob=g&limit=n&after=cursor` | – | [`SearchResponse`] (`rev` = ref name or full id; `limit` defaults to 100, capped at 1000; booleans are `true` or `false`; a bad regex is 400, an unknown `rev` 404; `after` is a page cursor) |
 //! | GET  | `/v1/merge-base?a=x&b=y[&squashes=1]` | – | [`MergeBaseResponse`] (`base` counts no squash; with `squashes=1`, `bases`, `squash` and `squashes_counted` say what `leep merge` counts, ADR 0129) |
 //!
 //! ## Refs and lands
@@ -136,6 +136,16 @@
 //! misspelled, is 400 and deletes nothing. Deleting a ref that a land policy
 //! protects is 400.
 //! `{rev}` tries a ref, then a full id, then `tags/{rev}`.
+//!
+//! A path in a query names a repository path once its empty and `.`
+//! components are dropped: `src//lib`, `./src/lib` and `/src/./lib/` all name
+//! `src/lib`, and `.` names the root. This holds for the `path` of `tree`,
+//! `log`, `provenance`, `last-change`, `review-refs` and `search`, and the
+//! `prefix` of `files` and `diff`; a `last-change` or `review-refs` path that
+//! names the root is 400. `..` is not resolved: it names nothing, or is 400
+//! where the path is checked (a followed log, `last-change`, `review-refs`).
+//! `file`, `blame` and the line log take a file's path exactly, and answer
+//! 400 for any other spelling.
 //!
 //! A `POST` body is sent with `Content-Type: application/json` and a `PUT`
 //! body with `application/octet-stream`; another type is 415 `invalid`. A

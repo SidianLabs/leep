@@ -853,6 +853,11 @@ async fn tree_files_file() {
     let t: TreeResponse = c.get(&format!("/v1/tree/{a}?path=src")).await.json();
     assert_eq!(t.path, "src");
     assert_eq!(t.entries.keys().collect::<Vec<_>>(), ["a.rs", "deep"]);
+    // The path it answers is the one a dotted spelling names.
+    for p in ["./src", "src//", "/./src/."] {
+        let d: TreeResponse = c.get(&format!("/v1/tree/{a}?path={p}")).await.json();
+        assert_eq!(d, t, "{p}");
+    }
     assert_eq!(
         c.get(&format!("/v1/tree/{a}?path=nope")).await.status,
         StatusCode::NOT_FOUND
@@ -932,7 +937,14 @@ async fn last_change_and_indexed_path_log() {
     let r: LastChangeResponse = get(&c, "doc/g/").await.json();
     assert_eq!((r.path.as_str(), r.changeset.id), ("doc/g", d));
     assert_eq!(get(&c, "nope").await.status, StatusCode::NOT_FOUND);
-    assert_eq!(get(&c, "").await.status, StatusCode::BAD_REQUEST);
+    for p in ["./src/f", "src//f", "src/./f"] {
+        let r: LastChangeResponse = get(&c, p).await.json();
+        assert_eq!((r.path.as_str(), r.changeset.id), ("src/f", b), "{p}");
+    }
+    // A path that names the root is still not a path.
+    for p in ["", ".", "./", "/./"] {
+        assert_eq!(get(&c, p).await.status, StatusCode::BAD_REQUEST, "{p:?}");
+    }
     assert_eq!(get(&c, "a/../b").await.status, StatusCode::BAD_REQUEST);
     let missing = ChangesetId(Hash::of_blob(b"nope"));
     assert_eq!(

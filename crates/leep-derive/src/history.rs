@@ -5,6 +5,7 @@
 //! without a path they are answered with the `log-filter-v1` index
 //! (`filter_log`), which skips stretches of history without a match.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use leep_core::api::{AgentStat, ChangesetInfo, HumanStat, LogSummaryEntry, ProvenanceResponse};
@@ -262,8 +263,10 @@ pub(crate) fn log_fingerprint(id: ChangesetId, p: &LogParams) -> Fingerprint {
     Fingerprint::of(CursorKind::Log, &query)
 }
 
-pub(crate) fn norm(path: Option<&str>) -> Option<&str> {
-    path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty())
+/// A log's or provenance's path, normalised; `None` for the root.
+pub(crate) fn norm(path: Option<&str>) -> Option<Cow<'_, str>> {
+    path.map(leep_core::path::normalize)
+        .filter(|p| !p.is_empty())
 }
 
 #[derive(Default)]
@@ -398,10 +401,12 @@ impl Repo {
         let path = norm(params.path.as_deref());
         let filter = &params.filter;
         let raw: LogPageRaw<E> = if params.follow {
-            let path = path.ok_or_else(|| Error::Invalid("follow needs a file path".into()))?;
+            let path = path
+                .as_deref()
+                .ok_or_else(|| Error::Invalid("follow needs a file path".into()))?;
             self.log_follow_from(at, path, limit, filter, from).await?
         } else {
-            match path {
+            match path.as_deref() {
                 Some(path) => self.log_indexed_from(at, path, limit, filter, from).await?,
                 None if filter.is_empty() => {
                     self.log_scan_from(at, None, limit, filter, from).await?
@@ -507,7 +512,7 @@ impl Repo {
         limit: usize,
         filter: &LogFilter,
     ) -> Result<Vec<ChangesetInfo>> {
-        match norm(path) {
+        match norm(path).as_deref() {
             Some(path) => self.log_indexed(id, path, limit, filter).await,
             None if filter.is_empty() => self.log_scan(id, None, limit, filter).await,
             None => self.log_by_filter(id, limit, filter).await,
@@ -542,6 +547,7 @@ impl Repo {
         from: &LogFrom,
     ) -> Result<LogPageRaw<E>> {
         let path = norm(path);
+        let path = path.as_deref();
         let mut out = Vec::new();
         // Without a filter every changeset visited is returned, so the walk
         // can read ahead exactly as far as `limit`; with one, as far as it may.
@@ -655,7 +661,8 @@ impl Repo {
         prefix: Option<&str>,
         limit: usize,
     ) -> Result<ProvenanceResponse> {
-        let prefix = norm(prefix).unwrap_or("");
+        let prefix = norm(prefix);
+        let prefix = prefix.as_deref().unwrap_or("");
         let mut agents: HashMap<(String, Option<String>), Tally> = HashMap::new();
         let mut humans: HashMap<String, Tally> = HashMap::new();
         let mut walk = Walk::start(self, id, false, limit).await?;
