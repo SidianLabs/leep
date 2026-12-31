@@ -272,21 +272,25 @@ impl FsBlobStore {
         Ok((new.into_iter().map(|(h, _)| h).collect(), loose))
     }
 
+    /// Make `packs/`'s entry in the root durable, once a process, before a
+    /// pack written into it is published: the directory may be new, made
+    /// by this process or another one.
+    pub(crate) fn sync_packs_entry(&self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if !self.packs_dir_synced.load(Ordering::Acquire) {
+            sync_dir(&self.root)?;
+            self.packs_dir_synced.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Publish an encoded pack as a repack does: the pack, then its index,
     /// each through a synced temp file and a synced rename, then add it to
     /// this process's view.
     fn write_pack_files(&self, p: packput::EncodedPack) -> Result<()> {
         let dir = self.packs.dir().to_path_buf();
         let _writing = lock_pack_writes(&dir, false)?;
-        if !self
-            .packs_dir_synced
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            // Its entry in the root, which may be another process's mkdir.
-            sync_dir(&self.root)?;
-            self.packs_dir_synced
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
+        self.sync_packs_entry()?;
         let pack_path = dir.join(format!("{}.pack", p.id));
         let idx_path = dir.join(format!("{}.idx", p.id));
         let write_temp = |ext: &str, bytes: &[u8]| -> Result<PathBuf> {
