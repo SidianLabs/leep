@@ -445,9 +445,10 @@ type Row = (Vec<u8>, Vec<u8>);
 ///
 /// A part that decodes to [`DECODE_BLOCKING_FROM`] or more runs on a
 /// blocking thread. The stream holds a pool connection meanwhile, so only
-/// the first such part may wait for a CPU step permit, and for at most
-/// [`SOON`](leep_core::cpu_step::SOON). Later parts take a free permit or
-/// run without one; the permits only keep the load down.
+/// the first such part of a whole `get_parents` call may wait for a CPU step
+/// permit, and for at most [`SOON`](leep_core::cpu_step::SOON): the call
+/// passes the same `waited` to each of its queries. Later parts take a free
+/// permit or run without one; the permits only keep the load down.
 ///
 /// With `defer`, a row naming a dictionary the codec has not loaded is not
 /// decoded but returned, still encoded: loading a dictionary takes a
@@ -456,6 +457,7 @@ async fn parents_from_rows<S>(
     codec: &Arc<codec::Codec>,
     mut rows: S,
     defer: bool,
+    waited: &mut bool,
     found: &mut Parents,
 ) -> Result<Vec<Row>>
 where
@@ -465,7 +467,6 @@ where
     let mut later = Vec::new();
     let mut part: Vec<Row> = Vec::new();
     let mut size = 0usize;
-    let mut waited = false;
     while let Some(row) = rows.next().await {
         let row = row?;
         if defer && codec.missing([row.1.as_slice()]).is_some() {
@@ -475,14 +476,14 @@ where
         let n = codec::decoded_len(&row.1);
         if size > 0 && size.saturating_add(n) > DECODE_PART {
             let full = std::mem::take(&mut part);
-            parents_of_part(codec, full, size, &mut waited, found).await?;
+            parents_of_part(codec, full, size, waited, found).await?;
             size = 0;
         }
         size = size.saturating_add(n);
         part.push(row);
     }
     if !part.is_empty() {
-        parents_of_part(codec, part, size, &mut waited, found).await?;
+        parents_of_part(codec, part, size, waited, found).await?;
     }
     Ok(later)
 }

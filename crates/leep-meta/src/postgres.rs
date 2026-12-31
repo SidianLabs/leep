@@ -1435,11 +1435,13 @@ impl MetaStore for PostgresMetaStore {
             .bind(keys)
             .fetch(self.db_for("get_parents"))
             .map(|r| r.map(|r| (r.get(0), r.get(1))).map_err(storage));
-        let later = crate::parents_from_rows(&self.codec, rows, true, &mut found).await?;
+        let mut waited = false;
+        let later = crate::parents_from_rows(&self.codec, rows, true, &mut waited, &mut found);
+        let later = later.await?;
         if !later.is_empty() {
             self.load_dicts().await?;
             let rows = futures_util::stream::iter(later.into_iter().map(Ok));
-            crate::parents_from_rows(&self.codec, rows, false, &mut found).await?;
+            crate::parents_from_rows(&self.codec, rows, false, &mut waited, &mut found).await?;
         }
         Ok(crate::parents_in_request_order(ids, &found))
     }

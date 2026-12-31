@@ -903,6 +903,8 @@ impl MetaStore for SqliteMetaStore {
         let keys: Vec<&[u8]> = unique(ids.iter().map(|i| i.0.as_bytes().as_slice()));
         let mut found = crate::Parents::with_capacity(keys.len());
         let mut later = Vec::new();
+        // One wait for a CPU step permit a call, not one a chunk.
+        let mut waited = false;
         for chunk in keys.chunks(BATCH_PARAMS) {
             let sql = format!(
                 "SELECT id, data FROM changesets WHERE id IN ({})",
@@ -915,12 +917,13 @@ impl MetaStore for SqliteMetaStore {
             let rows = q
                 .fetch(self.db_for("get_parents"))
                 .map(|r| r.map(|r| (r.get(0), r.get(1))).map_err(storage));
-            later.extend(crate::parents_from_rows(&self.codec, rows, true, &mut found).await?);
+            let rows = crate::parents_from_rows(&self.codec, rows, true, &mut waited, &mut found);
+            later.extend(rows.await?);
         }
         if !later.is_empty() {
             self.load_dicts().await?;
             let rows = futures_util::stream::iter(later.into_iter().map(Ok));
-            crate::parents_from_rows(&self.codec, rows, false, &mut found).await?;
+            crate::parents_from_rows(&self.codec, rows, false, &mut waited, &mut found).await?;
         }
         Ok(crate::parents_in_request_order(ids, &found))
     }
