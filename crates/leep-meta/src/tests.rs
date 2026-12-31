@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -289,13 +289,17 @@ async fn postgres_damaged_rows_fail_parents_reads() {
 /// A damaged row early in a call for many ids fails it, and the store's
 /// only connection is free again at once for a good read: the dropped
 /// stream does not keep it. The first row stored and the lowest id are
-/// damaged, so one comes first in a scan and in an index.
+/// damaged, so one comes first in a scan and in an index. Each row has
+/// parents of its own, so the good read is checked row by row against
+/// `get_changesets`.
 async fn check_damaged_row_frees_the_connection(
     s: &dyn MetaStore,
     damage: &dyn Fn(ChangesetId, Vec<u8>) -> futures_util::future::BoxFuture<'static, ()>,
 ) {
+    let parent = |n: i64| ChangesetId(leep_core::Hash::of_blob(&n.to_be_bytes()));
     let row = |n: i64| Changeset {
         message: "r".repeat(40 << 10),
+        parents: vec![parent(n), parent(-n)],
         ..cs(n)
     };
     let bad = s.put_changeset(&row(100)).await.unwrap();
@@ -311,13 +315,22 @@ async fn check_damaged_row_frees_the_connection(
         .copied()
         .filter(|id| *id != bad && *id != lowest)
         .collect();
+    let want: Vec<Option<Vec<ChangesetId>>> = s
+        .get_changesets(&fine)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.map(|c| c.parents))
+        .collect();
+    let distinct: HashSet<&Vec<ChangesetId>> = want.iter().flatten().collect();
+    assert_eq!(distinct.len(), fine.len(), "every row's parents its own");
     for _ in 0..3 {
         assert!(s.get_parents(&ids).await.is_err());
         let good = tokio::time::timeout(std::time::Duration::from_secs(20), s.get_parents(&fine))
             .await
             .expect("the connection is free")
             .unwrap();
-        assert!(good.iter().all(|p| p.as_deref() == Some(&[][..])));
+        assert_eq!(good, want);
     }
 }
 
