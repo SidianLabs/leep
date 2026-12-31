@@ -1166,28 +1166,42 @@ pub fn damaged_hint(root: &Path) -> String {
     let server = server.unwrap_or_else(|| "URL".into());
     let target = target.unwrap_or_else(|| "REF".into());
     let init = format!("`leep init --server {server} --ref {target}{paths} {there}`{fill}");
-    let steps = match WorkCopy::recorded_base(root) {
+    // A copied file replaces the server's whole; where someone changed it
+    // since, only the diff shows their lines going.
+    let diff = "before committing, look at `leep diff`: lines it takes out that you did not \
+                touch are someone else's change since; put your edits into their version by \
+                hand instead";
+    let tail = format!(
+        "Meanwhile, to ask the server alone, run the command from outside the working copy \
+         with --server {server}"
+    );
+    match WorkCopy::recorded_base(root) {
         Some(base) => format!(
-            "To go on with your edits, make a working copy in a new folder, {init}, and in it, \
-             before copying anything, move it to the base these files were edited from: \
-             `leep reset --hard {base}`. Then copy this folder's files over it, all but .leep \
-             (for example `rsync -a --exclude=.leep {here}/ {there}/`): `leep status` there \
-             shows your edits as changes (a file you deleted here comes back there; delete it \
-             again). Commit them there, and `leep sync` brings in what landed on {target} since"
+            "leep changed none of the files here. To go on with your edits without taking back \
+             what others landed since:\n  \
+             1. make a working copy in a new folder: {init}\n  \
+             2. in it, before copying anything, move it to the base these files were edited \
+             from: `leep reset --hard {base}` (if the server does not have that id, the base is \
+             not known: copy only the files you edited in place of step 3 and, {diff})\n  \
+             3. copy this folder's files over it, all but .leep: `rsync -a --exclude=.leep \
+             {here}/ {there}/`\n  \
+             4. there, `leep status` shows your edits as changes (a file you deleted here comes \
+             back; delete it again): commit them, `leep sync` brings in what landed on {target} \
+             since, and `leep land` lands them\n\
+             An unfinished merge or pick is not carried over. {tail}"
         ),
         None => format!(
-            "The base these files were edited from is not known, so files changed on the \
-             server since would look like edits here, and committing them would take those \
-             changes back out. To go on with your edits, make a working copy in a new folder, \
-             {init}, and copy into it only the files you edited: `leep status` there shows them \
-             as changes"
+            "leep changed none of the files here. The base these files were edited from is not \
+             known, so a file someone changed on the server since would look like your edit, \
+             and committing it would take their change back out. To go on with your edits:\n  \
+             1. make a working copy in a new folder: {init}\n  \
+             2. copy into it only the files you edited\n  \
+             3. there, {diff}\n  \
+             4. commit, and `leep land` lands them\n\
+             An unfinished merge or pick, and commits not landed yet, are not carried over. \
+             {tail}"
         ),
-    };
-    format!(
-        "leep changed none of the files here. {steps}. An unfinished merge or pick, and commits \
-         not landed yet, are not carried over. Meanwhile, to ask the server alone, run the \
-         command from outside the working copy with --server {server}"
-    )
+    }
 }
 
 /// `s` as one shell word to paste, quoted where it needs it; `None` for a

@@ -111,6 +111,30 @@ impl Env {
         err
     }
 
+    /// main's files, read through a new working copy.
+    fn assert_main_holds(&self, files: &[(&str, &str)]) {
+        let check = self.top.path().join("check");
+        let url = self.mock.url.clone();
+        self.ok(
+            self.top.path(),
+            &[
+                "init",
+                "--server",
+                &url,
+                "--ref",
+                "main",
+                check.to_str().unwrap(),
+            ],
+        );
+        for (name, want) in files {
+            assert_eq!(
+                &std::fs::read_to_string(check.join(name)).unwrap(),
+                want,
+                "{name}"
+            );
+        }
+    }
+
     fn fresh(&self) -> std::path::PathBuf {
         self.repo().with_file_name("repo-fresh")
     }
@@ -143,9 +167,10 @@ fn a_cut_off_state_names_its_base_in_every_commands_hint() {
         assert!(err.contains(&init), "{args:?}: {err}");
         assert!(err.contains(&reset), "{args:?}: {err}");
         assert!(
-            err.contains("commits not landed yet, are not carried over"),
+            err.contains("An unfinished merge or pick is not carried over"),
             "{args:?}: {err}"
         );
+        assert!(!err.contains("commits not landed"), "{args:?}: {err}");
     }
     assert_eq!(
         std::fs::read_to_string(env.repo().join("a.txt")).unwrap(),
@@ -185,9 +210,86 @@ fn following_the_hint_after_the_ref_moved_keeps_their_change() {
     assert!(!out.contains("b.txt"), "{out}");
     env.ok(&fresh, &["commit", "-m", "my edit"]);
     env.ok(&fresh, &["sync"]);
-    let read = |n: &str| std::fs::read_to_string(fresh.join(n)).unwrap();
-    assert_eq!(read("a.txt"), "my edit\n");
-    assert_eq!(read("b.txt"), "theirs\n");
+    env.ok(&fresh, &["land"]);
+    env.assert_main_holds(&[("a.txt", "my edit\n"), ("b.txt", "theirs\n")]);
+}
+
+/// A commit made here and not landed is the base state.json names, so the
+/// hint followed keeps it: the ref then holds it, the later edit and the
+/// other person's change.
+#[test]
+fn following_the_hint_keeps_a_commit_not_landed() {
+    let env = Env::new();
+    std::fs::write(env.repo().join("c.txt"), "committed\n").unwrap();
+    env.ok(&env.repo(), &["commit", "-m", "not landed"]);
+    std::fs::write(env.repo().join("a.txt"), "later edit\n").unwrap();
+    let text_state = std::fs::read_to_string(env.state()).unwrap();
+    let committed = text_state.split('"').nth(3).unwrap().to_string();
+    assert_ne!(committed, env.base.to_string());
+    std::fs::write(
+        env.state(),
+        &text_state[..text_state.find(&committed).unwrap() + 65],
+    )
+    .unwrap();
+    env.others_land();
+    let err = env.refused(&["status"]);
+    assert!(
+        err.contains(&format!("`leep reset --hard {committed}`")),
+        "{err}"
+    );
+    let fresh = env.fresh();
+    let url = env.mock.url.clone();
+    env.ok(
+        env.top.path(),
+        &[
+            "init",
+            "--server",
+            &url,
+            "--ref",
+            "main",
+            fresh.to_str().unwrap(),
+        ],
+    );
+    env.ok(&fresh, &["reset", "--hard", &committed]);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::copy(env.repo().join(name), fresh.join(name)).unwrap();
+    }
+    env.ok(&fresh, &["commit", "-m", "later edit"]);
+    env.ok(&fresh, &["sync"]);
+    let (log, _) = env.ok(&fresh, &["log", "-n", "3"]);
+    assert!(
+        log.contains("not landed") && log.contains("later edit"),
+        "{log}"
+    );
+    env.ok(&fresh, &["land"]);
+    env.assert_main_holds(&[
+        ("a.txt", "later edit\n"),
+        ("b.txt", "theirs\n"),
+        ("c.txt", "committed\n"),
+    ]);
+}
+
+/// Without a base, where the other person changed the very file edited
+/// here, the hint says to look at the diff before committing.
+#[test]
+fn without_a_base_the_hint_warns_of_a_file_both_changed() {
+    let env = Env::new();
+    env.mock
+        .seed(Some(env.base), &[("a.txt", "a\ntheirs\n", REG)], &[]);
+    std::fs::write(env.state(), "{").unwrap();
+    let err = env.refused(&["status"]);
+    assert!(
+        err.contains("copy into it only the files you edited"),
+        "{err}"
+    );
+    assert!(
+        err.contains("before committing, look at `leep diff`: lines it takes out that you did not touch are someone else's change since; put your edits into their version by hand instead"),
+        "{err}"
+    );
+    assert!(
+        err.contains("4. commit, and `leep land` lands them"),
+        "{err}"
+    );
 }
 
 /// Without a readable base (state.json missing, or cut off before its
