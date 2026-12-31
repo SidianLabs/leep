@@ -163,6 +163,24 @@ async fn the_same_file_added_on_both_sides_is_not_a_conflict() {
     assert_eq!(got.as_deref(), Some("n\n"));
 }
 
+/// One side added an empty file and the other added content at the same
+/// path: the result is the content, without a conflict, both ways round.
+/// Intended: the missing base counts as empty, so the empty side is
+/// unchanged against it and nothing of either side is lost; git
+/// (merge-ort) gives the same result. A conflict here would stop agents
+/// that both add a file like `__init__.py`. The strict land policy still
+/// returns it, as it does any path both sides changed differently.
+#[tokio::test]
+async fn an_empty_file_and_content_added_at_one_path_merge_to_the_content() {
+    let base: Files = &[("f", Some(BODY))];
+    let empty: Files = &[("new", Some("")), ("o", Some("o\n"))];
+    let full: Files = &[("new", Some("n\n")), ("t", Some("t\n"))];
+    for (ours, theirs) in [(empty, full), (full, empty)] {
+        let got = merged_everywhere(base, ours, theirs, "new", MERGE).await;
+        assert_eq!(got.as_deref(), Some("n\n"));
+    }
+}
+
 /// One side deleted the file, the other left it alone: it is deleted.
 #[tokio::test]
 async fn a_delete_against_an_unchanged_file_deletes() {
