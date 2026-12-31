@@ -399,7 +399,7 @@ fn look_at(root: &Path, path: &str) -> std::io::Result<Now> {
     Ok(if md.is_dir() {
         Now::Folder
     } else if md.file_type().is_symlink() {
-        Now::Link(link_bytes(&abs)?)
+        Now::Link(crate::status::link_bytes(&abs)?)
     } else if md.is_file() {
         Now::File {
             size: md.len(),
@@ -413,20 +413,6 @@ fn look_at(root: &Path, path: &str) -> std::io::Result<Now> {
 
 fn t_mtime(root: &Path, path: &str) -> i64 {
     fs::symlink_metadata(root.join(path)).map_or(i64::MIN, |md| crate::status::mtime_ns(&md))
-}
-
-/// A link's target as bytes; on Unix the raw bytes.
-fn link_bytes(abs: &Path) -> std::io::Result<Vec<u8>> {
-    let t = fs::read_link(abs)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        Ok(t.into_os_string().into_vec())
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(t.to_string_lossy().into_owned().into_bytes())
-    }
 }
 
 /// The hash of the regular file at `abs`, read in pieces without following
