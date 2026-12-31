@@ -1057,7 +1057,11 @@ impl Reader {
             .map(|&id| self.ahead.known_generation(repo, id))
             .collect();
         if cached.iter().all(Option::is_some) {
-            return Ok(cached.into_iter().flatten().collect());
+            let out: Vec<u64> = cached.into_iter().flatten().collect();
+            for (&id, &g) in ids.iter().zip(&out) {
+                self.ahead.found_generation(id, g);
+            }
+            return Ok(out);
         }
         let missing: Vec<ChangesetId> = ids
             .iter()

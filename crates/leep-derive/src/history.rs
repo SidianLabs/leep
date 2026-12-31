@@ -756,6 +756,8 @@ mod read_ahead_tests {
         damaged_reads: AtomicUsize,
         /// How often each changeset was answered.
         reads: std::sync::Mutex<HashMap<ChangesetId, usize>>,
+        /// Changesets each read within a budget answered, in call order.
+        within: std::sync::Mutex<Vec<usize>>,
     }
 
     /// A read that is out.
@@ -827,6 +829,7 @@ mod read_ahead_tests {
                 all.iter().map(Option::as_ref),
                 budget,
             ));
+            self.within.lock().unwrap().push(all.len());
             let mut reads = self.reads.lock().unwrap();
             for (id, _) in ids.iter().zip(&all).filter(|(_, c)| c.is_some()) {
                 *reads.entry(*id).or_default() += 1;
@@ -933,6 +936,7 @@ mod read_ahead_tests {
             damaged: std::sync::Mutex::new(None),
             damaged_reads: AtomicUsize::new(0),
             reads: std::sync::Mutex::new(HashMap::new()),
+            within: std::sync::Mutex::new(Vec::new()),
         });
         (Repo::new(Arc::new(MemoryBlobStore::new()), p.clone()), p)
     }
@@ -1653,9 +1657,9 @@ mod read_ahead_tests {
     /// is halfway down to it, a tip is not let go again. The walk is then
     /// still above every merge below, so by the last merges nearly every
     /// tip is held a second time; at the limit the walk adds no guesses, so
-    /// it reads in smaller batches, more of them, until it gets down to the
-    /// tips. A known cost (ARCHITECTURE.md, "Log without a
-    /// path"); this counts it, so a change that makes it worse shows. Every
+    /// most of its reads answer one changeset, the parent it asks for, until
+    /// it gets down to the tips. A known cost (ARCHITECTURE.md, "Log without
+    /// a path"); this counts it, so a change that makes it worse shows. Every
     /// simple way found to defer the second reads made branches side by
     /// side let go and read again several times as many changesets.
     #[tokio::test]
@@ -1686,6 +1690,7 @@ mod read_ahead_tests {
         let batches = p.batches.load(Ordering::Relaxed);
         let singles = p.singles.load(Ordering::Relaxed);
         p.reads.lock().unwrap().clear();
+        p.within.lock().unwrap().clear();
         let mut walk = Walk::start(&cold, tip, false, usize::MAX).await.unwrap();
         let (mut steps, mut most) = (0, 0);
         while walk.next(&cold, usize::MAX).await.unwrap().is_some() {
@@ -1702,6 +1707,15 @@ mod read_ahead_tests {
         // Four batched calls a batch.
         assert!(batches < 4 * 140, "{batches} batched reads");
         assert!(most <= 5 * batch, "{most}");
+        // Reads of changesets that answered one: most of them, here.
+        let within = p.within.lock().unwrap();
+        let ones = within.iter().filter(|&&n| n == 1).count();
+        assert!(
+            2 * ones > within.len(),
+            "{ones} of {} read one",
+            within.len()
+        );
+        assert!(ones < 240, "{ones} of {} read one", within.len());
     }
 
     /// A walk of parents down a chain whose lower half it walked before

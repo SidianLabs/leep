@@ -502,13 +502,15 @@ read then). Many wide old branch tips merged one by one, each with a few
 small changesets above its merge, are a known cost of this: a tip read
 again halfway down is held until the walk gets to it, below every merge
 still to come, so near the last merges the tips read again fill the limit
-and the walk, adding no guesses, reads in smaller batches until it reaches
-them.
+and the walk adds no guesses: most of its reads then answer one changeset,
+the parent it asks for, until it reaches them.
 Deferring those second reads made branches side by side let go and read
 again many more changesets. A walk that only
-goes down lets go of what it holds above where it is, a walk through the
-ancestry cache of what it no longer needs read, and a walk of parents
-guesses nothing whose parents and generation it has kept. So one log holds
+goes down lets go of what it holds above where it is and drops guesses it
+has passed, a walk through the ancestry cache of what it no longer needs
+read, and a walk of parents guesses nothing whose parents and generation it
+has kept, following those to their kept parents, a bounded number a read.
+So one log holds
 read ahead about three allowances, plus the answers of the two reads out
 (each at most an allowance and one changeset), plus the parents it asked
 for itself whose generation it did not know. While a read decodes it may hold up to twice its

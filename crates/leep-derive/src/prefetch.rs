@@ -66,6 +66,12 @@ pub(crate) const BATCH_BYTES: usize = 4 * crate::derived::wavefront::WINDOW_BYTE
 /// was down to one lane and waited for each round trip alone.
 const HELD_BATCHES: usize = 3;
 
+/// Guesses the walk already has, followed to their cached parents, past
+/// which one call stops filling. Each is followed once, so a warm stretch
+/// costs no more in all, but one call does not walk all of it without an
+/// await.
+const MAX_PASSED: usize = 4 * MAX_BATCH;
+
 #[cfg(not(test))]
 fn batch_bytes() -> usize {
     BATCH_BYTES
@@ -267,6 +273,7 @@ impl ReadAhead {
         // admits several times `want` changesets where branches run side by
         // side.
         let mut room = 0usize;
+        let mut passed = 0usize;
         'fill: loop {
             let first = batches.len() == 1;
             let (batch, gens, ests) = batches.last_mut().expect("one batch at least");
@@ -276,10 +283,25 @@ impl ReadAhead {
                     _ => break 'fill,
                 }
                 let (estimate, id) = self.guesses.pop().expect("peeked");
+                let exact = self.known_generation(repo, id);
+                if self.down && exact.is_some_and(|g| g > at) {
+                    // Passed: the walk reached what lies below it by its
+                    // own parents, and asks for those it lacks. An estimate
+                    // may be too high, so only an exact generation counts.
+                    self.once.remove(&id);
+                    continue;
+                }
                 if skip(id) {
-                    // Not read, but what lies below it still is.
-                    let g = self.known_generation(repo, id);
-                    self.guess_cached_parents(repo, id, g);
+                    // Not read, but what lies below it still is, up to
+                    // `MAX_PASSED` a call: a walk that does not only go down
+                    // may have left a guess above a warm stretch.
+                    self.once.remove(&id);
+                    passed += 1;
+                    if passed > MAX_PASSED {
+                        self.guesses.push((estimate, id));
+                        break 'fill;
+                    }
+                    self.guess_cached_parents(repo, id, exact);
                     continue;
                 }
                 if let Some(g) = self.ask(repo, id) {
@@ -756,5 +778,75 @@ mod tests {
         let _ = ahead.take(b);
         ahead.found_generation(b, g);
         assert_eq!(ahead.low.len(), 1);
+    }
+
+    /// A chain whose upper part this process keeps (parents and
+    /// generations) and whose lower part it does not; the ids oldest first,
+    /// with their generations.
+    async fn warm_above_cold(n: usize, cold_below: usize) -> (Repo, Vec<(ChangesetId, u64)>) {
+        let r = crate::tests::repo();
+        let mut chain: Vec<ChangesetId> = Vec::new();
+        for k in 0..n {
+            let ps: Vec<ChangesetId> = chain.last().copied().into_iter().collect();
+            let body = format!("c {k}");
+            chain.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], &body).await);
+        }
+        let mut out = Vec::with_capacity(n);
+        for &id in &chain {
+            out.push((id, r.generation(id).await.unwrap()));
+        }
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        for (k, &(id, g)) in out.iter().enumerate().skip(cold_below) {
+            let parents: Vec<ChangesetId> = chain[..k].last().copied().into_iter().collect();
+            cold.remember_parents(id, parents.into());
+            cold.remember_generation(id, g);
+        }
+        (cold, out)
+    }
+
+    fn kept(repo: &Repo, id: ChangesetId) -> bool {
+        repo.cached_parents(id).is_some() && repo.cached_generation(id).is_some()
+    }
+
+    /// A walk that misses at the top of a warm stretch, passes the stretch
+    /// without a fill and misses again below it does not follow the guess
+    /// left at the top through the stretch: a walk that only goes down
+    /// drops a guess it has passed. One that does not only go down follows
+    /// at most [`MAX_PASSED`] of them a call.
+    #[tokio::test]
+    async fn a_warm_stretch_passed_without_a_fill_is_not_walked_again() {
+        let (n, cold_below) = (3000, 500);
+        for down in [true, false] {
+            let (cold, chain) = warm_above_cold(n, cold_below).await;
+            let skip = |id| kept(&cold, id);
+            let mut ahead = match down {
+                true => ReadAhead::new(false).walking_down(),
+                false => ReadAhead::new(false),
+            };
+            let (tip, top) = chain[n - 1];
+            ahead
+                .ensure_skipping(&cold, &[tip], top, MAX_BATCH, skip)
+                .await;
+            // What the first fill did not reach and the walk passes from
+            // its cache.
+            let stretch = &chain[cold_below..n - MAX_BATCH];
+            let known = |ahead: &ReadAhead| {
+                stretch
+                    .iter()
+                    .filter(|(id, _)| ahead.known.contains_key(id))
+                    .count()
+            };
+            assert_eq!(known(&ahead), 1, "a guess is left at the floor");
+            let (miss, _) = chain[cold_below - 1];
+            let (_, at) = chain[cold_below];
+            ahead
+                .ensure_skipping(&cold, &[miss], at, MAX_BATCH, skip)
+                .await;
+            let followed = known(&ahead) - 1;
+            match down {
+                true => assert_eq!(followed, 0, "followed going down"),
+                false => assert_eq!(followed, MAX_PASSED, "followed in any order"),
+            }
+        }
     }
 }

@@ -564,7 +564,8 @@ impl Default for HeldPerSent {
 
 impl HeldPerSent {
     /// Bytes the server may send for `budget` held bytes. Scaled before it
-    /// is divided, so a budget below the ratio is not cut to nothing.
+    /// is divided, so only a budget below the ratio itself gives nothing,
+    /// not every one below sixteen times it.
     pub(crate) fn cut(&self, budget: usize) -> i64 {
         let r = self.0.load(std::sync::atomic::Ordering::Relaxed).max(1);
         let sent = budget as u128 * RATIO_ONE as u128 / r as u128;
