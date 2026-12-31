@@ -179,7 +179,8 @@ struct Args {
     malloc_trim_bytes: u64,
     /// Abort requests that run longer than this (0, 90s, 5m); 0 disables the
     /// bound. `gc --fence` must exceed it plus --meta-statement-timeout; `gc`
-    /// warns when the values it is given do not.
+    /// refuses when the values it is given do not, unless --dry-run or
+    /// --unsafe-fence.
     #[arg(long, global = true, env = "LEEP_REQUEST_TIMEOUT", default_value = "5m", value_parser = parse_grace)]
     request_timeout: std::time::Duration,
     /// Time a client has to send a complete request head, counted from when
