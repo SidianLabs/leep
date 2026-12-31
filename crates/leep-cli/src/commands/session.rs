@@ -292,6 +292,13 @@ fn norm_path(p: &str) -> String {
     leep_core::coord::declared_path(p)
 }
 
+/// The path `who` asks about, read as [`norm_path`] reads it; none for a
+/// form that names the root.
+fn asked_path(p: &str) -> Option<String> {
+    let n = norm_path(p);
+    (!leep_core::path::normalize(&n).is_empty()).then_some(n)
+}
+
 /// `declared` followed by the paths of `add` it does not hold yet, in
 /// order, each once.
 fn add_paths(declared: &[String], add: &[String]) -> Vec<String> {
@@ -1092,11 +1099,8 @@ const REVIEW_REFS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2
 /// more within the same 2 s. Any failure is `None`, and the command prints
 /// what it printed before.
 fn review_refs(r: &Remote, a: &WhoArgs) -> Option<ReviewRefsResponse> {
-    let path = a
-        .path
-        .as_deref()
-        .map(|p| p.trim().trim_matches('/'))
-        .filter(|p| !p.is_empty() && *p != ".")?;
+    let path = a.path.as_deref().and_then(asked_path)?;
+    let path = path.as_str();
     if a.quiet || a.task_key.is_some() || a.principal.is_some() || a.mine {
         return None;
     }
@@ -1139,14 +1143,14 @@ pub fn review_ref_lines(
     if !refs.refs.is_empty() {
         out.push(format!(
             "open review refs that change {}:",
-            one_line(path.trim().trim_matches('/'))
+            one_line(&norm_path(path))
         ));
     }
     for e in &refs.refs {
         out.push(found_ref_line(e, mine, my_principal, now));
         let only_itself = e.count == 1
             && e.uncompared == 0
-            && e.paths.first().map(String::as_str) == Some(path.trim().trim_matches('/'));
+            && e.paths.first().is_some_and(|p| *p == norm_path(path));
         if !only_itself && !e.paths.is_empty() {
             let mut files = e
                 .paths
@@ -1723,6 +1727,26 @@ mod tests {
             review_ref_lines(&only_cut, "src", None, None, 0),
             ["1 large review ref was not looked at in full"]
         );
+    }
+
+    /// The asked path is read as the server reads a declared one: the
+    /// header names it so, and a ref changing only that file lists no
+    /// files under it.
+    #[test]
+    fn review_ref_lines_read_the_path_as_declared() {
+        let refs = ReviewRefsResponse {
+            refs: vec![found("review/one", Some("bea"), &["src/a"], 1)],
+            ..Default::default()
+        };
+        for p in ["src//a", "./src/a/", "/src/./a"] {
+            let lines = review_ref_lines(&refs, p, None, None, 1_000);
+            assert_eq!(lines[0], "open review refs that change src/a:", "{p}");
+            assert_eq!(lines.len(), 2, "{p}: {lines:?}");
+        }
+        assert_eq!(asked_path("src//a").as_deref(), Some("src/a"));
+        for p in ["", ".", "/", "./", "/./", " "] {
+            assert_eq!(asked_path(p), None, "{p:?}");
+        }
     }
 
     /// A copy that main only claims reworks the tip is named under the ref.

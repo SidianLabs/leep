@@ -102,6 +102,11 @@ pub struct StatusArgs {
         value_parser = crate::cli::parse_secs
     )]
     pub wait: Option<u64>,
+    /// List every path. Without it, a changeset with more than ten paths
+    /// waiting lists the first ten and counts the rest (`--json` always
+    /// lists every path).
+    #[arg(long)]
+    pub all: bool,
 }
 
 #[derive(Args, Debug)]
@@ -738,10 +743,10 @@ pub fn status(r: &Remote, args: &StatusArgs) -> Result<i32> {
     let id = r.resolve(&args.rev)?;
     let target = args.target_ref.as_deref().unwrap_or(r.target_ref);
     if let Some(secs) = args.wait {
-        return wait(r, id, target, &Backoff::waiting(secs));
+        return wait_listing(r, id, target, &Backoff::waiting(secs), args.all);
     }
     let resp = r.client.review_status(&id, target)?;
-    report(r, &resp)?;
+    report(r, &resp, args.all)?;
     if !r.json && args.target_ref.is_none() {
         if let Some(note) = other_ref_note(&resp) {
             eprintln!("{note}");
@@ -765,7 +770,7 @@ fn other_ref_note(resp: &ReviewStatusResponse) -> Option<String> {
     })
 }
 
-fn report(r: &Remote, resp: &ReviewStatusResponse) -> Result<()> {
+fn report(r: &Remote, resp: &ReviewStatusResponse, all: bool) -> Result<()> {
     if r.json {
         print_json(resp)?;
     } else {
@@ -778,7 +783,7 @@ fn report(r: &Remote, resp: &ReviewStatusResponse) -> Result<()> {
             .flatten()
             .and_then(|info| info.changeset.parents.first().copied());
         let reasons = reasons_if_rejected(r, resp);
-        for line in status_lines_with(resp, onto, &reasons) {
+        for line in status_lines_with(resp, onto, &reasons, all) {
             outln!("{line}");
         }
     }
@@ -850,6 +855,11 @@ impl Backoff {
 /// first) or the limit passes (7, nothing yet). Prints the last status
 /// either way.
 pub fn wait(r: &Remote, id: ChangesetId, target: &str, b: &Backoff) -> Result<i32> {
+    wait_listing(r, id, target, b, false)
+}
+
+/// [`wait`], listing every path in the status it prints with `all`.
+fn wait_listing(r: &Remote, id: ChangesetId, target: &str, b: &Backoff, all: bool) -> Result<i32> {
     let start = Instant::now();
     let mut delay = b.first;
     let mut said = false;
@@ -857,7 +867,7 @@ pub fn wait(r: &Remote, id: ChangesetId, target: &str, b: &Backoff) -> Result<i3
         let resp = r.client.review_status(&id, target)?;
         let done = resp.approved || landed(&resp);
         if done || rejected(&resp) || unapprovable(&resp).is_some() {
-            report(r, &resp)?;
+            report(r, &resp, all)?;
             if !done {
                 if rejected(&resp) {
                     eprintln!("stopped waiting: {} was rejected for {target}", short(id));
@@ -872,7 +882,7 @@ pub fn wait(r: &Remote, id: ChangesetId, target: &str, b: &Backoff) -> Result<i3
         }
         let left = b.limit.map(|l| l.saturating_sub(start.elapsed()));
         if left == Some(Duration::ZERO) {
-            report(r, &resp)?;
+            report(r, &resp, all)?;
             eprintln!(
                 "timed out after {}s waiting for approval of {} for {target}",
                 start.elapsed().as_secs(),
@@ -924,7 +934,66 @@ pub fn status_lines(resp: &ReviewStatusResponse) -> Vec<String> {
 /// [`status_lines`], naming `onto` (the changeset's parent) as the base a
 /// carried origin was rebased onto.
 pub fn status_lines_onto(resp: &ReviewStatusResponse, onto: Option<ChangesetId>) -> Vec<String> {
-    status_lines_with(resp, onto, &[])
+    status_lines_with(resp, onto, &[], false)
+}
+
+/// Most waiting paths a land's refusal, `review status` and a verdict's
+/// follow-up list before they count the rest: the first land of a whole
+/// tree waits on every one of its paths.
+pub(crate) const WAITING_LISTED: usize = 10;
+
+/// The line after the first [`WAITING_LISTED`] waiting paths: how many
+/// more wait (and how many listed nothing because they need nothing
+/// more), and the command that lists them all.
+pub(crate) fn more_waiting_line(
+    more: usize,
+    settled: usize,
+    id: ChangesetId,
+    target_ref: &str,
+) -> String {
+    let settled = match settled {
+        0 => String::new(),
+        n => format!(", and {n} more need nothing more"),
+    };
+    format!(
+        "  ... and {more} more {} review{settled} (`leep review status {} --ref {} --all` \
+         lists every path)",
+        if more == 1 {
+            "path needs"
+        } else {
+            "paths need"
+        },
+        short(id),
+        one_line(target_ref)
+    )
+}
+
+/// The paths whose lines are shown, and the line counting the rest: all
+/// of them with `all` or up to [`WAITING_LISTED`] waiting; else the first
+/// that many waiting ones only.
+fn listed_paths(resp: &ReviewStatusResponse, all: bool) -> (Vec<&PathReview>, Option<String>) {
+    let waiting = resp
+        .paths
+        .iter()
+        .filter(|p| path_state(p).0 != "ok")
+        .count();
+    if all || waiting <= WAITING_LISTED {
+        return (resp.paths.iter().collect(), None);
+    }
+    let shown: Vec<&PathReview> = resp
+        .paths
+        .iter()
+        .filter(|p| path_state(p).0 != "ok")
+        .take(WAITING_LISTED)
+        .collect();
+    let settled = resp.paths.len() - waiting;
+    let more = more_waiting_line(
+        waiting - WAITING_LISTED,
+        settled,
+        resp.changeset,
+        &resp.target_ref,
+    );
+    (shown, Some(more))
 }
 
 /// [`status_lines_onto`] with the rejecters' reasons (reviewer, comment,
@@ -933,23 +1002,25 @@ pub fn status_lines_with(
     resp: &ReviewStatusResponse,
     onto: Option<ChangesetId>,
     reasons: &[(String, String)],
+    all: bool,
 ) -> Vec<String> {
     let (mut out, tail) = status_parts(resp, onto, reasons);
+    let (shown, more) = listed_paths(resp, all);
     // Measured as shown, escaped, so the columns line up.
-    let width = resp
-        .paths
+    let width = shown
         .iter()
         .map(|p| one_line(p.path.as_str()).chars().count())
         .max()
         .unwrap_or(0);
     if !landed(resp) {
-        for p in &resp.paths {
+        for p in shown {
             let (state, why) = path_state(p);
             out.push(one_line(&format!(
                 "  {state:<8} {:<width$}  {why}",
                 one_line(p.path.as_str())
             )));
         }
+        out.extend(more);
         if resp.paths.is_empty() {
             out.push("  (no changed paths)".into());
         }
@@ -1244,12 +1315,14 @@ pub fn verdict_follow_up(resp: &ReviewStatusResponse) -> Vec<String> {
         return vec![format!("now approved for {}", resp.target_ref)];
     }
     let mut out = vec![format!("not yet approved for {}:", resp.target_ref)];
-    for p in &resp.paths {
+    let (shown, more) = listed_paths(resp, false);
+    for p in shown {
         let (state, why) = path_state(p);
         if state != "ok" {
             out.push(format!("  {state:<8} {}  {why}", one_line(p.path.as_str())));
         }
     }
+    out.extend(more);
     plain(out)
 }
 
@@ -1336,6 +1409,70 @@ mod tests {
             refused: None,
             review_required: required,
         }
+    }
+
+    /// A first land's many paths: ten waiting ones listed, the rest
+    /// counted with the command that lists them; `--all` lists them all.
+    #[test]
+    fn many_waiting_paths_list_ten_and_count_the_rest() {
+        let mut paths: Vec<PathReview> = (0..116)
+            .map(|i| path(&format!("src/f{i:03}.rs"), "pending", &[], &[], &[]))
+            .collect();
+        paths.push(path("README.md", "merge_parent", &[], &[], &[]));
+        let r = resp(paths, Some(true));
+        let lines = status_lines_with(&r, None, &[], false);
+        let rows: Vec<_> = lines.iter().filter(|l| l.contains("PENDING")).collect();
+        assert_eq!(rows.len(), 10, "{lines:?}");
+        assert!(
+            rows[0].contains("src/f000.rs") && rows[9].contains("src/f009.rs"),
+            "{rows:?}"
+        );
+        let more = format!(
+            "  ... and 106 more paths need review, and 1 more need nothing more \
+             (`leep review status {} --ref main --all` lists every path)",
+            short(id())
+        );
+        assert!(lines.contains(&more), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("README.md")), "{lines:?}");
+        let all = status_lines_with(&r, None, &[], true);
+        assert_eq!(all.iter().filter(|l| l.contains("PENDING")).count(), 116);
+        assert!(all.iter().any(|l| l.contains("README.md")), "{all:?}");
+        assert!(
+            !all.iter().any(|l| l.contains("more paths need")),
+            "{all:?}"
+        );
+        let follow = verdict_follow_up(&r);
+        assert_eq!(follow.iter().filter(|l| l.contains("PENDING")).count(), 10);
+        assert!(
+            follow
+                .iter()
+                .any(|l| l.contains("106 more paths need review")),
+            "{follow:?}"
+        );
+    }
+
+    /// Ten waiting paths are all listed, with nothing counted; eleven
+    /// count the one left over in the singular.
+    #[test]
+    fn ten_waiting_paths_are_all_listed() {
+        let many = |n: usize| {
+            resp(
+                (0..n)
+                    .map(|i| path(&format!("f{i:02}"), "pending", &[], &[], &[]))
+                    .collect(),
+                Some(true),
+            )
+        };
+        let ten = status_lines_with(&many(10), None, &[], false);
+        assert_eq!(ten.iter().filter(|l| l.contains("PENDING")).count(), 10);
+        assert!(!ten.iter().any(|l| l.contains("... and")), "{ten:?}");
+        let eleven = status_lines_with(&many(11), None, &[], false);
+        assert!(
+            eleven
+                .iter()
+                .any(|l| l.starts_with("  ... and 1 more path needs review (")),
+            "{eleven:?}"
+        );
     }
 
     #[test]
@@ -1833,7 +1970,7 @@ mod tests {
                 "  rejected by bo: \"needs a test\"",
             ]
         );
-        let lines = status_lines_with(&st, None, &reasons);
+        let lines = status_lines_with(&st, None, &reasons, false);
         assert_eq!(lines[4], "  rejected by dee: \"slow\"", "{lines:?}");
         // Without reasons the status reads as before.
         assert_eq!(status_lines(&st).len(), lines.len() - 2);

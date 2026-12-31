@@ -1446,8 +1446,14 @@ those, and says how many of the changed paths it shows.
 `leep review status REV` prints one line per changed path, saying what
 satisfied it (`approved by rhea (any reviewer)`, `approved by alice (owner)`,
 `needs no review (auto:docs_only)`) or what it still needs
-(`needs one of: alice, bob`), and ends with `diff: leep diff ID`. `--json`
-keeps the server's rule names (`owner`, `pending`, ...). A path whose
+(`needs one of: alice, bob`), and ends with `diff: leep diff ID`. When
+more than ten paths still wait (the first land of a whole tree waits on
+every one), it lists the first ten waiting paths and then `... and N more
+paths need review, and M more need nothing more (`leep review status ID
+--ref REF --all` lists every path)`; `--all` lists every path, and so does
+`--json`, which keeps the server's rule names (`owner`, `pending`, ...).
+The lines after an approve or reject that leave paths waiting are cut the
+same way. A path whose
 verdict carried from the changeset's original ends `; carried from X
 (identical)`, `(rebased onto the new base)` or `(both sides' insertions
 kept)`. Before the `diff:` line, each original the changeset names
@@ -4050,7 +4056,9 @@ Errors print `leep: MESSAGE` on stderr, sometimes followed by `hint: ...`.
 A land refused because it needs review is a normal step, so it prints
 guidance instead: `leep: ID needs review before it can land on REF:`, one
 line per path still waiting (`PENDING  src/a.rs  needs one of: rhea (from
-src/OWNERS)`), and the `hint:` with the commands to ask and wait, without
+src/OWNERS)`), the first ten of them when more wait, then `... and N more
+paths need review (`leep review status ID --ref REF --all` lists every
+path)`, and the `hint:` with the commands to ask and wait, without
 the HTTP status or request id. With `--json` the error keeps the server's
 message (with its status), `server_code: "needs_review"`, `request_id` and
 the commands in `hint`.
