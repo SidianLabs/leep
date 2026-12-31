@@ -1355,6 +1355,53 @@ mod read_ahead_tests {
         }
     }
 
+    /// A log of changesets too wide for a batch's bytes reads each batch up
+    /// to where they run out, guesses the rest again, and holds about five
+    /// batches' allowance however many it expects to visit (three before it
+    /// stops guessing, and two lanes read on top); the answer and the single
+    /// reads are as with narrow ones.
+    #[tokio::test]
+    async fn a_log_of_wide_changesets_reads_ahead_within_bytes() {
+        use crate::prefetch::BATCH_BYTES;
+        let (r, p) = probe(false);
+        let msg = "w".repeat(200 << 10);
+        let mut chain: Vec<ChangesetId> = Vec::new();
+        for n in 0..300 {
+            let ps: Vec<ChangesetId> = chain.last().copied().into_iter().collect();
+            let body = n.to_string();
+            chain.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], &msg).await);
+        }
+        let one = leep_core::heap_size::changeset_held(&r.get_changeset(chain[0]).await.unwrap());
+        let tip = *chain.last().unwrap();
+        let (singles, batches) = (
+            p.singles.load(Ordering::Relaxed),
+            p.batches.load(Ordering::Relaxed),
+        );
+        let mut walk = Walk::start(&r, tip, false, chain.len()).await.unwrap();
+        let (mut seen, mut most) = (Vec::new(), 0);
+        while let Some(step) = walk.next(&r, chain.len() - seen.len()).await.unwrap() {
+            most = most.max(walk.ahead.held());
+            seen.push(step.id);
+        }
+        chain.reverse();
+        assert_eq!(seen, chain);
+        assert!(most <= 5 * BATCH_BYTES + 2 * one, "{most}");
+        assert!(most >= BATCH_BYTES, "{most}");
+        assert_eq!(
+            p.singles.load(Ordering::Relaxed),
+            singles,
+            "no single reads"
+        );
+        let batches = p.batches.load(Ordering::Relaxed) - batches;
+        let per = BATCH_BYTES / one;
+        // Four batched calls a batch: changesets, generations, roots and
+        // skiplists.
+        assert!(
+            batches <= 4 * (2 * chain.len().div_ceil(per) + 2),
+            "{batches} reads of {per}"
+        );
+    }
+
     #[tokio::test]
     async fn a_long_log_reads_in_batches() {
         let (r, p) = probe(false);

@@ -211,7 +211,11 @@ that order and go to `put_derived_many` a window at a time, one write in
 flight while derivation goes on, so any prefix stored is whole changesets
 after their parents and a stopped run resumes cleanly. Changesets are read,
 and the kind's `prepare` runs, a window ahead of the work, at most
-`max(8, 4 x jobs)` windows past the oldest unfinished changeset. Tasks
+`max(8, 4 x jobs)` windows past the oldest unfinished changeset, and within
+an allowance of decoded bytes per window ahead (about 5.5 MiB, which 256
+ordinary changesets fit): each read asks `MetaStore::get_changesets_within`
+for what is left of it, never less than one window's allowance, and ends
+where the store stopped. Tasks
 inherit the derivation's held-lock list and skiplist reads. Rows are the
 same bytes for any number of jobs. `Repo::with_derive_jobs` sets the number
 (default: the cores, up to 8; `leep-server --derive-jobs`), and `repair
@@ -455,11 +459,32 @@ the bounded reachability walk. SQLite and Postgres stream the rows, decode
 and check each one whole, and keep only its parents, so a batch of wide
 changesets is not held at once. Other stores answer from `get_changesets`.
 
+**Reads within a budget.** `MetaStore::get_changesets_within(ids, budget)`
+answers a prefix of `ids` in the shape of `get_changesets`, ending after the
+changeset whose decoded size (`heap_size::changeset_held`) takes the total
+to `budget`, so a read-ahead is bounded by what it holds. Postgres cuts on
+the server by stored length, scaled by what rows have held per stored byte
+so far, and returns every position up to the cut, absent ids included: the
+answer's length says where the server stopped, so an id it did not reach is
+never answered `None`. It reads the distinct ids and looks each up with its
+own index probe (a `LATERAL` subquery; as a join it planned a scan of every
+changeset). SQLite runs in the process, so it reads the whole request with
+the queries of `get_changesets` and makes the same cut before decoding: a
+windowed query to cut in SQL was slower. The client decodes in order, in parts side by
+side when large, and stops decoding once the budget is held, so rows that
+hold far more than the ratio guessed cost at most twice the budget and one
+changeset per part, not the whole reply. The ratio is kept per store handle. The default
+reads `get_changesets` and answers the prefix.
+
 **Log without a path.** `log` with no path and `provenance` walk all ancestors on a heap ordered by
 generation and id. The walk reads ahead in batches (ADR 0030): when it needs a
 changeset it has not read, it reads up to 256 that it expects to reach next,
 with their generations, root trees and skiplists, through
-`MetaStore::get_changesets` and `get_derived_many`, issued together. Its
+`MetaStore::get_changesets_within` and `get_derived_many`, issued together.
+A batch's changesets are read within a window's allowance of decoded bytes,
+sized by the widths read so far; those past where the store stopped are
+guessed again, and once three allowances are held unvisited the walk adds no
+guesses and opens no second lane. Its
 guesses are the parents of what it has read and the skiplist entries within
 the batch size, so a long first-parent chain is read a window per round trip
 rather than one changeset. A walk that expects to visit more than one batch
