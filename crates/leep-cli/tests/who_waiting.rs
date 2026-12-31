@@ -141,6 +141,50 @@ fn who(url: &str, args: &[&str]) -> (Output, Duration) {
     (out, t.elapsed())
 }
 
+/// `text` with each age `ago` prints ("just now", "5m ago", "2h 14m ago",
+/// "3d 4h ago") as `<age>`: two runs a moment apart may cross a minute or
+/// an hour between them.
+fn without_ages(text: &str) -> String {
+    let unit = |w: &str| {
+        w.len() > 1
+            && w[..w.len() - 1].bytes().all(|b| b.is_ascii_digit())
+            && matches!(w.as_bytes()[w.len() - 1], b'm' | b'h' | b'd')
+    };
+    let line = |l: &str| {
+        let mut out: Vec<String> = Vec::new();
+        for w in l.split(' ') {
+            if let Some(rest) = w.strip_prefix("ago") {
+                if out.last().is_some_and(|p| unit(p)) {
+                    while out.last().is_some_and(|p| unit(p)) {
+                        out.pop();
+                    }
+                    out.push(format!("<age>{rest}"));
+                    continue;
+                }
+            }
+            if let Some(rest) = w.strip_prefix("now") {
+                if out.last().is_some_and(|p| p == "just") {
+                    out.pop();
+                    out.push(format!("<age>{rest}"));
+                    continue;
+                }
+            }
+            out.push(w.to_string());
+        }
+        out.join(" ")
+    };
+    text.split('\n').map(line).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn ages_are_masked() {
+    assert_eq!(
+        without_ages("a (seen 3d 4h ago)\nb (seen 5m ago) c\nd (seen just now)\ne 2h 14m ago"),
+        "a (seen <age>)\nb (seen <age>) c\nd (seen <age>)\ne <age>"
+    );
+    assert_eq!(without_ages("a chicago 3d"), "a chicago 3d");
+}
+
 #[test]
 fn who_prints_as_before_when_the_review_lookup_is_missing_fails_or_is_slow() {
     let current = start(Plays::Current);
@@ -165,7 +209,10 @@ fn who_prints_as_before_when_the_review_lookup_is_missing_fails_or_is_slow() {
     ] {
         let url = start(plays);
         let (out, took) = who(&url, &["who"]);
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), before);
+        assert_eq!(
+            without_ages(&String::from_utf8(out.stdout).unwrap()),
+            without_ages(&before)
+        );
         let err = String::from_utf8(out.stderr).unwrap();
         assert!(
             err.contains("note: finished work waiting for review could not be looked up (")
