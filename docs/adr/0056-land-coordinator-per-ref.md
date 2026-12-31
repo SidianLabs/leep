@@ -122,7 +122,8 @@ repository, name or shard. All scopes share the store's lease connections.
   *Amended 2026-12-31:* "without a land" is measured from the last land
   routed or batch attempt started, and while the ref's queue has a leader
   running it is 120 s instead (the longest an attempt can still move the
-  ref after it starts: the batch lifetime and the move time). One attempt
+  ref after it starts: the batch lifetime and the move time, plus its
+  commit). One attempt
   longer than 30 s with no land behind it used to lose the lease mid-way.
   A leader that hangs still gives the lease up, 120 s after its attempt
   started.

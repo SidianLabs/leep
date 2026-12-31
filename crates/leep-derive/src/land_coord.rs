@@ -54,7 +54,7 @@ pub struct CoordinatorConfig {
     /// land, and its lease must not go meanwhile. Bounded, so a leader that
     /// hangs still gives the lease up. By default the longest an attempt can
     /// still move its ref after it starts ([`MAX_BATCH_LIFETIME`] and
-    /// [`MAX_MOVE_TIME`]).
+    /// [`MAX_MOVE_TIME`], plus its commit).
     ///
     /// [`MAX_BATCH_LIFETIME`]: crate::land::MAX_BATCH_LIFETIME
     /// [`MAX_MOVE_TIME`]: crate::land::MAX_MOVE_TIME
@@ -590,7 +590,8 @@ impl Drop for Busy {
     fn drop(&mut self) {
         let mut s = self.coord.lock();
         // Used until now: `idle_release` counts from the leader's end, not
-        // from the start of its last attempt.
+        // from the start of its last attempt. This may touch a newer lease
+        // of the same ref, which only keeps that one a little longer.
         if let Some(h) = s.held.get_mut(&self.r) {
             h.last_used = Instant::now();
         }
