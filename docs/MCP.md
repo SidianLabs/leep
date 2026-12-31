@@ -720,12 +720,16 @@ commit would start a history of its own, holding only the files it lists
 and none of the rest, so it is refused before anything is stored. The
 refusal names the head to read and pass: the base the agent's session
 recorded (`leep_task_start` records the head it described), else `main`'s
-head, saying so when the session's base could not be read. A repository
+head, saying so when the session's base could not be read (or was not
+among the newest 200 of the principal's sessions read for it). A repository
 with refs but no `main` has no head to name, and the refusal points to
 `leep_refs`. It never picks one itself, since the files may have been read
-at another version. For the same reason `changeset` does not create a ref
-with a changeset that has no parent, outside an empty repository: the
-change is committed again with a base. MCP makes a ref with no history only
+at another version. For the same reason `changeset`, or a call repeated after a
+refusal for review, does not create a ref with a changeset that has no
+parent, outside an empty repository: the change is committed again with a
+base. The refusal says that this call landed nothing, and when an earlier
+land of the same call got no answer, that it may still land (or may have);
+one the ref's log shows is reported as landed. MCP makes a ref with no history only
 in an empty repository; the first land onto `main` is never refused this
 way.
 

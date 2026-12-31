@@ -761,9 +761,9 @@ pub fn definitions() -> Vec<Value> {
                             "additionalProperties": false
                         }
                     },
-                    "base": { "type": "string", "description": "Revision the changes are based on: the id you read the files at. Default: head of target_ref. Required when target_ref does not exist yet, unless the repository is empty (no main and no other ref): give the head you read (main's, or the base leep_task_start recorded)." },
+                    "base": { "type": "string", "description": "Revision the changes are based on: the id you read the files at. Default: head of target_ref. Required when target_ref does not exist yet, unless the repository is empty (no main and no other ref) or target_ref is main and there is no main yet: give the head you read (main's, or the base leep_task_start recorded)." },
                     "target_ref": { "type": "string", "description": "Ref to land on (default `main`)." },
-                    "create_ref": { "type": "boolean", "description": "Create target_ref if it does not exist (default false, so a mistyped ref is an error). The first land onto `main` of an empty repository creates it without this. A new ref starts from `base`; one with no history can be made only in an empty repository." },
+                    "create_ref": { "type": "boolean", "description": "Create target_ref if it does not exist (default false, so a mistyped ref is an error). The first land onto `main` of an empty repository creates it without this. A new ref starts from `base`; one with no history can be made only in an empty repository, or as the first `main` when other refs exist." },
                     "prompt": { "type": "string", "description": "The request that led to this change, recorded as provenance." },
                     "tests": { "type": "string", "description": "Tests run and their results, recorded as provenance." },
                     "changeset": { "type": "string", "description": "Land this existing changeset (id or unique prefix) instead of creating one, e.g. to finish a call that timed out or one the pre-flight check stopped (with force:true; without target_ref it lands where the stopped call meant to). Give no changes with it." },

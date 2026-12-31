@@ -5652,7 +5652,7 @@ fn a_stored_root_does_not_create_a_ref_through_changeset() {
     assert_eq!(r["isError"], true, "{}", text(&r));
     let t = text(&r);
     for want in [
-        format!("nothing was landed: changeset {root} has no parent, so it has no history in common with this repository, and landing it would create `review/r` holding only its own files"),
+        format!("this call landed nothing. Changeset {root} has no parent, so it has no history in common with this repository, and landing it would create `review/r` holding only its own files"),
         format!("read the files at {main} (the head of `main`)"),
     ] {
         assert!(t.contains(&want), "{want:?} in {t}");
@@ -5700,4 +5700,37 @@ fn refs_without_main_are_not_an_empty_repository() {
                 "changes": [{ "path": "a.txt", "content": "a\n" }] }),
     );
     assert_eq!(data(&r)["status"], "landed");
+}
+
+/// A root refused for review, made while the repository was empty, is
+/// checked again when the same request comes back: by then `main` exists,
+/// so the repeat does not create the ref holding only the root's files,
+/// even once approved, and says that this call landed nothing.
+#[test]
+fn a_repeated_request_refused_for_review_does_not_create_a_ref_from_a_root() {
+    let (agent, approve, _) = reviewed(r#"{"refs":["review/x"]}"#);
+    let args = json!({ "message": "alone", "target_ref": "review/x", "create_ref": true,
+                       "request_id": "r1",
+                       "changes": [{ "path": "x.txt", "content": "x\n" }] });
+    let root = refused_for_review(&commit(&agent, args.clone()));
+    approve(&root);
+    let r = commit(
+        &agent,
+        json!({ "message": "main", "create_ref": true,
+                "changes": [{ "path": "a.txt", "content": "a\n" }] }),
+    );
+    assert_eq!(data(&r)["status"], "landed", "{}", text(&r));
+    let r = commit(&agent, args);
+    let t = text(&r);
+    assert_eq!(r["isError"], true, "{t}");
+    assert!(
+        t.contains(&format!(
+            "this call landed nothing. Changeset {root} has no parent, so it has no history in \
+             common with this repository, and landing it would create `review/x` holding only \
+             its own files."
+        )),
+        "{t}"
+    );
+    let refs = data(&call(&agent, "leep_refs", json!({})));
+    assert!(refs["refs"].get("review/x").is_none(), "{refs}");
 }
