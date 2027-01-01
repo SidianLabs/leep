@@ -890,6 +890,11 @@ impl Repo {
         landed_as: Option<leep_core::ChangesetId>,
     ) {
         self.events.paths_seen.lock().unwrap().remove(&s.id);
+        // A land and an abandon end a session here; what it was said goes
+        // a few minutes later unless it comes back (`ENDED_KEPT_SECS`). A
+        // session the sweep expires was silent for far longer than what it
+        // was said is kept.
+        self.notices.ended(s.id, unix_now());
         let facts = EventFacts {
             state: Some(state.as_str().to_string()),
             landed_as,
