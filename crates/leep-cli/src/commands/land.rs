@@ -1215,7 +1215,7 @@ fn pending_land_id(ctx: &mut Ctx, base: ChangesetId, target_ref: &str) -> Result
     let client = &ctx.client;
     match pending(ctx.wc.state.pending_land.as_ref(), base, target_ref, || {
         Ok(client
-            .server_features()?
+            .needed_features()?
             .iter()
             .any(|f| f == FEATURE_LAND_ID))
     })? {

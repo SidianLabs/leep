@@ -504,6 +504,16 @@ impl CliError {
         self.delivery
     }
 
+    /// Whether a request reached the server and its answer was lost or cut
+    /// off: the server may have carried it out.
+    pub fn answer_lost(&self) -> bool {
+        match self.delivery {
+            Delivery::Unreadable | Delivery::Lost => true,
+            Delivery::Unknown => matches!(self.kind, ErrorKind::Unreachable | ErrorKind::Timeout),
+            _ => false,
+        }
+    }
+
     /// Whether a write stopped without putting everything back.
     pub fn left_partly(&self) -> bool {
         self.left_partly
