@@ -2736,7 +2736,8 @@ request id. The answer never carries `Leep-Refused`: the request may have
 taken effect before the database stopped answering (a land under a land id
 is safe to send again and answers `Landed` if it had; `leep land` does so).
 Its text says the database is not reachable, that this is usually short,
-and to try again; it names no host or user. Every other database error (a
+and to try again, and that a request changing something may have been
+carried out, so to look before repeating it; it names no host or user. Every other database error (a
 statement timeout, a lock timeout, a full disk, a constraint) stays a 500.
 The server needs no restart: the next request opens a new connection, and
 dead idle ones are replaced as above. The 5xx alerts (`LeepServerErrors`,
