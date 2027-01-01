@@ -6,15 +6,115 @@
 //! by its own clock; SQLite serves the processes of one host, so the process
 //! clock is the store's.
 
+use std::future::Future;
 use std::time::Duration;
 
 use leep_core::store::lease_remaining_ms;
-use leep_core::{Lease, LeaseClaim, LeaseKey, LeaseTiming, Result};
+use leep_core::{Error, Lease, LeaseClaim, LeaseKey, LeaseTiming, Result};
 use sqlx::{AssertSqlSafe, PgPool, Row, SqlitePool};
 
+use sqlx::pool::PoolConnection;
+use sqlx::{Connection, PgConnection, Postgres, Transaction};
+
 use crate::sqlite::begin_deferred;
-use crate::transaction::begin;
 use crate::{pg_storage, storage};
+
+/// The longest a Postgres lease call may take once it has a connection,
+/// bounded here because a limit set in Postgres does not cover time the
+/// database never sees (a statement on its way, an answer on its way back).
+/// Far above the lease TTL: an answer that late is of no use, and a slow
+/// but answering database should not see its connections closed.
+pub(crate) const LEASE_CALL_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long a lease call waits for a connection of the lease pool, opening
+/// one included. The pool's connections are used for milliseconds at a time,
+/// so a longer wait means they are stuck, and a lease call that waits longer
+/// than the TTL is of no use.
+pub(crate) const LEASE_POOL_WAIT: Duration = Duration::from_secs(2);
+
+/// Run one lease call on a connection of `pool`, within
+/// [`LEASE_CALL_LIMIT`] once it has the connection. A call that runs out of
+/// time fails as the database's; nothing relies on it having done nothing,
+/// since a claim is judged by the store and a holder acts on its lease only
+/// through a ref's CAS, which checks nothing of the lease.
+async fn bounded<T, F>(pool: &PgPool, call: impl FnOnce(CallConn) -> F) -> Result<T>
+where
+    F: Future<Output = (CallConn, Result<T>)>,
+{
+    let conn = CallConn {
+        conn: Some(pool.acquire().await.map_err(pg_storage)?),
+        transaction: false,
+    };
+    match tokio::time::timeout(LEASE_CALL_LIMIT, call(conn)).await {
+        Ok((conn, r)) => {
+            if r.is_ok() {
+                conn.released();
+            }
+            r
+        }
+        Err(_) => {
+            metrics::counter!("leep_meta_lease_calls_cut_total").increment(1);
+            Err(Error::DatabaseUnavailable(format!(
+                "a lease call got no answer from the database within {}s",
+                LEASE_CALL_LIMIT.as_secs()
+            )))
+        }
+    }
+}
+
+/// A lease pool connection in use by one call. Dropped before the call
+/// finished (cut off by the limit, failed, or its caller gone), it goes back
+/// to the pool only if it answers a ping within [`LEASE_CALL_LIMIT`], and is
+/// closed otherwise: sqlx tests a connection on its way back to the pool
+/// with no time limit of its own, and the lease pool has two. One whose call
+/// began a transaction is closed: it may be inside one sqlx does not know
+/// of (`transaction.rs`).
+struct CallConn {
+    conn: Option<PoolConnection<Postgres>>,
+    transaction: bool,
+}
+
+impl CallConn {
+    fn conn(&mut self) -> &mut PgConnection {
+        self.conn.as_mut().expect("taken only when it ends")
+    }
+
+    /// The call finished: the pool gets the connection back as usual.
+    fn released(mut self) {
+        drop(self.conn.take());
+    }
+}
+
+impl Drop for CallConn {
+    fn drop(&mut self) {
+        let Some(mut conn) = self.conn.take() else {
+            return;
+        };
+        let rt = match tokio::runtime::Handle::try_current() {
+            Ok(rt) if !self.transaction => rt,
+            _ => {
+                conn.close_on_drop();
+                return;
+            }
+        };
+        rt.spawn(async move {
+            // A ping first reads whatever answers the cut call still owes.
+            let answered = tokio::time::timeout(LEASE_CALL_LIMIT, conn.ping()).await;
+            if !matches!(answered, Ok(Ok(()))) {
+                conn.close_on_drop();
+            }
+        });
+    }
+}
+
+/// A transaction on a lease call's connection. [`crate::transaction::begin`]
+/// is not needed here: a call dropped from here on closes its connection,
+/// which ends whatever transaction it had.
+#[allow(clippy::disallowed_methods)]
+async fn begin_on(c: &mut CallConn) -> sqlx::Result<Transaction<'_, Postgres>> {
+    c.transaction = true;
+    Transaction::begin(c.conn(), None).await
+}
 
 fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
@@ -89,6 +189,14 @@ pub(crate) async fn pg_get(
     key: &LeaseKey,
     timing: LeaseTiming,
 ) -> Result<Option<Lease>> {
+    bounded(pool, |mut c| async move {
+        let r = get_on(&mut c, key, timing).await;
+        (c, r)
+    })
+    .await
+}
+
+async fn get_on(c: &mut CallConn, key: &LeaseKey, timing: LeaseTiming) -> Result<Option<Lease>> {
     let row = sqlx::query(AssertSqlSafe(format!(
         "SELECT {COLUMNS}, {PG_NOW} AS now FROM leases \
          WHERE scope = $1 AND repo_id = $2 AND name = $3 AND shard = $4"
@@ -97,7 +205,7 @@ pub(crate) async fn pg_get(
     .bind(key.repo_id)
     .bind(&key.name)
     .bind(key.shard)
-    .fetch_optional(pool)
+    .fetch_optional(c.conn())
     .await
     .map_err(pg_storage)?;
     Ok(row.map(|r| lease(key, &r, r.get("now"), timing)))
@@ -113,8 +221,20 @@ pub(crate) async fn pg_acquire(
     claim: &LeaseClaim<'_>,
     timing: LeaseTiming,
 ) -> Result<Lease> {
+    bounded(pool, |mut c| async move {
+        let r = acquire_on(&mut c, claim, timing).await;
+        (c, r)
+    })
+    .await
+}
+
+async fn acquire_on(
+    c: &mut CallConn,
+    claim: &LeaseClaim<'_>,
+    timing: LeaseTiming,
+) -> Result<Lease> {
     let key = claim.key;
-    let mut tx = begin(pool).await.map_err(pg_storage)?;
+    let mut tx = begin_on(c).await.map_err(pg_storage)?;
     // The data-modifying CTE runs whatever the outer query reads. The row is
     // locked from here to the commit, whether or not the claim updated it,
     // so the read below sees the version the claim judged.
@@ -169,6 +289,19 @@ pub(crate) async fn pg_renew(
     if held.is_empty() {
         return Ok(Vec::new());
     }
+    bounded(pool, |mut c| async move {
+        let r = renew_on(&mut c, holder, held, timing).await;
+        (c, r)
+    })
+    .await
+}
+
+async fn renew_on(
+    c: &mut CallConn,
+    holder: &str,
+    held: &[(LeaseKey, u64)],
+    timing: LeaseTiming,
+) -> Result<Vec<Option<Duration>>> {
     let scopes: Vec<&str> = held.iter().map(|(k, _)| k.scope.as_str()).collect();
     let repos: Vec<i64> = held.iter().map(|(k, _)| k.repo_id).collect();
     let names: Vec<&str> = held.iter().map(|(k, _)| k.name.as_str()).collect();
@@ -192,7 +325,7 @@ pub(crate) async fn pg_renew(
     .bind(&shards)
     .bind(&epochs)
     .bind(ms(timing.ttl))
-    .fetch_all(pool)
+    .fetch_all(c.conn())
     .await
     .map_err(pg_storage)?;
     let mut out = vec![None; held.len()];
@@ -216,6 +349,14 @@ pub(crate) async fn pg_release(
     holder: &str,
     e: u64,
 ) -> Result<bool> {
+    bounded(pool, |mut c| async move {
+        let r = release_on(&mut c, key, holder, e).await;
+        (c, r)
+    })
+    .await
+}
+
+async fn release_on(c: &mut CallConn, key: &LeaseKey, holder: &str, e: u64) -> Result<bool> {
     let done = sqlx::query(
         "UPDATE leases SET renewed_at = 0, expires_at = 0 \
          WHERE scope = $1 AND repo_id = $2 AND name = $3 AND shard = $4 \
@@ -227,7 +368,7 @@ pub(crate) async fn pg_release(
     .bind(key.shard)
     .bind(holder)
     .bind(epoch(e))
-    .execute(pool)
+    .execute(c.conn())
     .await
     .map_err(pg_storage)?;
     Ok(done.rows_affected() == 1)

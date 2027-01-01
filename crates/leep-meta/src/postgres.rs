@@ -450,8 +450,6 @@ impl PostgresMetaStore {
         if mode == SchemaMode::RequireCurrent {
             migrate::require_current(&report)?;
         }
-        // Never bounded: a renewal that waits on a busy database should be
-        // late, not cancelled, and the lease TTL already bounds it.
         let opts = PgConnectOptions::from_str(url).map_err(storage)?;
         let own_plans = sets_plan_mode(&opts);
         // Bounded like the data pool: the leader's statements were on it
@@ -479,6 +477,9 @@ impl PostgresMetaStore {
             )
             .connect_lazy_with(opts.clone())
         });
+        // No `statement_timeout`: each lease call is bounded by the client
+        // instead (`leases::LEASE_CALL_LIMIT`), which also covers a statement
+        // that never reached Postgres, and closes the connection.
         let lease_pool = Self::options(
             schema,
             LEASE_POOL_SIZE,
@@ -487,6 +488,7 @@ impl PostgresMetaStore {
             TOUCH_LEASES,
             own_plans,
         )
+        .acquire_timeout(crate::leases::LEASE_POOL_WAIT)
         .connect_lazy_with(opts);
         let mut store = Self::with_pool(pool, lease_pool, migrations);
         store.land_pool = land_pool;
@@ -597,6 +599,9 @@ impl PostgresMetaStore {
     /// statement on it, 1-2 ms a table, and the floor's connections would
     /// otherwise each pay that inside a request (ADR 0084).
     ///
+    /// Every connection also asks for the session limits of
+    /// [`crate::session_limits`], and is used without those it is refused.
+    ///
     /// Statements are planned for their own parameters unless the URL picks
     /// a `plan_cache_mode` itself (`own_plans`). After five runs of a
     /// prepared statement Postgres may keep one generic plan. It cannot use
@@ -641,6 +646,7 @@ impl PostgresMetaStore {
                             .execute(&mut *conn)
                             .await?;
                     }
+                    crate::session_limits::apply(conn, crate::session_limits::SETTINGS).await;
                     if min > 0 {
                         // Fails before the first migration; the connection
                         // is fine either way.
@@ -658,6 +664,12 @@ impl PostgresMetaStore {
         // A migration may rewrite a large table, and waits for another
         // server's; the data pool's statement bound is not meant for it.
         sqlx::query("SET LOCAL statement_timeout = 0")
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        // Nor the idle limit: a migration step may compute between its
+        // statements.
+        sqlx::query(crate::session_limits::NO_IDLE_LIMIT)
             .execute(&mut *tx)
             .await
             .map_err(storage)?;

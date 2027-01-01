@@ -33,20 +33,32 @@ pub(crate) const REF: &str = "main";
 /// An advertised address no forward reaches.
 const UNREACHABLE: &str = "unreachable";
 
-/// Holds every call while paused, as a stopped process makes none.
+/// Holds every call while paused, as a stopped process makes none, and
+/// lease calls alone while `leases_paused`, as a database that answers
+/// nothing on the lease connections.
 struct Pausable {
     inner: Arc<dyn MetaStore>,
     paused: watch::Sender<bool>,
+    leases_paused: watch::Sender<bool>,
+}
+
+async fn wait_unset(flag: &watch::Sender<bool>) {
+    let mut rx = flag.subscribe();
+    while *rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 impl Pausable {
     async fn gate(&self) {
-        let mut rx = self.paused.subscribe();
-        while *rx.borrow_and_update() {
-            if rx.changed().await.is_err() {
-                return;
-            }
-        }
+        wait_unset(&self.paused).await;
+    }
+
+    async fn lease_gate(&self) {
+        wait_unset(&self.leases_paused).await;
+        self.gate().await;
     }
 }
 
@@ -150,11 +162,11 @@ impl MetaStore for Pausable {
         self.inner.supports_leases()
     }
     async fn lease(&self, key: &LeaseKey, timing: LeaseTiming) -> Result<Option<Lease>> {
-        self.gate().await;
+        self.lease_gate().await;
         self.inner.lease(key, timing).await
     }
     async fn acquire_lease(&self, claim: &LeaseClaim<'_>, timing: LeaseTiming) -> Result<Lease> {
-        self.gate().await;
+        self.lease_gate().await;
         self.inner.acquire_lease(claim, timing).await
     }
     async fn renew_leases(
@@ -163,11 +175,11 @@ impl MetaStore for Pausable {
         held: &[(LeaseKey, u64)],
         timing: LeaseTiming,
     ) -> Result<Vec<Option<Duration>>> {
-        self.gate().await;
+        self.lease_gate().await;
         self.inner.renew_leases(holder, held, timing).await
     }
     async fn release_lease(&self, key: &LeaseKey, holder: &str, epoch: u64) -> Result<bool> {
-        self.gate().await;
+        self.lease_gate().await;
         self.inner.release_lease(key, holder, epoch).await
     }
 
@@ -219,6 +231,11 @@ impl Node {
 
     pub(crate) fn set_paused(&self, paused: bool) {
         self.pause.paused.send_replace(paused);
+    }
+
+    /// Hold this server's lease calls, and no other.
+    pub(crate) fn set_leases_paused(&self, paused: bool) {
+        self.pause.leases_paused.send_replace(paused);
     }
 }
 
@@ -332,6 +349,7 @@ pub(crate) fn bounded_node(
     let pause = Arc::new(Pausable {
         inner: w.meta.clone(),
         paused: watch::channel(false).0,
+        leases_paused: watch::channel(false).0,
     });
     // Faults outside the pause, so a paused server stops even mid-delay.
     let meta: Arc<dyn MetaStore> = Arc::new(FaultyMetaStore::new(pause.clone(), plan.clone()));
@@ -1181,4 +1199,95 @@ async fn a_hung_leader_gives_its_lease_up_after_busy_release() {
     assert!(!lease_now(&w).await.is_live());
     // The swap itself still decides: it comes back and lands.
     assert_eq!(hung.await.unwrap(), "here");
+}
+
+/// A forward that gets no answer.
+struct Silent;
+
+#[async_trait]
+impl LandForward<Result<LandResponse>> for Silent {
+    async fn forward(&self, _: &Lease) -> Forwarded<Result<LandResponse>> {
+        std::future::pending().await
+    }
+
+    fn after_unanswered(&self, answer: Result<LandResponse>) -> Result<LandResponse> {
+        answer
+    }
+}
+
+/// A land whose lease calls get no answer is answered at `forward_wait`
+/// as the database's, not as a forward that failed: it was never sent.
+#[tokio::test(start_paused = true)]
+async fn a_land_whose_lease_calls_get_no_answer_ends_at_the_deadline() {
+    let seed = 5;
+    let w = world(seed);
+    seed_main(seed, &w).await;
+    let wait = Duration::from_secs(3);
+    let n = node(&w, &w.plan, 0, "node-0".into(), |c| c.forward_wait = wait);
+    let head = w.meta.get_ref(REF).await.unwrap();
+    let cs = commit_file(seed, &w.clean, head, "x", "x\n", "x").await;
+    n.set_leases_paused(true);
+    let started = Instant::now();
+    let r = n
+        .repo
+        .land_coordinated(cs, REF, None, true, None, false, &Silent)
+        .await;
+    let took = started.elapsed();
+    assert!(
+        matches!(r, Err(Error::DatabaseUnavailable(_))),
+        "{:?}",
+        r.err()
+    );
+    assert!(
+        took >= wait && took < wait + Duration::from_secs(1),
+        "{took:?}"
+    );
+    assert_eq!(w.meta.get_ref(REF).await.unwrap(), head, "nothing landed");
+    n.set_leases_paused(false);
+}
+
+/// A forward that gets no answer is cut off at `forward_wait`, as one that
+/// failed: it may still land, so the answer says to retry.
+#[tokio::test(start_paused = true)]
+async fn a_forward_with_no_answer_ends_at_the_deadline() {
+    let seed = 6;
+    let w = world(seed);
+    seed_main(seed, &w).await;
+    let wait = Duration::from_secs(3);
+    let nodes: Vec<_> = (0..2)
+        .map(|i| {
+            node(&w, &w.plan, i, format!("node-{i}"), |c| {
+                c.forward_wait = wait
+            })
+        })
+        .collect();
+    // The first server takes the lease with a land of its own.
+    let head = w.meta.get_ref(REF).await.unwrap();
+    let first = commit_file(seed, &w.clean, head, "x", "x\n", "x").await;
+    assert!(matches!(
+        nodes[0]
+            .repo
+            .land_coordinated(first, REF, None, true, None, false, &NoForward)
+            .await
+            .unwrap(),
+        Coordinated::Landed(LandResponse::Landed { .. })
+    ));
+    let head = w.meta.get_ref(REF).await.unwrap();
+    let other = commit_file(seed, &w.clean, head, "y", "y\n", "y").await;
+    let started = Instant::now();
+    let r = nodes[1]
+        .repo
+        .land_coordinated(other, REF, None, true, None, false, &Silent)
+        .await;
+    let took = started.elapsed();
+    match r {
+        Err(Error::Conflict(m)) => {
+            assert!(m.contains(leep_core::api::FORWARD_FAILED_MARKER), "{m}")
+        }
+        r => panic!("not a failed forward: {:?}", r.err()),
+    }
+    assert!(
+        took >= wait && took < wait + Duration::from_secs(1),
+        "{took:?}"
+    );
 }

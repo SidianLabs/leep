@@ -2550,7 +2550,7 @@ fn an_unreachable_postgres_is_told_apart() {
         Error::Storage(_)
     ));
     for c in [
-        "08000", "08001", "08006", "53300", "57P01", "57P02", "57P03",
+        "08000", "08001", "08006", "25P03", "53300", "57P01", "57P02", "57P03",
     ] {
         assert!(unreachable_state(c), "{c}");
     }
@@ -2622,4 +2622,68 @@ async fn postgres_a_terminated_connection_is_unavailable_and_passes() {
         "{what}"
     );
     assert_eq!(s.get_ref("main").await.unwrap(), Some(id));
+}
+
+/// Every pool's connections carry the session limits (ADR 0160).
+#[tokio::test]
+async fn postgres_connections_carry_the_session_limits() {
+    let Some((s, _schema)) = pg_store("session_limits").await else {
+        return;
+    };
+    for pool in [&s.pool, &s.lease_pool] {
+        let idle: String = sqlx::query_scalar("SHOW idle_in_transaction_session_timeout")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(idle, crate::session_limits::IDLE_IN_TRANSACTION);
+    }
+}
+
+/// A lease call with no answer within its limit fails as the database's
+/// 503 and closes its connection, and the next call is served at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_a_lease_call_past_its_limit_is_cut_off() {
+    use leep_core::{LeaseClaim, LeaseKey, LeaseTiming};
+    use sqlx::Connection;
+    use std::time::{Duration, Instant};
+    let Some((s, schema)) = pg_store("lease_limit").await else {
+        return;
+    };
+    let timing = LeaseTiming {
+        ttl: Duration::from_secs(60),
+        stale_after: Duration::from_secs(60),
+    };
+    let key = LeaseKey::land("main");
+    let claim = LeaseClaim {
+        key: &key,
+        holder: "a",
+        address: "x",
+        protocol: 1,
+        meta: "",
+    };
+    let epoch = s.acquire_lease(&claim, timing).await.unwrap().epoch;
+    // Another session holds the lease's row, so the renewal waits for it.
+    let mut other = sqlx::PgConnection::connect(&schema.url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{}\"; BEGIN; SELECT 1 FROM leases FOR UPDATE",
+        schema.name
+    )))
+    .execute(&mut other)
+    .await
+    .unwrap();
+    let held = [(key.clone(), epoch)];
+    let started = Instant::now();
+    let e = s.renew_leases("a", &held, timing).await.unwrap_err();
+    let took = started.elapsed();
+    assert!(matches!(e, Error::DatabaseUnavailable(_)), "{e:?}");
+    let limit = crate::leases::LEASE_CALL_LIMIT;
+    assert!(
+        took >= limit && took < limit + Duration::from_secs(2),
+        "{took:?}"
+    );
+    sqlx::raw_sql("ROLLBACK").execute(&mut other).await.unwrap();
+    let started = Instant::now();
+    let left = s.renew_leases("a", &held, timing).await.unwrap();
+    assert!(left[0].is_some());
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

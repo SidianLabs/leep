@@ -1230,7 +1230,12 @@ impl PgSource {
     /// `REPEATABLE READ` takes its snapshot at the first statement, and every
     /// later read sees exactly that state.
     async fn begin(pool: &PgPool) -> Result<Self> {
-        let tx = begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        let mut tx = begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await
+            .map_err(storage)?;
+        // A backup writes each batch out before it reads the next.
+        sqlx::query(crate::session_limits::NO_IDLE_LIMIT)
+            .execute(&mut *tx)
             .await
             .map_err(storage)?;
         let mut s = PgSource(tx);
@@ -1409,7 +1414,13 @@ async fn raise_sequence(
 
 impl PgSink {
     async fn begin(pool: &PgPool) -> Result<Self> {
-        Ok(PgSink(begin(pool).await.map_err(storage)?))
+        let mut tx = begin(pool).await.map_err(storage)?;
+        // A restore reads each batch from the backup before it writes it.
+        sqlx::query(crate::session_limits::NO_IDLE_LIMIT)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        Ok(PgSink(tx))
     }
 }
 

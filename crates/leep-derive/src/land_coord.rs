@@ -59,8 +59,10 @@ pub struct CoordinatorConfig {
     /// [`MAX_BATCH_LIFETIME`]: crate::land::MAX_BATCH_LIFETIME
     /// [`MAX_MOVE_TIME`]: crate::land::MAX_MOVE_TIME
     pub busy_release: Duration,
-    /// How long one land keeps trying to reach the server holding its
-    /// ref's lease before it is answered 409.
+    /// How long one land may spend finding the server that coordinates its
+    /// ref and handing itself there, lease calls and forwards included,
+    /// before it is answered: 409 `forward_failed` if it was forwarded, or
+    /// the database's 503 if its lease calls never settled where it goes.
     pub forward_wait: Duration,
 }
 
@@ -756,7 +758,13 @@ impl Repo {
                 || Err(Error::Other("handed back unexpectedly; retry".into())),
             )?));
         };
-        let started = Instant::now();
+        // One deadline for finding where the land goes and handing it there:
+        // lease calls and forwards still running at it are cut off, not only
+        // judged after they return. A land batched here is not: it has
+        // bounds of its own, and cutting it would leave its outcome unknown.
+        let deadline = tokio::time::Instant::now() + coord.config().forward_wait;
+        // Whether a forward was tried, for the error at the deadline.
+        let mut forwarded = false;
         // An earlier forward may be landing: a refusal of a later try, here
         // or by a holder, speaks for that try alone (ADR 0060).
         let mut unanswered = false;
@@ -765,7 +773,10 @@ impl Repo {
             r => r.map(Coordinated::Landed),
         };
         loop {
-            match coord.route(target_ref).await {
+            let Ok(route) = tokio::time::timeout_at(deadline, coord.route(target_ref)).await else {
+                break;
+            };
+            match route {
                 // Only the holder takes a forwarded land; the sender routes
                 // it again and may take the lease itself.
                 Route::Uncoordinated if from_peer => return Ok(Coordinated::NotLeader),
@@ -794,9 +805,13 @@ impl Repo {
                     if from_peer {
                         return Ok(Coordinated::NotLeader);
                     }
+                    forwarded = true;
                     let outcome = tokio::select! {
                         o = forward.forward(&lease) => Some(o),
                         () = coord.lease_changed(target_ref, &lease) => None,
+                        // Cut off, it may still land: the answer below
+                        // says to retry, not that nothing was done.
+                        () = tokio::time::sleep_until(deadline) => break,
                     };
                     let sent_before = unanswered;
                     // Cut off by a lease change, it may have arrived too.
@@ -830,6 +845,7 @@ impl Repo {
                             tokio::select! {
                                 _ = tokio::time::sleep(coord.config().renew) => {}
                                 () = coord.lease_changed(target_ref, &lease) => {}
+                                () = tokio::time::sleep_until(deadline) => {}
                             }
                             ""
                         }
@@ -842,12 +858,23 @@ impl Repo {
                     coord.forget(target_ref);
                 }
             }
-            if started.elapsed() >= coord.config().forward_wait {
-                metrics::counter!("leep_land_forward_gave_up_total").increment(1);
-                return Err(Error::Conflict(format!(
-                    "{what} {target_ref:?} {FORWARD_FAILED_MARKER}; retry"
-                )));
+            if tokio::time::Instant::now() >= deadline {
+                break;
             }
         }
+        metrics::counter!("leep_land_forward_gave_up_total").increment(1);
+        if forwarded {
+            return Err(Error::Conflict(format!(
+                "{what} {target_ref:?} {FORWARD_FAILED_MARKER}; retry"
+            )));
+        }
+        // Nothing was sent anywhere: the lease calls that decide where the
+        // land goes failed or got no answer in time, and nothing of it was
+        // done.
+        Err(Error::DatabaseUnavailable(format!(
+            "{what} {target_ref:?}: could not settle which server coordinates \
+             that ref within {}s; its lease calls failed or got no answer",
+            coord.config().forward_wait.as_secs()
+        )))
     }
 }

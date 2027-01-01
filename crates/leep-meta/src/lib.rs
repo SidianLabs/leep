@@ -29,6 +29,7 @@ pub mod pg_test;
 mod pool_floor;
 mod postgres;
 mod review_requests;
+mod session_limits;
 pub mod snapshot;
 pub mod space;
 mod sqlite;
@@ -260,10 +261,15 @@ fn unreachable(e: &sqlx::Error) -> bool {
 }
 
 /// SQLSTATEs of a database that is not there for now: a connection
-/// exception (class 08), too many connections (53300), and a server shutting
-/// down, crashed or starting up (57P01, 57P02, 57P03).
+/// exception (class 08), too many connections (53300), a server shutting
+/// down, crashed or starting up (57P01, 57P02, 57P03), and a session ended
+/// for waiting too long inside a transaction (25P03,
+/// [`session_limits::IDLE_IN_TRANSACTION`]). That last rolled the
+/// transaction back, but it is answered to the statement sent after the
+/// wait, as a connection lost at that point would be, and is answered the
+/// same way: look before repeating the call.
 fn unreachable_state(code: &str) -> bool {
-    code.starts_with("08") || matches!(code, "53300" | "57P01" | "57P02" | "57P03")
+    code.starts_with("08") || matches!(code, "25P03" | "53300" | "57P01" | "57P02" | "57P03")
 }
 
 fn to_id(bytes: &[u8]) -> Result<leep_core::ChangesetId> {

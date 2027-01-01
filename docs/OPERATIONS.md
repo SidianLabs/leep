@@ -3257,13 +3257,46 @@ worker to each tick of the thread.
   server therefore sets `statement_timeout` on its data connections to
   `--meta-statement-timeout` (default `--request-timeout` plus 5 s; `0` turns
   it off), so Postgres cancels such a statement within that bound. The margin
-  lets the request's own timeout fire first. Lease connections (renewals must
-  not be cancelled under load) and migrations are not bounded, and the
+  lets the request's own timeout fire first. Lease connections and
+  migrations get no `statement_timeout` (lease calls have a client-side
+  limit instead; see "Database session limits" below), and the
   command-line tools (`gc`, `backup`, `repair`, ...) set no bound. The server
   also uses the data pool for background index warming, whose statements are
   batches of milliseconds to seconds. A statement that hits the bound fails
   with `canceling statement due to statement timeout` in the ERROR log; if a
   legitimate one does, raise the flag rather than turning it off.
+- **Database session limits** (ADR 0160). Every Postgres connection of
+  the server and its tools also asks for these, whatever its pool:
+
+  | Setting | Value | What it bounds |
+  |---|---|---|
+  | `idle_in_transaction_session_timeout` | 30 s | An open transaction waiting for its client's next statement. Postgres then ends the session and rolls the transaction back. |
+  | `tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count` | 10 s, 5 s, 3 | How long Postgres takes to notice a client that is gone while the session is idle: about 25 s. |
+  | `tcp_user_timeout` | 30 s | Data Postgres sent and the client never acknowledged (Postgres 12 and later, Linux). |
+  | `client_connection_check_interval` | 5 s | A statement running for a client that is gone (Postgres 14 and later). |
+
+  They are asked for in one round trip after connecting. If that is
+  refused, each is set on its own, and the server logs one WARN for the
+  first it cannot set (`the database refused <setting>`) and goes on
+  without it; the rest at DEBUG. A pooler that refuses `SET` of one of
+  them, or an older Postgres, therefore costs that limit, not the
+  connection. Migrations and the transactions of `backup` and `restore`
+  turn the idle limit off for themselves. A session ended by the idle
+  limit logs `terminating connection due to idle-in-transaction timeout`
+  in the Postgres log; the request that was using it is answered 503
+  `unavailable`, like a lost connection, and a client retrying a land with
+  its land id finds what was done. Leep's own transactions send their
+  statements back to back, so outside of a lost client this should never
+  appear; if it does, report it.
+
+  Lease calls (land coordination and the other leases) have a limit on
+  the server's side too: 5 s each once it has a connection, after at most
+  2 s waiting for one of the lease pool's two. A call past it fails and
+  counts in `leep_meta_lease_calls_cut_total`; its connection goes back to
+  the pool if it answers a ping within 5 s, and is closed otherwise. A coordinated land spends at most `forward_wait`
+  (30 s) finding its ref's coordinating server and handing itself there:
+  past it, a land that was forwarded is answered 409 `forward_failed` and
+  one whose lease calls never settled where it goes 503 `unavailable`.
 - **Plans.** The server sets `plan_cache_mode = force_custom_plan` on every
   connection it opens. Left alone, Postgres may keep one generic plan for a
   statement after five runs, and a plan made while a table was small reads
