@@ -629,15 +629,18 @@ fn approve_below(
         }
         match r.client.add_review(&e.id, review) {
             Ok(_) => out.approved.push(e.id),
-            Err(err) if err.answer_lost() && approved_by(r, e.id, me) => out.approved.push(e.id),
+            Err(err) if err.unsure().is_some() && approved_by(r, e.id, me) => {
+                out.approved.push(e.id)
+            }
             Err(err) => out.failed.push((e.id, err.message().to_string())),
         }
     }
     out
 }
 
-/// Whether `id` holds an approval by `me`, read once: after an approval's
-/// answer was lost, whether the server recorded it.
+/// Whether `id` holds an approval by `me`, read once: after an approval
+/// that may have been stored (its answer lost, or a server error), whether
+/// the server recorded it.
 fn approved_by(r: &Remote, id: ChangesetId, me: &str) -> bool {
     r.client.reviews(&id).is_ok_and(|x| approves(&x, me))
 }

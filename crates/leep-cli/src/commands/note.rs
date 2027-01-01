@@ -17,7 +17,7 @@ use leep_core::{outln, ChangesetId};
 
 use super::session::word;
 use super::{print_json, Remote};
-use crate::error::{CliError, ErrorKind, Result};
+use crate::error::{CliError, ErrorKind, Result, Unsure};
 use crate::fmt::{short, utc_time};
 
 /// `leep note add`'s usage: one anchor, a title, the rest optional.
@@ -309,16 +309,19 @@ fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
     Ok(0)
 }
 
-/// A note whose answer was lost may have been written: writing it again
-/// makes a second one.
+/// A note whose write may have been carried out ([`CliError::unsure`]):
+/// writing it again makes a second one.
 fn lost_note_hint(e: CliError) -> CliError {
-    if !e.answer_lost() {
-        return e;
-    }
-    e.with_hint(
-        "the note may have been written before its answer was lost: `leep note list --mine` \
-         shows your notes. Writing it again makes a second one",
-    )
+    let said = match e.unsure() {
+        None => return e,
+        Some(Unsure::Lost) => "the note may have been written before its answer was lost",
+        Some(Unsure::ServerError) => {
+            "the server reported an error, and the note may or may not have been written"
+        }
+    };
+    e.with_hint(format!(
+        "{said}: `leep note list --mine` shows your notes. Writing it again makes a second one"
+    ))
 }
 
 /// A path the server found nowhere: if it is in this working copy and

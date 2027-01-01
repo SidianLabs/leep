@@ -340,6 +340,43 @@ fn a_note_newer_than_the_base_is_not_stale() {
     );
 }
 
+/// A 500, or a 503 without `Leep-Refused`, may follow a note written, and
+/// says so; a 503 with the header did nothing, and says nothing of it.
+#[test]
+fn a_server_error_on_a_note_says_it_may_have_been_written() {
+    for (code, header, unsure) in [
+        (500, None, true),
+        (503, None, true),
+        (503, Some("admission"), false),
+    ] {
+        let mock = Mock::start();
+        {
+            let mut d = mock.data.lock().unwrap();
+            d.feature_headers = true;
+            d.refuse_notes = Some(code);
+            d.refused_header = header;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_leep"))
+            .current_dir(dir.path())
+            .env("LEEP_SERVER", &mock.url)
+            .env_remove("LEEP_TOKEN")
+            .args(["note", "add", "--changeset", &"a".repeat(64), "-t", "x"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{code} {header:?}: {err}");
+        assert_eq!(
+            err.contains(
+                "the server reported an error, and the note may or may not have been written"
+            ),
+            unsure,
+            "{code} {header:?}: {err}"
+        );
+        assert!(!err.contains("answer was lost"), "{code} {header:?}: {err}");
+    }
+}
+
 /// A mistake in `note add` shows a usage line with the anchor choices and
 /// the title as the only other thing needed: `--at` and the rest are
 /// optional and say so.

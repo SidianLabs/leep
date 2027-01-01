@@ -1026,6 +1026,15 @@ its newest commit lands on any ref but a review ref (`review/...`); a land
 there keeps it live, its head following the landed copy. The next commit
 with the same key starts an ended session again. `leep session end` also forgets the key
 it kept in the working copy, so the next commit starts a new session.
+`leep session start` keeps a key it makes before it asks the server, so
+when the answer is lost the same command again goes on with that session
+instead of starting a second one. A start that was never sent, or that
+the server refused before doing anything (a 4xx, or a 503 with
+`Leep-Refused`), takes the key back out; after a 500, or a 503 without
+that header, the session may have been written, so the key stays and
+the hint says so. `leep session end`
+with a kept key that names no session on the server forgets the key and
+exits 4.
 
 | Command | Effect |
 |---|---|

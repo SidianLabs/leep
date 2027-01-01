@@ -401,6 +401,19 @@ pub struct Data {
     pub fail_review_status: bool,
     /// `GET /v1/sessions?session=KEY`: the base of each session key.
     pub session_bases: HashMap<String, ChangesetId>,
+    /// `POST /v1/sessions`: the key of each session start or update, in
+    /// order.
+    pub declared: Vec<String>,
+    /// Keep this many more session starts but answer them 500, like a
+    /// server that lost its database's answer to the commit.
+    pub lose_session_answers: usize,
+    /// Refuse session starts with this status, keeping nothing.
+    pub refuse_sessions: Option<u16>,
+    /// Refuse note writes with this status, keeping nothing.
+    pub refuse_notes: Option<u16>,
+    /// The `Leep-Refused` value those two refusals carry, if any: the
+    /// server's word that nothing was done.
+    pub refused_header: Option<&'static str>,
     /// Answer `GET /v1/file/{id}` 500.
     pub fail_file_reads: bool,
 }
@@ -849,7 +862,7 @@ impl Mock {
             .route("/v1/resolve/{*rev}", get(resolve))
             .route("/v1/resolve-prefix/{prefix}", get(resolve_prefix))
             .route("/v1/merge-base", get(merge_base))
-            .route("/v1/sessions", get(sessions))
+            .route("/v1/sessions", get(sessions).post(declare_session))
             .route("/v1/notices", get(notices_now))
             .route("/v1/files/{id}", get(files))
             .route("/v1/file/{id}", get(file))
@@ -1672,33 +1685,79 @@ async fn sessions(
     let sessions = d
         .session_bases
         .get(&key)
-        .map(|base| leep_core::api::SessionEntry {
-            id: 1,
-            principal: "tester".into(),
-            session: key.clone(),
-            agent_model: None,
-            untrusted: Default::default(),
-            task_key: None,
-            target_ref: Some("main".into()),
-            base: Some(*base),
-            head: None,
-            origin: "cli".into(),
-            state: "active".into(),
-            stale: false,
-            created: 0,
-            last_seen: 0,
-            expires: None,
-            ended: None,
-            landed_as: None,
-            scope: vec![],
-            claims: vec![],
-            touched: vec![],
-        })
+        .map(|base| session_entry(&key, *base))
         .into_iter()
         .collect();
     Ok(Json(leep_core::api::SessionsResponse {
         sessions,
         next: None,
+        notices: vec![],
+    }))
+}
+
+/// The one session of `key` the mock keeps, from `base`.
+fn session_entry(key: &str, base: ChangesetId) -> leep_core::api::SessionEntry {
+    leep_core::api::SessionEntry {
+        id: 1,
+        principal: "tester".into(),
+        session: key.into(),
+        agent_model: None,
+        untrusted: Default::default(),
+        task_key: None,
+        target_ref: Some("main".into()),
+        base: Some(base),
+        head: None,
+        origin: "cli".into(),
+        state: "active".into(),
+        stale: false,
+        created: 0,
+        last_seen: 0,
+        expires: None,
+        ended: None,
+        landed_as: None,
+        scope: vec![],
+        claims: vec![],
+        touched: vec![],
+    }
+}
+
+/// An error answer of `code` for a refused write, with
+/// [`Data::refused_header`] as `Leep-Refused` when set.
+fn refusal(d: &Data, code: u16) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut resp = err(StatusCode::from_u16(code).unwrap(), "refused").into_response();
+    if let Some(why) = d.refused_header {
+        resp.headers_mut()
+            .insert(REFUSED_HEADER, axum::http::HeaderValue::from_static(why));
+    }
+    resp
+}
+
+/// `POST /v1/sessions`: keeps the key's session, as the server does keyed
+/// by (principal, key), unless [`Data::refuse_sessions`] refuses it.
+async fn declare_session(
+    State(s): State<Shared>,
+    Json(req): Json<leep_core::api::DeclareSessionRequest>,
+) -> Result<Json<leep_core::api::DeclareSessionResponse>, axum::response::Response> {
+    use axum::response::IntoResponse;
+    let mut d = s.lock().unwrap();
+    d.declared.push(req.session.clone());
+    if let Some(code) = d.refuse_sessions {
+        return Err(refusal(&d, code));
+    }
+    let kept = d.session_bases.get(&req.session).copied();
+    let base = req
+        .base
+        .or(kept)
+        .unwrap_or_else(|| ChangesetId(Hash::of_blob(b"no base")));
+    d.session_bases.insert(req.session.clone(), base);
+    if d.lose_session_answers > 0 {
+        d.lose_session_answers -= 1;
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "killed").into_response());
+    }
+    Ok(Json(leep_core::api::DeclareSessionResponse {
+        session: session_entry(&req.session, base),
+        created: kept.is_none(),
         notices: vec![],
     }))
 }
@@ -2976,14 +3035,21 @@ fn note_entry(id: u64, req: &AddNoteRequest) -> NoteEntry {
 }
 
 /// Like the real server, takes only a full id as a changeset anchor.
-async fn add_note(State(s): State<Shared>, Json(req): Json<AddNoteRequest>) -> Resp<NoteEntry> {
+async fn add_note(
+    State(s): State<Shared>,
+    Json(req): Json<AddNoteRequest>,
+) -> Result<Json<NoteEntry>, axum::response::Response> {
+    use axum::response::IntoResponse;
     if req.anchor.kind == "changeset"
         && !(req.anchor.value.len() == 64 && req.anchor.value.parse::<ChangesetId>().is_ok())
     {
         let msg = format!("revision {:?}", req.anchor.value);
-        return Err(err(StatusCode::NOT_FOUND, &msg));
+        return Err(err(StatusCode::NOT_FOUND, &msg).into_response());
     }
     let mut d = s.lock().unwrap();
+    if let Some(code) = d.refuse_notes {
+        return Err(refusal(&d, code));
+    }
     d.notes.push(req.clone());
     Ok(Json(note_entry(d.notes.len() as u64, &req)))
 }

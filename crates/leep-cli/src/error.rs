@@ -201,6 +201,17 @@ const FILES_FULL_HINT: &str = "the disk is full. A command that downloads files 
      --all`, or set LEEP_CACHE_DIR to a cache on another disk; then run the same command \
      again, which keeps what it already downloaded unless the cache was emptied";
 
+/// Why a failed write may or may not have been carried out
+/// ([`CliError::unsure`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsure {
+    /// The answer was lost or cut, or came from something in front of the
+    /// server.
+    Lost,
+    /// leep-server answered that it failed (a 5xx without `Leep-Refused`).
+    ServerError,
+}
+
 /// What a failed request says about whether the server got it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Delivery {
@@ -543,19 +554,27 @@ impl CliError {
         self.delivery
     }
 
-    /// Whether a request reached the server and its answer was lost or cut
-    /// off: the server may have carried it out. A 502 or 504 is a gateway
-    /// that lost the server's answer or stopped waiting for it, so the
-    /// write may have been done; a 503 is not, as the server refuses before
-    /// it acts.
-    pub fn answer_lost(&self) -> bool {
-        if matches!(self.http_status(), Some(502 | 504)) {
-            return true;
+    /// Why a failed write may have been carried out, or `None` where it
+    /// certainly was not: a request never sent, a 429 or a refusal before
+    /// any work (`Leep-Refused`), leep-server's own answer below 500, or an
+    /// error that is not a request's. A 5xx of leep-server's may follow
+    /// work done (its database's answer to a COMMIT lost, say), and an
+    /// answer from something in front of it (a gateway's 502 or 504) may
+    /// follow a write the server did.
+    pub fn unsure(&self) -> Option<Unsure> {
+        if self.http_status() == Some(429) || self.refused().is_some() {
+            return None;
         }
         match self.delivery {
-            Delivery::Unreadable | Delivery::Lost => true,
-            Delivery::Unknown => matches!(self.kind, ErrorKind::Unreachable | ErrorKind::Timeout),
-            _ => false,
+            Delivery::NotSent => None,
+            Delivery::Leep => {
+                (self.http_status().unwrap_or(0) >= 500).then_some(Unsure::ServerError)
+            }
+            Delivery::Unreadable | Delivery::Lost | Delivery::Foreign => Some(Unsure::Lost),
+            // No answer came, or the error is not a request's: only a lost
+            // connection or a timeout may follow a write that went out.
+            Delivery::Unknown => matches!(self.kind, ErrorKind::Unreachable | ErrorKind::Timeout)
+                .then_some(Unsure::Lost),
         }
     }
 
@@ -830,17 +849,51 @@ impl From<serde_json::Error> for CliError {
 mod tests {
     use super::*;
 
-    /// A gateway's 502 or 504 may follow a write the server did; its 503
-    /// comes before the server acts.
+    /// A 5xx, or an answer lost or from something in front, may follow a
+    /// write that was done; a refusal before any work, a 4xx of the
+    /// server's or a request never sent did nothing.
     #[test]
-    fn a_gateway_that_lost_the_answer_counts_as_a_lost_answer() {
-        for d in [Delivery::Foreign, Delivery::Leep] {
-            let e = |s| CliError::server("x").with_http_status(s).with_delivery(d);
-            assert!(e(502).answer_lost(), "{d:?}");
-            assert!(e(504).answer_lost(), "{d:?}");
-            assert!(!e(503).answer_lost(), "{d:?}");
-            assert!(!e(500).answer_lost(), "{d:?}");
+    fn a_server_error_may_follow_work_done_and_a_refusal_does_not() {
+        let leep = |s| {
+            CliError::server("x")
+                .with_http_status(s)
+                .with_delivery(Delivery::Leep)
+        };
+        for s in [500, 502, 503, 504] {
+            assert_eq!(leep(s).unsure(), Some(Unsure::ServerError), "{s}");
         }
+        let refused = |s| {
+            let mut e = leep(s);
+            e.origin_mut().refused = Some("admission".into());
+            e
+        };
+        assert_eq!(refused(503).unsure(), None);
+        assert_eq!(refused(429).unsure(), None);
+        assert_eq!(leep(429).unsure(), None);
+        assert_eq!(leep(403).unsure(), None);
+        let gateway = |s| {
+            CliError::server("x")
+                .with_http_status(s)
+                .with_delivery(Delivery::Foreign)
+        };
+        assert_eq!(gateway(502).unsure(), Some(Unsure::Lost));
+        assert_eq!(gateway(504).unsure(), Some(Unsure::Lost));
+        for d in [Delivery::Unreadable, Delivery::Lost] {
+            assert_eq!(
+                CliError::server("x").with_delivery(d).unsure(),
+                Some(Unsure::Lost)
+            );
+        }
+        let unknown = |kind| CliError::new(kind, "x").with_delivery(Delivery::Unknown);
+        assert_eq!(unknown(ErrorKind::Unreachable).unsure(), Some(Unsure::Lost));
+        assert_eq!(unknown(ErrorKind::Timeout).unsure(), Some(Unsure::Lost));
+        assert_eq!(unknown(ErrorKind::User).unsure(), None);
+        assert_eq!(
+            CliError::server("x")
+                .with_delivery(Delivery::NotSent)
+                .unsure(),
+            None
+        );
     }
 
     /// An exit 5 error after a kept copy names both the copy and the

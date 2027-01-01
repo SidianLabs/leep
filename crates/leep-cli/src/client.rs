@@ -5062,7 +5062,7 @@ mod tests {
         assert!(e.to_string().contains("was cut off after 11 bytes"), "{e}");
         let hint = e.hint().unwrap();
         assert!(hint.contains("may or may not have taken effect"), "{hint}");
-        assert!(e.answer_lost());
+        assert!(e.unsure().is_some());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
@@ -5102,7 +5102,7 @@ mod tests {
         assert!(e.to_string().contains("was cut off after 11 bytes"), "{e}");
         let hint = e.hint().unwrap();
         assert!(hint.contains("may or may not have taken effect"), "{hint}");
-        assert!(e.answer_lost());
+        assert!(e.unsure().is_some());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
@@ -5121,7 +5121,7 @@ mod tests {
         assert!(!msg.contains("check the URL"), "{msg}");
         let hint = e.hint().unwrap();
         assert!(hint.contains("may or may not have taken effect"), "{hint}");
-        assert!(e.answer_lost());
+        assert!(e.unsure().is_some());
         assert_eq!(seen.load(Ordering::SeqCst), 1, "a note is not sent again");
         let (url, seen) = stub(&[""]);
         let c = Client::new(&url);
@@ -5174,7 +5174,7 @@ mod tests {
         assert!(msg.contains("stopped answering"), "{msg}");
         assert!(e.hint().unwrap().contains("not sent"), "{e:?}");
         assert!(!e.hint().unwrap().contains("check the URL"), "{e:?}");
-        assert!(!e.answer_lost());
+        assert_eq!(e.unsure(), None);
         let fresh = Client::new(&url);
         let e = fresh
             .json::<serde_json::Value>(fresh.http.get(fresh.url("/v1/refs/main")))
