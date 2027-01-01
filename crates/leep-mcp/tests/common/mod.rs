@@ -65,6 +65,20 @@ pub fn call(server: &Server, name: &str, args: Value) -> Value {
     v["result"].clone()
 }
 
+/// Every content item's text, joined by blank lines: the answer as a
+/// model reads it.
 pub fn text(result: &Value) -> String {
+    result["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The first content item's text alone, byte for byte: a file's text from
+/// `leep_read_file`.
+pub fn first(result: &Value) -> String {
     result["content"][0]["text"].as_str().unwrap().to_string()
 }

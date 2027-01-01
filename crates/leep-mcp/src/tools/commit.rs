@@ -1547,6 +1547,23 @@ impl Server {
         )
     }
 
+    /// How many files `landed` changes from its first parent (`parent`, or
+    /// read when `None`); `None` when that cannot be read.
+    fn changed_files(&self, landed: ChangesetId, parent: Option<ChangesetId>) -> Option<usize> {
+        let parent = match parent {
+            Some(p) => p,
+            None => *self
+                .client
+                .get_changeset(&landed)
+                .ok()?
+                .changeset
+                .parents
+                .first()?,
+        };
+        let diff = self.client.diff(Some(&parent), &landed, None).ok()?;
+        Some(diff.entries.len())
+    }
+
     /// [`land_and_report`](Self::land_and_report), with the answer to the
     /// land if a submit already sent it.
     #[allow(clippy::too_many_arguments)]
@@ -1584,7 +1601,27 @@ impl Server {
                     "files_changed": files_changed,
                 });
                 if landed_cs == created {
-                    return Ok(ToolOutput::json(v));
+                    // A file sent as the head has it changes nothing: the
+                    // count is what the landed changeset changes.
+                    let parent = match (rebased, made) {
+                        (false, Some(m)) => m.parents.first().copied(),
+                        _ => None,
+                    };
+                    let changed = self.changed_files(landed, parent);
+                    if let Some(n) = changed {
+                        v["files_changed"] = json!(n);
+                    }
+                    if changed != Some(0) {
+                        return Ok(ToolOutput::json(v));
+                    }
+                    v["nothing_changed"] = json!(true);
+                    let mut out = ToolOutput::json(v);
+                    out.text = format!(
+                        "LANDED, BUT NOTHING CHANGED: every file this call sent was as \
+                         {target_ref} already had it, so {landed} changes no file.\n{}",
+                        out.text
+                    );
+                    return Ok(out);
                 }
                 // The request landed before, from another call or process.
                 let r = request_id.unwrap_or_default();
@@ -2507,6 +2544,7 @@ impl Stop<'_> {
             structured: Some(v),
             is_error: false,
             items: Vec::new(),
+            meta: None,
         }
     }
 }

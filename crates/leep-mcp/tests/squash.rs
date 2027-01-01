@@ -140,10 +140,37 @@ fn a_review_ref_lands_as_one_changeset_with_its_tree() {
         cs.message
     );
     assert!(diff_is_empty(&s, *commits.last().unwrap(), landed));
-    // Landed: the same call has nothing to land.
-    let again = data(&squash(&s, json!({})));
-    assert_eq!(again["status"], "nothing_to_land", "{again}");
+    // Landed: the same call again says that its squash landed.
+    let again = squash(&s, json!({}));
+    let t = text(&again);
+    assert!(t.starts_with("ALREADY LANDED"), "{t}");
+    let again = data(&again);
+    assert_eq!(again["status"], "already_landed", "{again}");
+    assert_eq!(again["landed_as"], landed.to_string(), "{again}");
     assert_eq!(head(&r, "main"), landed);
+}
+
+/// main has the review ref's files from a land of its own, not from a
+/// squash of this request: there is nothing to land, and that is all the
+/// answer says.
+#[test]
+fn files_main_got_another_way_are_nothing_to_land() {
+    let (s, r) = start();
+    let (base, _) = branch(&s);
+    let other = land(
+        &s,
+        "main",
+        Some(base),
+        "the same files, landed apart",
+        json!([
+            { "path": "a.txt", "content": "one\ntwo\nthree\nfour\nfive\n" },
+            { "path": "c.txt", "content": "sea\n" } ]),
+    );
+    let v = data(&squash(&s, json!({})));
+    assert_eq!(v["status"], "nothing_to_land", "{v}");
+    assert_eq!(v["reason"], "has_files", "{v}");
+    assert_eq!(v["landed_as"], other.to_string(), "{v}");
+    assert_eq!(head(&r, "main"), other);
 }
 
 /// The target moved since the review ref left it: the server rebases the
@@ -843,30 +870,66 @@ fn exact_says_when_the_target_moved_during_the_call() {
 #[test]
 fn a_lost_answer_is_finished_by_the_same_call() {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-    let r = repo();
-    let armed = Arc::new(AtomicBool::new(false));
-    let seen = Arc::new(AtomicUsize::new(0));
-    let (arm, count) = (armed.clone(), seen.clone());
-    // The first land runs and its answer is lost; every resend fails.
-    let s = behind(&r, move |req| {
-        if req.uri().path() != "/v1/land" || !arm.load(Ordering::SeqCst) {
-            return Way::Pass(req);
+    // With and without request_id, on main as the review ref left it and
+    // on a main that moved, so that the server rebased the squash; and a
+    // repeat with another request_id, which is not the same call.
+    for (rid, moved, again) in [
+        (None, false, None),
+        (Some("q-1"), false, Some("q-1")),
+        (None, true, None),
+        (Some("q-1"), true, Some("q-1")),
+        (Some("q-1"), false, Some("q-2")),
+    ] {
+        let r = repo();
+        let armed = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let (arm, count) = (armed.clone(), seen.clone());
+        // The first land runs and its answer is lost; every resend fails.
+        let s = behind(&r, move |req| {
+            if req.uri().path() != "/v1/land" || !arm.load(Ordering::SeqCst) {
+                return Way::Pass(req);
+            }
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Way::Lose(req),
+                _ => Way::Fail,
+            }
+        });
+        let (base, _) = branch(&s);
+        if moved {
+            land(
+                &s,
+                "main",
+                Some(base),
+                "b: edit",
+                json!([{ "path": "b.txt", "content": "bee two\n" }]),
+            );
         }
-        match count.fetch_add(1, Ordering::SeqCst) {
-            0 => Way::Lose(req),
-            _ => Way::Fail,
+        let with = |rid: Option<&str>| match rid {
+            Some(q) => json!({ "request_id": q }),
+            None => json!({}),
+        };
+        armed.store(true, Ordering::SeqCst);
+        let out = squash(&s, with(rid));
+        let t = text(&out);
+        assert_eq!(out["isError"], true, "{t}");
+        assert!(t.contains("Repeat this same leep_land_squash call"), "{t}");
+        assert!(!t.contains("leep_commit_and_land"), "{t}");
+        armed.store(false, Ordering::SeqCst);
+        let landed = head(&r, "main");
+        let out = squash(&s, with(again));
+        let v = data(&out);
+        let case = format!("{rid:?} moved {moved} again {again:?}");
+        assert_eq!(v["landed_as"], landed.to_string(), "{case}: {v}");
+        if rid == again {
+            assert_eq!(v["status"], "already_landed", "{case}: {v}");
+            let t = text(&out);
+            assert!(t.starts_with("ALREADY LANDED"), "{case}: {t}");
+            assert!(t.contains(&landed.to_string()), "{case}: {t}");
+        } else {
+            assert_eq!(v["status"], "nothing_to_land", "{case}: {v}");
         }
-    });
-    branch(&s);
-    armed.store(true, Ordering::SeqCst);
-    let out = squash(&s, json!({}));
-    let t = text(&out);
-    assert_eq!(out["isError"], true, "{t}");
-    assert!(t.contains("Repeat this same leep_land_squash call"), "{t}");
-    assert!(!t.contains("leep_commit_and_land"), "{t}");
-    armed.store(false, Ordering::SeqCst);
-    let v = data(&squash(&s, json!({})));
-    assert_eq!(v["status"], "nothing_to_land", "{v}");
+        assert_eq!(head(&r, "main"), landed, "{case}");
+    }
 }
 
 /// The land got no answer, and the same call again is refused, at the

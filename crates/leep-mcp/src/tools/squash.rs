@@ -101,6 +101,9 @@ impl Server {
             exact: a.exact,
             against_old_base: false,
         };
+        let request = non_empty(a.request_id.as_deref())
+            .map(str::to_string)
+            .unwrap_or_else(|| squash_request(&tip, target));
         let plan = match squash_plan::plan_why(&r, &say, &want) {
             Ok(Plan::Squash(p)) => *p,
             Ok(Plan::Already { head, why }) => {
@@ -108,6 +111,30 @@ impl Server {
                     Already::InHistory => ("in_history", None),
                     Already::HasFiles(id) => ("has_files", id),
                 };
+                // The target got the files from this request's own squash: a
+                // repeat after an answer that was lost.
+                if let Some(id) =
+                    landed_as.filter(|id| self.squash_of_request(id, &request, &tip, target))
+                {
+                    let mut out = ToolOutput::json(json!({
+                        "status": "already_landed",
+                        "landed_as": id.to_string(),
+                        "ref": branch,
+                        "head": tip.to_string(),
+                        "target_ref": target,
+                        "target_head": head.to_string(),
+                        "request_id": request,
+                    }));
+                    out.text = format!(
+                        "ALREADY LANDED: {branch} at {} landed on {target} earlier as the squash \
+                         {id}, made by this request (request_id `{request}`), which an earlier \
+                         call sent. This call made and landed nothing more; {target} is at {}.\n{}",
+                        short(&tip),
+                        short(&head),
+                        out.text
+                    );
+                    return Ok(out);
+                }
                 return Ok(ToolOutput::json(json!({
                     "status": "nothing_to_land",
                     "reason": reason,
@@ -128,9 +155,6 @@ impl Server {
                 return plan_refused(why, &error, branch, tip, target, &also);
             }
         };
-        let request = non_empty(a.request_id.as_deref())
-            .map(str::to_string)
-            .unwrap_or_else(|| squash_request(&tip, target));
         // An earlier call of this request may have sent a land that was not
         // answered.
         let told = |e: CliError| match self.unanswered_request(target, &request) {
@@ -429,6 +453,23 @@ impl Server {
     }
 
     /// The `agent.*` metadata of a squash this server makes.
+    /// Whether `id` is a squash this request made: it records `request`,
+    /// or, for a call without `request_id`, the request that names `tip`.
+    /// A changeset that cannot be read counts as not.
+    fn squash_of_request(
+        &self,
+        id: &ChangesetId,
+        request: &str,
+        tip: &ChangesetId,
+        target: &str,
+    ) -> bool {
+        let Ok(info) = self.client.get_changeset(id) else {
+            return false;
+        };
+        let made = info.changeset.extra.get(EXTRA_AGENT_REQUEST_ID);
+        made.is_some_and(|m| m == request || *m == squash_request(tip, target))
+    }
+
     fn squash_extra(&self, request: &str) -> BTreeMap<String, String> {
         let mut extra = BTreeMap::new();
         for (k, v) in [

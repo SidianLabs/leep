@@ -634,3 +634,16 @@ defeats the check.
   first; after a restart each stops once more. The server's notices and
   `Leep-Notice-Stops: all` are unchanged, and a submit the server stopped
   is landed by the tool when all its stopping notices were forced past.
+
+### Notices in a content item of their own (2027-01-01)
+
+"Every tool result ends with the notices its answers carried" (above) is
+now meant by content items, not inside the answer's text: `leep-mcp`
+puts the notices, the line on notices deferred for later, and the word
+that the build is older than the server (ADR 0120) each in a content
+item after the answer's own text, error answers included. The first item
+of `leep_read_file` is then the file's text alone, byte for byte, and a
+client that writes it back lands the file unchanged; the notes on a cut
+file, a link and a binary file come in items after it, and `_meta`
+repeats them for programs. The structured `notices` list is unchanged.
+No stored format or `/v1` answer changes.

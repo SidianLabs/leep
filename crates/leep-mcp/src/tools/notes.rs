@@ -228,6 +228,7 @@ impl Server {
             structured: Some(v),
             is_error: false,
             items: Vec::new(),
+            meta: None,
         })
     }
 
@@ -290,6 +291,7 @@ impl Server {
             structured: Some(v),
             is_error: false,
             items: Vec::new(),
+            meta: None,
         })
     }
 }
