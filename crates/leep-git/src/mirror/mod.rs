@@ -1542,13 +1542,21 @@ impl<'a> Mirror<'a> {
                 } else if self.cfg.import {
                     self.import(i, l, g)
                 } else {
+                    let prefix = self.cfg.diverged_prefix.clone();
                     let r = &mut self.refs[i];
+                    let steps = match r.side_ref(&prefix) {
+                        Some(side) => format!(
+                            ". Either run the mirror with --import, which lands them, or {}",
+                            hand_push_steps(&r.spec.git, &side, g, false)
+                        ),
+                        None => String::new(),
+                    };
                     set_state(
                         r,
                         RefState::RemoteAhead,
                         format!(
                             "the remote has commits Leep lacks (up to {g}) and importing is off \
-                             (--import)"
+                             (--import){steps}"
                         ),
                     );
                     Ok(())
@@ -2053,7 +2061,16 @@ impl<'a> Mirror<'a> {
         if r.st.state != RefState::Diverged {
             r.st.divergences += 1;
         }
+        let push_only = !self.cfg.import;
+        let git_ref = r.spec.git.clone();
         let hint = match &side_name {
+            Some(n) if push_only => format!(
+                "; Leep's side is on {n}. Without --import the mirror lands nothing pushed to \
+                 git, so a merge pushed to {git_ref} stays unlanded and the ref diverges again. \
+                 Either run the mirror with --import and then merge {n} in git and push (the \
+                 mirror lands the merge), or {}",
+                hand_push_steps(&git_ref, n, g, true)
+            ),
             Some(n) => format!(
                 "; Leep's side is on {n}: merge it in git and push, and the mirror lands the merge"
             ),
@@ -2636,6 +2653,30 @@ fn mark_pending(r: &mut Tracked) {
     if r.st.pending_since.is_none() {
         r.st.pending_since = Some(status::now());
     }
+}
+
+/// The steps that work after someone pushed by hand to `git_ref` of a
+/// push-only ref (no `--import`): land that work in Leep, check that Leep's
+/// side (`side`, pushed by the mirror) holds it, and have an operator put
+/// Leep's side over the branch with a lease on the exact tip `g`. The mirror
+/// never does that push itself. `side_there`: the mirror has pushed Leep's
+/// side already (diverged), rather than after the land (remote ahead).
+fn hand_push_steps(git_ref: &str, side: &str, g: ObjectId, side_there: bool) -> String {
+    let short = side.strip_prefix("refs/heads/").unwrap_or(side);
+    let wait = if side_there {
+        format!("once the mirror has pushed the land to {side}")
+    } else {
+        format!("the mirror then reports diverged and pushes Leep's side to {side}")
+    };
+    format!(
+        "(1) land the work pushed to {git_ref} in Leep; (2) {wait}: check that it holds that \
+         work, with `git fetch origin` and then `git merge-tree --write-tree origin/{short} \
+         {g}`, which must print the same tree as `git rev-parse origin/{short}^{{tree}}`; (3) \
+         an operator overwrites the branch with `git push --force-with-lease={git_ref}:{g} \
+         origin origin/{short}:{git_ref}`. That drops everything on {git_ref} that is not in \
+         Leep; the lease refuses if {git_ref} moved from {g} meanwhile (look again then). The \
+         mirror never does this push itself"
+    )
 }
 
 /// Plain words for a push that did not go through, for a detail or a log
