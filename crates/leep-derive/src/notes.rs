@@ -16,7 +16,7 @@ use leep_core::coord::{
     NoteFilter, NoteKind, NoteState, NoteSweep, NoteTrust, SessionFilter, SessionState,
     AGENT_NOTE_TTL_SECS, HUMAN_NOTE_TTL_SECS, MAX_NOTES_PER_DAY, MAX_NOTES_PER_HOUR,
     MAX_OPEN_NOTES_PER_PRINCIPAL, MAX_PATH_BYTES, MAX_REPORTS_PER_HOUR, NOTES_PER_HOUR_MARKER,
-    REPORTS_PER_HOUR_MARKER, TOO_MANY_NOTES_MARKER,
+    NOTE_REPEAT_WINDOW_SECS, REPORTS_PER_HOUR_MARKER, TOO_MANY_NOTES_MARKER,
 };
 use leep_core::store::unix_now;
 use leep_core::{Error, Result, TreeEntry};
@@ -92,6 +92,45 @@ impl<'a> NoteActor<'a> {
     }
 }
 
+/// The caller's open note that `n` repeats, if any: the same kind, anchor,
+/// revision (`at_changeset`), lines, title and body, in the same session or
+/// with none for both, written in the last [`NOTE_REPEAT_WINDOW_SECS`].
+/// That is a write sent again after its answer was lost, and answering it
+/// with the first note keeps one note where one was meant. A note that
+/// supersedes another is never a repeat, nor is one whose first was closed
+/// or has expired.
+///
+/// Two such writes at the same moment both find none and make two notes:
+/// closing that would take a unique key that the notes table does not
+/// have, so the gap is left.
+async fn repeated(coord: &Arc<dyn CoordStore>, n: &NewNote, now: i64) -> Result<Option<Note>> {
+    if n.supersedes.is_some() {
+        return Ok(None);
+    }
+    // The window is at most an hour, so the principal's newest notes, as
+    // many as an hour allows, hold every note written in it.
+    let recent = coord
+        .list_notes(&NoteFilter {
+            principal: Some(n.principal.clone()),
+            states: vec![NoteState::Open],
+            limit: MAX_NOTES_PER_HOUR,
+            ..Default::default()
+        })
+        .await?;
+    Ok(recent.into_iter().find(|o| {
+        o.created >= now - NOTE_REPEAT_WINDOW_SECS
+            && o.expires.map_or(true, |e| e > now)
+            && o.kind == n.kind
+            && o.anchor_type == n.anchor_type
+            && o.anchor == n.anchor
+            && o.at_changeset == n.at_changeset
+            && o.lines == n.lines
+            && o.title == n.title
+            && o.body == n.body
+            && o.session_id == n.session_id
+    }))
+}
+
 /// Why a note was refused, for `leep_notes_refused_total`.
 fn refusal(e: &Error) -> Option<&'static str> {
     match e {
@@ -134,6 +173,8 @@ impl Repo {
             .add_note_inner(principal, trust, session_key, req)
             .await;
         match &r {
+            // A repeat wrote nothing: no event, and not counted again.
+            Ok(e) if e.repeat => {}
             Ok(e) => {
                 self.note_added_events(e, supersedes);
                 metrics::counter!("leep_notes_added_total", "trust" => e.trust.clone(), "kind" => e.kind.clone())
@@ -284,6 +325,12 @@ impl Repo {
             n.at_changeset = Some(id);
         }
         check_anchor(n.anchor_type, &n.anchor)?;
+        if let Some(first) = repeated(coord, &n, now).await? {
+            return Ok(NoteEntry {
+                repeat: true,
+                ..note_entry(first, now)
+            });
+        }
         let note = coord.add_note(&n).await?;
         // No `stale` on a write's answer: the note is fresh at `at` by
         // construction, and judging it at another ref here would only
@@ -1016,6 +1063,101 @@ mod tests {
         };
         let page = r.notes(&paged).await.unwrap();
         assert_eq!((ids(page.clone()), page.next), (vec![ce.id], Some(ce.id)));
+    }
+
+    /// A write that repeats the caller's open note of moments before is
+    /// answered with that note and counts against no limit; other words,
+    /// another revision, principal or session, a closed first, or one older
+    /// than the window make a new note (ADR 0098, section 13).
+    #[tokio::test]
+    async fn the_same_note_twice_is_kept_once() {
+        let r = repo();
+        let c0 = commit(&r, &[], &[("a.rs", "1\n"), ("b.rs", "2\n")], "main").await;
+        let add = |who: &'static str, key: Option<&'static str>, q: AddNoteRequest| {
+            let r = &r;
+            async move { r.add_note(who, NoteTrust::Agent, key, q).await.unwrap() }
+        };
+        let first = add("ada", None, req("a.rs", "t")).await;
+        assert!(!first.repeat);
+        // More than the hourly cap: a repeat writes nothing, so none counts.
+        for _ in 0..(MAX_NOTES_PER_HOUR + 5) {
+            let again = add("ada", None, req("a.rs", "t")).await;
+            assert!(again.repeat);
+            assert_eq!(again.id, first.id);
+        }
+        let mut body = req("a.rs", "t");
+        body.body = "more".into();
+        for (who, q) in [
+            ("ada", req("a.rs", "u")),
+            ("ada", body),
+            ("bob", req("a.rs", "t")),
+        ] {
+            let other = add(who, None, q).await;
+            assert!(!other.repeat);
+            assert_ne!(other.id, first.id);
+        }
+        // The same words about another revision are another note; about
+        // the same one, given by id, a repeat.
+        let c1 = commit(&r, &[c0], &[("a.rs", "3\n")], "other").await;
+        let mut at = req("a.rs", "t");
+        at.at = Some(c1.to_string());
+        let later = add("ada", None, at).await;
+        assert!(!later.repeat);
+        assert_ne!(later.id, first.id);
+        let mut at = req("a.rs", "t");
+        at.at = Some(c0.to_string());
+        let same = add("ada", None, at).await;
+        assert_eq!((same.repeat, same.id), (true, first.id));
+        // In a session it is another note; again in that session, a repeat.
+        let decl = DeclareSessionRequest {
+            session: "s-1".into(),
+            title: Some("work".into()),
+            ..Default::default()
+        };
+        r.declare_session("ada", decl).await.unwrap();
+        let in_session = add("ada", Some("s-1"), req("a.rs", "t")).await;
+        assert!(!in_session.repeat);
+        assert_ne!(in_session.id, first.id);
+        let again = add("ada", Some("s-1"), req("a.rs", "t")).await;
+        assert_eq!((again.repeat, again.id), (true, in_session.id));
+        // A closed first is not repeated.
+        let gone = add("ada", None, req("b.rs", "t")).await;
+        r.retract_note(gone.id, "ada").await.unwrap();
+        let after = add("ada", None, req("b.rs", "t")).await;
+        assert!(!after.repeat);
+        assert_ne!(after.id, gone.id);
+        // Nor is one older than the window.
+        let now = unix_now();
+        let old = r
+            .coord()
+            .unwrap()
+            .add_note(&NewNote {
+                kind: NoteKind::parse("finding").unwrap(),
+                anchor_type: AnchorType::Path,
+                anchor: "a.rs".into(),
+                at_changeset: None,
+                at_blob: None,
+                lines: None,
+                title: "old".into(),
+                body: String::new(),
+                principal: "ada".into(),
+                agent_model: None,
+                session_id: None,
+                trust: NoteTrust::Agent,
+                supersedes: None,
+                created: now - NOTE_REPEAT_WINDOW_SECS - 1,
+                expires: Some(now + 1000),
+                max_open: MAX_OPEN_NOTES_PER_PRINCIPAL,
+                max_per_hour: MAX_NOTES_PER_HOUR,
+                max_per_day: MAX_NOTES_PER_DAY,
+            })
+            .await
+            .unwrap();
+        let mut late = req("a.rs", "old");
+        late.kind = "finding".into();
+        let late = add("ada", None, late).await;
+        assert!(!late.repeat);
+        assert_ne!(late.id, old.id);
     }
 
     /// The caller's session gives the default revision and model, and is

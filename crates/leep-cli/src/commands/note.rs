@@ -293,8 +293,15 @@ fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
     if r.json {
         return print_json(&n).map(|_| 0);
     }
+    // A repeat of a note written moments before, most likely after its
+    // answer was lost (ADR 0098): the server answered with that one.
+    let done = if n.repeat {
+        "was already written moments ago"
+    } else {
+        "written"
+    };
     let mut line = format!(
-        "note {} written: {} on {}",
+        "note {} {done}: {} on {}",
         n.id,
         word(&n.kind),
         anchor_text(&n)
@@ -304,6 +311,9 @@ fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
     }
     if let Some(old) = a.supersedes {
         line.push_str(&format!(", superseding note {old}"));
+    }
+    if n.repeat {
+        line.push_str("; no second one was made");
     }
     outln!("{line}");
     Ok(0)
@@ -599,6 +609,7 @@ mod tests {
                 anchor: anchor.into(),
                 agent_model: Some("m\u{1b}[31m".into()),
             },
+            repeat: false,
         }
     }
 

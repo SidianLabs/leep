@@ -340,6 +340,43 @@ fn a_note_newer_than_the_base_is_not_stale() {
     );
 }
 
+/// A note the server answers as a repeat of one written moments before is
+/// told as that note, not as a second one.
+#[test]
+fn a_repeated_note_is_told_as_the_first() {
+    let mock = Mock::start();
+    mock.data.lock().unwrap().repeat_notes = true;
+    let dir = tempfile::tempdir().unwrap();
+    let id = "a".repeat(64);
+    let run = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_leep"))
+            .current_dir(dir.path())
+            .env("LEEP_SERVER", &mock.url)
+            .env_remove("LEEP_TOKEN")
+            .args(["note", "add", "--changeset", &id, "-t", "x"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let first = run();
+    assert!(first.starts_with("note 1 written"), "{first}");
+    let again = run();
+    assert!(
+        again.starts_with("note 1 was already written moments ago"),
+        "{again}"
+    );
+    assert!(
+        again.trim_end().ends_with("no second one was made"),
+        "{again}"
+    );
+    assert_eq!(mock.data.lock().unwrap().notes.len(), 1);
+}
+
 /// A mistake in `note add` shows a usage line with the anchor choices and
 /// the title as the only other thing needed: `--at` and the rest are
 /// optional and say so.

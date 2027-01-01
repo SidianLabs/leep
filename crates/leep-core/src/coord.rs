@@ -902,6 +902,14 @@ pub const MAX_NOTES_PER_HOUR: usize = 30;
 /// so what one principal keeps is bounded (open notes, plus closed ones for
 /// 30 days): one more is refused with [`NOTES_PER_DAY_MARKER`] (429).
 pub const MAX_NOTES_PER_DAY: usize = 100;
+/// How long after a note the same principal's identical note is taken as
+/// a repeat of it and answered with it (ADR 0098): long enough for a
+/// command run again after its answer was lost, short enough that the same
+/// words written again later, when they mean a second note, stay two. It is
+/// at most an hour, so the principal's newest [`MAX_NOTES_PER_HOUR`] notes
+/// hold every note of the window.
+pub const NOTE_REPEAT_WINDOW_SECS: i64 = 10 * 60;
+const _: () = assert!(NOTE_REPEAT_WINDOW_SECS <= 60 * 60);
 /// The window [`MAX_NOTES_PER_DAY`] counts in.
 pub const NOTE_DAY_WINDOW_SECS: i64 = 24 * 60 * 60;
 /// Stable text in the refusal of a principal past its daily note limit;
