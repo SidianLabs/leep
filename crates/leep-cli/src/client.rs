@@ -4865,7 +4865,9 @@ mod tests {
             1 + DROPPED_RESENDS as usize,
             "{e}"
         );
-        // Not past the caller's time limit.
+        // No new try after the caller's time limit. The first is sent
+        // however late it starts, and the pause after it is longer than
+        // the limit, so a slow machine sends the one try too.
         let (url, seen) = stub(&[CUT]);
         let c = Client::new(&url).until(std::time::Instant::now() + Duration::from_millis(50));
         c.json::<serde_json::Value>(c.http.get(c.url("/v1/refs/main")))
@@ -5110,12 +5112,13 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Indexing, "{e}");
         assert_eq!(heads.lock().unwrap().len(), 3);
         // A time limit the first wait and the pause after the cut (at
-        // least 200 ms) use up.
+        // least 200 ms) use up. A slow machine may use it up sooner, with
+        // fewer requests; a wait started afresh would make a 4th.
         let (url, heads) = recording_stub(answers());
         let c = Client::new(&url).with_index_retries(Duration::from_millis(250), u32::MAX);
         let e = c.log(&id, &LogQuery::default()).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Indexing, "{e}");
-        assert_eq!(heads.lock().unwrap().len(), 3);
+        assert!(heads.lock().unwrap().len() <= 3);
     }
 
     #[test]
