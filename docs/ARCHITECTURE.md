@@ -2823,7 +2823,11 @@ a second kind of mutable state beside refs, behind its own trait,
   columns, not a tier (second change). Text is immutable (an edit
   supersedes) and plain: no controls, separators or bidi controls,
   title 200 bytes, body 4 KiB; at most 200 open notes and 30 an hour per
-  principal, exact under a per-principal lock. Agent notes expire after
+  principal, exact under a per-principal lock. A write that repeats the
+  same principal's open note of the last 10 minutes (same words, trust,
+  anchor and session, and for a file the same text, whatever head it was
+  written at) is answered with that note, `"repeat": true`, and not
+  written again (section 13). Agent notes expire after
   90 days, human ones after 365; a report hides an agent note at once;
   `leep-server notes revoke` retracts a principal's notes. Title, body
   and anchor travel only under `untrusted`, fenced in MCP and escaped in

@@ -1349,12 +1349,13 @@ commit ids there, so do this before a mirror's first push, or expect its
 refs to report `diverged`.
 
 **Webhooks.** To skip the `--git-poll` delay, point a push webhook from
-GitHub or GitLab at `POST http://<mirror>/poke`, through a proxy that only
-forwards that path. The poke carries no data and needs no secret: at worst
-a forged one makes the mirror poll sooner. A poke also tries a ref in
-`error` or backing off, or waiting for a lock file, again at once, so after fixing a hook or branch
-protection, `curl -X POST http://<mirror>/poke` instead of waiting out
-`--max-backoff`; a refusal again counts no new failure.
+GitHub or GitLab at `POST http://<mirror>/poke`, through a proxy that
+only forwards that path. The poke carries no data and needs no secret:
+at worst a forged one makes the mirror poll sooner. A poke also tries a
+ref in `error` or backing off, or waiting for a lock file, again at
+once, so after fixing a hook or branch protection, `curl -X POST
+http://<mirror>/poke` instead of waiting out `--max-backoff`; a refusal
+again counts no new failure.
 
 **A server that is away at start.** The mirror's first request to the
 server agrees the commit style. It waits, and tries again, while the server
@@ -1374,25 +1375,26 @@ message and clears `waiting`: a refused token (401, 403), an unknown
 repository (404), a style that does not match, a 500.
 
 **What a push failure means.** A push the remote refuses (a hook, branch
-protection) is `the remote rejected the push` and is retried with backoff.
-A remote that could not lock the ref because a `.lock` file is left there
-is `the remote could not update`, counts no failure and is tried again
-every `--git-poll`, or at once on `POST /poke`; its log line is written
-once while it lasts. The same holds for a diverged branch and a land branch
-the mirror pushes or deletes. git's words for a lock depend on its version
-on the remote. The remote's `cannot lock ref '<ref>': Unable to create
-'...lock': File exists.` line marks a lock whenever git sends it (2.39 and
-2.56 do). Some versions (2.52, for one) send only the status `reference
-already exists`, which the mirror takes as a lock for a ref it read as
-existing; for a new ref the same words also mean another push created it
-first, so there it stays a refusal, retried with backoff. A ref that moved
-or appeared on the remote during the push is a race, and stays a refusal:
-git 2.39 gives it the same status as a lock (`failed to update ref`) and
-only the remote's line tells them apart; 2.52 and 2.56 say `incorrect old
-value provided` or `reference already exists`. After a push that failed
-without an answer, the mirror reads the remote ref: if it holds exactly the
-pushed commit the push is counted done, logged as `the answer was lost; the
-remote has it`; otherwise it is an `error` as before.
+protection) is `the remote rejected the push` and is retried with
+backoff. A remote that could not lock the ref because a `.lock` file is
+left there is `the remote could not update`, counts no failure and is
+tried again every `--git-poll`, or at once on `POST /poke`; its log line
+is written once while it lasts. The same holds for a diverged branch and
+a land branch the mirror pushes or deletes. git's words for a lock
+depend on its version on the remote. The remote's `cannot lock ref
+'<ref>': Unable to create '...lock': File exists.` line marks a lock
+whenever git sends it (2.39 and 2.56 do). Some versions (2.52, for one)
+send only the status `reference already exists`, which the mirror takes
+as a lock for a ref it read as existing; for a new ref the same words
+also mean another push created it first, so there it stays a refusal,
+retried with backoff. A ref that moved or appeared on the remote during
+the push is a race, and stays a refusal: git 2.39 gives it the same
+status as a lock (`failed to update ref`) and only the remote's line
+tells them apart; 2.52 and 2.56 say `incorrect old value provided` or
+`reference already exists`. After a push that failed without an answer,
+the mirror reads the remote ref: if it holds exactly the pushed commit
+the push is counted done, logged as `the answer was lost; the remote has
+it`; otherwise it is an `error` as before.
 
 ### Mirror states
 
@@ -1407,14 +1409,40 @@ when there is no status file.
 |---|---|---|
 | `in-sync` | The remote ref is the export of the Leep ref. | Nothing. |
 | `pending` | One side moved and the mirror is catching up, or retrying after the remote moved under a push. | Nothing, unless the lag keeps growing ([LeepMirrorLagging](RUNBOOKS.md#leepmirrorlagging)). |
-| `diverged` | Both sides have commits the other lacks. Leep's side is on `leep-diverged/<branch>`. With `--on-divergence merge` the detail says why the mirror did not merge: the conflicting paths, a file too costly for the server to merge (ADR 0122), a land policy refusal, or a remote tip Leep moved back from. On a git-primary ref the detail says why Leep's lands were not replayed: the conflicting paths, or the server's refusal. For a two-way prefix ref: a person's commits on the branch conflict with an agent's rewrite of the ref. | In git, merge `origin/leep-diverged/<branch>` into the branch and push. The mirror lands the merge and deletes the diverged branch. For a prefix ref, one side takes the other's changes: the person rebases and pushes, or the agent lands them and the person resets the branch. |
+| `diverged` | Both sides have commits the other lacks. Leep's side is on `leep-diverged/<branch>`. With `--on-divergence merge` the detail says why the mirror did not merge: the conflicting paths, a file too costly for the server to merge (ADR 0122), a land policy refusal, or a remote tip Leep moved back from. On a git-primary ref the detail says why Leep's lands were not replayed: the conflicting paths, or the server's refusal. For a two-way prefix ref: a person's commits on the branch conflict with an agent's rewrite of the ref. | With `--import`: in git, merge `origin/leep-diverged/<branch>` into the branch and push. The mirror lands the merge and deletes the diverged branch. Without `--import` a merge pushed in git is never landed: see "A hand push on a push-only ref" below. For a prefix ref, one side takes the other's changes: the person rebases and pushes, or the agent lands them and the person resets the branch. |
 | `rewound` | Leep moved the ref back (an undo). The remote keeps the newer commits. | Land a revert in Leep (the usual fix), or, for a scratch branch, allow it with `--allow-rewind`. A git-primary ref is `restored` instead. |
 | `restored` | A git-primary ref Leep moved back was moved forward again to the remote's tip. Clears on the next cycle. | Nothing. To move such a ref back, revert on the remote. |
-| `remote-ahead` | The remote has commits Leep lacks and `--import` is off. For a prefix ref without `--import`: someone pushed to its branch, before or after the Leep ref was deleted. | Enable `--import`, or remove the commits from the remote. For a prefix ref, land the work in Leep, then delete the branch, or turn on `--import` so such pushes are imported. |
+| `remote-ahead` | The remote has commits Leep lacks and `--import` is off. For a prefix ref without `--import`: someone pushed to its branch, before or after the Leep ref was deleted. | Enable `--import`, which lands them; or land the work in Leep and follow "A hand push on a push-only ref" below; or, if nobody wants them, remove the commits from the remote. For a prefix ref, land the work in Leep, then delete the branch, or turn on `--import` so such pushes are imported. |
 | `refused` | Leep's land policy refused a push from git (unsigned, unreviewed, OWNERS), or refused a git-primary replay (a ref under `--protect-ref`). The detail quotes the server. | Approve the changesets with `leep review`, or revert the push in git. For a protected git-primary ref, protect the branch on the remote and drop `--protect-ref` for it. Checked again every minute. |
 | `deleted-in-leep` | The Leep ref of a `--ref` is gone. The remote branch is left alone. (A prefix ref's branch is deleted instead.) | Delete the remote branch by hand if that is intended. |
 | `deleted-on-remote` | The branch of a two-way prefix ref was deleted on the remote while its work is landed on no mirrored `--ref`. The Leep ref is kept and the branch is not pushed again until the ref moves. (Had the work been landed, the Leep ref would have been deleted too.) | Land the work, after which the mirror deletes the ref, or delete the ref in Leep. |
 | `error` | The last attempt failed: server, remote, credentials, or the remote rejecting pushes. Retried with backoff; a remote that could not update the ref (a lock file) is tried again every `--git-poll`. `POST /poke` tries again at once. | Read the detail and the log ([LeepMirrorLagging](RUNBOOKS.md#leepmirrorlagging)). |
+
+**A hand push on a push-only ref.** Without `--import` the mirror lands
+nothing pushed to git, so after someone pushes to a mirrored branch by
+hand, merging in git does not help: the merge stays unlanded and the ref
+diverges again at the next land. Either run the mirror with `--import`, or
+put the remote back to Leep's side once the work is in Leep. The ref's
+detail gives these steps with the exact commit ids:
+
+1. Land the work that was pushed in Leep (a Leep user applies it and
+   lands it as any change). The ref then reports `diverged`, and the mirror
+   pushes Leep's side to `leep-diverged/<branch>`.
+2. Check that Leep's side holds that work: `git fetch origin`, then
+   `git merge-tree --write-tree origin/leep-diverged/<branch> <remote tip>`
+   must print the same tree as
+   `git rev-parse origin/leep-diverged/<branch>^{tree}`. A different tree
+   means something pushed is not in Leep yet (or the mirror has not pushed
+   the land yet).
+3. An operator overwrites the branch with Leep's side, with a lease on the
+   exact tip:
+   `git push --force-with-lease=refs/heads/<branch>:<remote tip> origin
+   origin/leep-diverged/<branch>:refs/heads/<branch>`. This drops
+   everything on the branch that is not in Leep. If someone pushed again
+   meanwhile, the lease refuses; look again from step 1. The mirror then
+   reports `in-sync` and deletes the diverged branch.
+
+The mirror never does that push itself.
 
 ### Mirror metrics
 

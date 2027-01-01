@@ -3917,3 +3917,163 @@ fn a_locked_diverged_branch_goes_at_the_next_git_poll_not_the_diverged_pause() {
         state(&m, "main")
     );
 }
+
+/// The commands a state's detail quotes, in order (between backticks).
+fn quoted_commands(detail: &str) -> Vec<Vec<String>> {
+    detail
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(|c| c.split_whitespace().map(String::from).collect())
+        .collect()
+}
+
+/// Follow a push-only mirror's steps after a hand push, word for word from
+/// its messages: land the person's work in Leep, check with the quoted
+/// merge-tree that Leep's side holds it (it does not before), and run the
+/// quoted force-with-lease push. The mirror is then in sync, the work is
+/// on the remote, and nothing is lost in Leep. `leep_moves`: an agent lands
+/// too, so the first state is diverged rather than remote-ahead.
+fn follow_the_hand_push_steps(leep_moves: bool) {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(
+        vec![],
+        "one",
+        vec![leep.file("a", "1\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", c1);
+    let mut m = mirror::Mirror::open(config(&f, false), &leep).unwrap();
+    assert!(m.run_once());
+    clone_human(&f);
+    write(&f.human, "hand.txt", "by hand\n");
+    commit(&f.human, "hand push");
+    git(&f.human, &["push", "-q", "origin", "main"]);
+    let tip = git(&f.human, &["rev-parse", "HEAD"]);
+    let mut head = c1;
+    if leep_moves {
+        head = leep.native(
+            vec![head],
+            "agent",
+            vec![leep.file("agent.txt", "agent\n", FileKind::Regular)],
+        );
+        leep.set_ref("main", head);
+    }
+    assert!(!m.run_once());
+    let (st, first) = state(&m, "main");
+    let want = if leep_moves {
+        RefState::Diverged
+    } else {
+        RefState::RemoteAhead
+    };
+    assert_eq!(st, want, "{first}");
+    // No longer the advice that loops without --import.
+    assert!(!first.contains(": merge it in git and push"), "{first}");
+    assert!(first.contains("--force-with-lease"), "{first}");
+    assert!(first.contains(&tip), "{first}");
+    assert!(first.contains("drops everything"), "{first}");
+    let cmds = quoted_commands(&first);
+    assert_eq!(cmds.len(), 4, "{first}");
+
+    // Before the work is in Leep the check says no (when there is a side
+    // to check against).
+    let run = |c: &[String]| {
+        let args: Vec<&str> = c[1..].iter().map(String::as_str).collect();
+        assert_eq!(c[0], "git");
+        git_output(&f.human, &args)
+    };
+    if leep_moves {
+        run(&cmds[0]);
+        let merged = run(&cmds[1]);
+        let mine = run(&cmds[2]);
+        assert_ne!(
+            String::from_utf8_lossy(&merged.stdout).lines().next(),
+            String::from_utf8_lossy(&mine.stdout).lines().next()
+        );
+    }
+
+    // (1) The person's work is landed in Leep.
+    head = leep.native(
+        vec![head],
+        "land the hand-pushed change",
+        vec![leep.file("hand.txt", "by hand\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", head);
+    assert!(!m.run_once());
+    let (st, detail) = state(&m, "main");
+    assert_eq!(st, RefState::Diverged, "{detail}");
+    let cmds = quoted_commands(&detail);
+    assert_eq!(cmds.len(), 4, "{detail}");
+
+    // (2) The quoted check, as written: Leep's side holds the work.
+    assert!(run(&cmds[0]).status.success());
+    let merged = run(&cmds[1]);
+    assert!(merged.status.success());
+    let mine = run(&cmds[2]);
+    assert_eq!(
+        String::from_utf8_lossy(&merged.stdout).lines().next(),
+        String::from_utf8_lossy(&mine.stdout).lines().next(),
+        "{detail}"
+    );
+
+    // (3) The quoted push, as written.
+    let push = run(&cmds[3]);
+    assert!(
+        push.status.success(),
+        "{}",
+        String::from_utf8_lossy(&push.stderr)
+    );
+    assert!(m.run_once(), "{:?}", state(&m, "main"));
+    assert_eq!(state(&m, "main").0, RefState::InSync);
+    assert_eq!(git(&f.remote, &["show", "main:hand.txt"]), "by hand");
+    assert_eq!(remote_head(&f, "refs/heads/leep-diverged/main"), None);
+    assert_eq!(leep.get_ref("main"), Some(head));
+    let msg = git(&f.remote, &["log", "-1", "--format=%B", "main"]);
+    assert!(msg.contains(&format!("Leep-Changeset: {head}")), "{msg}");
+}
+
+#[test]
+fn a_hand_push_on_a_push_only_remote_ahead_is_put_right_by_its_steps() {
+    follow_the_hand_push_steps(false);
+}
+
+#[test]
+fn a_hand_push_on_a_push_only_diverged_ref_is_put_right_by_its_steps() {
+    follow_the_hand_push_steps(true);
+}
+
+/// With --import the diverged words stay: merging in git is what works.
+#[test]
+fn with_import_the_diverged_advice_is_to_merge_in_git() {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(
+        vec![],
+        "one",
+        vec![leep.file("a", "1\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", c1);
+    let mut m = mirror::Mirror::open(config(&f, true), &leep).unwrap();
+    assert!(m.run_once());
+    clone_human(&f);
+    let agent = leep.native(
+        vec![c1],
+        "agent",
+        vec![leep.file("agent.txt", "agent\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", agent);
+    write(&f.human, "hand.txt", "by hand\n");
+    commit(&f.human, "hand push");
+    git(&f.human, &["push", "-q", "origin", "main"]);
+    assert!(!m.run_once());
+    let (st, detail) = state(&m, "main");
+    assert_eq!(st, RefState::Diverged);
+    assert!(
+        detail.ends_with(
+            "Leep's side is on refs/heads/leep-diverged/main: merge it in git and push, and \
+             the mirror lands the merge"
+        ),
+        "{detail}"
+    );
+    assert!(!detail.contains("--force-with-lease"), "{detail}");
+}
