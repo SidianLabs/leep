@@ -145,6 +145,11 @@ struct Report<'a> {
     /// restack, land resolution or bisect is open.
     #[serde(skip_serializing_if = "Option::is_none")]
     left_behind: Option<super::branch::LeftFor>,
+    /// Commits a move recorded as left behind and never checked against
+    /// the refs: one ended just after it moved, or one the server did not
+    /// answer. Asks nothing; `leep branch --left` checks them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    left_unchecked: Vec<leep_core::ChangesetId>,
     /// The server did not answer all of status's questions within
     /// [`status_within`], or answered one that it was too busy: what it
     /// would have added is left out.
@@ -650,6 +655,19 @@ fn left_behind_here(ctx: &Ctx, asking: &Asking) -> Option<super::branch::LeftFor
     found
 }
 
+/// The unsettled entries of the list of commits left behind, but the
+/// base itself.
+fn left_unchecked(ctx: &Ctx) -> Vec<leep_core::ChangesetId> {
+    let base = ctx.wc.state.base;
+    ctx.wc
+        .state
+        .left_behind
+        .iter()
+        .filter(|l| l.unsettled && Some(l.id) != base)
+        .map(|l| l.id)
+        .collect()
+}
+
 /// A scoped thread's result. Its panic goes on in this thread with the
 /// same payload; the panic hook printed its message where it happened.
 fn joined<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
@@ -1121,6 +1139,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             review_overlaps: overlaps.map(|o| o.notices),
             untracked_outside: outside,
             left_behind: left_here,
+            left_unchecked: left_unchecked(ctx),
             server_late: asking.late(),
         })?;
         return Ok(0);
@@ -1194,6 +1213,16 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     }
     if let Some(l) = &left_here {
         outln!("{}", l.line(target, !st.entries.is_empty()));
+    }
+    let unchecked = left_unchecked(ctx);
+    if !unchecked.is_empty() {
+        let ids: Vec<String> = unchecked.iter().map(|id| short(*id)).collect();
+        outln!(
+            "note: left behind by a move and not yet checked against the refs: {}; \
+             `leep branch --left` checks and lists {}",
+            ids.join(", "),
+            if ids.len() == 1 { "it" } else { "them" }
+        );
     }
     let overlap_notices = overlaps.map(|o| o.notices).unwrap_or_default();
     for line in super::session::notice_lines(&overlap_notices) {
