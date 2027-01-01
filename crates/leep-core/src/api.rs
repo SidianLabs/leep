@@ -600,11 +600,12 @@ pub const UNANSWERED_FORWARD: &str =
 /// The text of a request that failed because the server could not reach its
 /// metadata database or got no connection to it: `503` `unavailable`
 /// without [`REFUSED_HEADER`]. A write may have been done before the
-/// database stopped answering, so it says to look before repeating one.
+/// database stopped answering, so it says to look before repeating one; the
+/// answer is built without the request, so the text holds for a read too.
 pub const DATABASE_UNAVAILABLE: &str =
     "the server cannot reach its database right now; this is usually short, so try again in \
-     a few seconds. A write may have taken effect before the database stopped answering: \
-     look at what it would have changed before you repeat it";
+     a few seconds. If this request was changing something, the change may have been made \
+     before the database stopped answering: look before you repeat it";
 
 /// Stable end of the 400 for a page that would end at a path too long for a
 /// cursor; the server maps it to [`error_code::CURSOR_UNREPRESENTABLE`]. The

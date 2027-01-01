@@ -358,10 +358,15 @@ async fn lands_under_faults(seed: u64) -> (usize, usize) {
         .jitter(3)
         .rate(&[Op::CasRef], 150, Fault::FailAfter)
         .rate(&[Op::CasRef], 80, Fault::Fail)
+        .rate(&[Op::CasRef], 50, Fault::UnavailableAfter)
+        .rate(&[Op::CasRef], 30, Fault::Unavailable)
         .rate(&[Op::CasRef], 30, Fault::Stall(ten_min))
         .rate(Op::WRITES, 15, Fault::FailAfter)
         .rate(Op::WRITES, 15, Fault::Fail)
+        .rate(Op::WRITES, 8, Fault::UnavailableAfter)
+        .rate(Op::WRITES, 8, Fault::Unavailable)
         .rate(Op::META, 3, Fault::Fail)
+        .rate(Op::META, 2, Fault::Unavailable)
         .rate(Op::BLOB, 3, Fault::Fail)
         .rate(Op::META, 10, Fault::Delay(Duration::from_millis(5)));
     let servers: Vec<Repo> = (0..3).map(|_| w.server()).collect();
@@ -2470,7 +2475,10 @@ fn rescue_faults(plan: &FaultPlan) {
     plan.jitter(2)
         .rate(Op::WRITES, 60, Fault::FailAfter)
         .rate(Op::WRITES, 60, Fault::Fail)
+        .rate(Op::WRITES, 10, Fault::UnavailableAfter)
+        .rate(Op::WRITES, 10, Fault::Unavailable)
         .rate(Op::META, 40, Fault::Fail)
+        .rate(Op::META, 5, Fault::Unavailable)
         .rate(Op::BLOB, 20, Fault::Fail)
         .rate(Op::META, 20, Fault::Delay(Duration::from_millis(5)));
 }
@@ -2990,14 +2998,16 @@ async fn after_an_unknown_move_no_answer_says_that_nothing_moved() {
     use AfterUnknown::*;
     for after in [ReplayBudget, Conflict, BlobsDeleting, LeaseLost] {
         for rebase_onto in [false, true] {
-            after_an_unknown_move(after, rebase_onto).await;
+            for swap in [Fault::Fail, Fault::Unavailable] {
+                after_an_unknown_move(after, rebase_onto, swap).await;
+            }
         }
     }
 }
 
-async fn after_an_unknown_move(after: AfterUnknown, rebase_onto: bool) {
+async fn after_an_unknown_move(after: AfterUnknown, rebase_onto: bool, swap: Fault) {
     use crate::gc::{doom_value, time_value, Doom, BLOB_CONDEMNED, BLOB_DOOM};
-    let what = format!("{after:?}, rebase_onto {rebase_onto}");
+    let what = format!("{after:?}, rebase_onto {rebase_onto}, {swap:?}");
     let w = crate::land_coord_tests::world(6);
     let clean = &w.clean;
     let base = commit_file(6, clean, None, "base.txt", "base\n", "base").await;
@@ -3026,7 +3036,7 @@ async fn after_an_unknown_move(after: AfterUnknown, rebase_onto: bool) {
     };
     let (flushes, moves) = (w.plan.calls(Op::PutChangeset), w.plan.calls(Op::CasRef));
     for n in 1..=swaps {
-        w.plan.script(Op::CasRef, moves + n, Fault::Fail);
+        w.plan.script(Op::CasRef, moves + n, swap);
     }
     w.plan
         .script(Op::PutChangeset, flushes + swaps, Fault::Delay(hold));
@@ -3081,8 +3091,13 @@ async fn after_an_unknown_move(after: AfterUnknown, rebase_onto: bool) {
         AfterUnknown::LeaseLost => node.coord.halt(),
     }
     let answer = task.await.unwrap();
+    // The move's own error, of the kind the store gave.
     assert!(
-        matches!(&answer, Some(Err(e @ Error::Storage(_))) if is_injected(e)),
+        match (swap, &answer) {
+            (Fault::Fail, Some(Err(e @ Error::Storage(_)))) => is_injected(e),
+            (Fault::Unavailable, Some(Err(e @ Error::DatabaseUnavailable(_)))) => is_injected(e),
+            _ => false,
+        },
         "{what}: {answer:?}"
     );
     assert_eq!(w.plan.calls(Op::CasRef), moves + swaps, "{what}");
@@ -3093,7 +3108,13 @@ async fn after_an_unknown_move(after: AfterUnknown, rebase_onto: bool) {
 /// nothing moved, the one behind the first no more than the first.
 #[tokio::test(start_paused = true)]
 async fn every_land_of_a_batch_shares_its_unknown_move() {
-    for swap in [Fault::Fail, Fault::FailAfter] {
+    for swap in [
+        Fault::Fail,
+        Fault::FailAfter,
+        Fault::Unavailable,
+        Fault::UnavailableAfter,
+    ] {
+        let before_swap = matches!(swap, Fault::Fail | Fault::Unavailable);
         let w = World::new(6);
         let clean = &w.clean;
         let base = commit_file(6, clean, None, "base.txt", "base\n", "base").await;
@@ -3133,7 +3154,7 @@ async fn every_land_of_a_batch_shares_its_unknown_move() {
         }
         let stored = w.meta.list_changesets(None, 100).await.unwrap().len();
         assert_eq!(stored, before + 2, "{swap:?}: one batch holds both lands");
-        if swap == Fault::Fail {
+        if before_swap {
             let waited = wall_clock();
             while w.plan.calls(Op::PutChangeset) < second_flush {
                 waited("the second flush");
@@ -3145,8 +3166,9 @@ async fn every_land_of_a_batch_shares_its_unknown_move() {
         for task in tasks {
             let answer = task.await.unwrap();
             match (swap, &answer) {
-                (Fault::Fail, Err(e)) if is_injected(e) => {}
-                (Fault::FailAfter, Ok(LandResponse::Landed { .. })) => {}
+                (Fault::Fail, Err(e @ Error::Storage(_))) if is_injected(e) => {}
+                (Fault::Unavailable, Err(e @ Error::DatabaseUnavailable(_))) if is_injected(e) => {}
+                (Fault::FailAfter | Fault::UnavailableAfter, Ok(LandResponse::Landed { .. })) => {}
                 _ => panic!("{swap:?}: {answer:?}"),
             }
         }
