@@ -268,6 +268,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 wrote: None,
                 wrote_kinds: Default::default(),
                 kept_aside: plan.keep.iter().cloned().collect(),
+                resolved: Vec::new(),
             }));
             overlay::say_kept(ctx, &plan.keep, "merge", true);
             let stats = overlay::apply(ctx, &plan, None)?;

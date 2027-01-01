@@ -622,6 +622,25 @@ changes; status names them. An older leep ignores the field: a commit it
 makes to end such an operation takes those changes into the commit, as it
 takes every change on disk. The operation names them on stderr when it
 starts, so the user sees them either way.
+Both also gain the optional `resolved`: the paths `leep resolve` marked
+resolved while the operation is in progress, in the order marked; absent
+means none. A resolve run again on one of them, when no conflicted path
+matches, says it is already resolved (exit 6) instead of that no
+conflicted file matches. An older leep ignores the field, and one that
+rewrites `state.json` drops it; a resolve run again then gives the older
+answer.
+
+`leep undo` in a working copy keeps a new file, `.leep/undo.json`: a JSON
+array with one object per ref whose undo was sent and whose outcome was not
+printed yet (`name`, the ref; `undone`, the entry taken back; `newest`, the
+ref's newest log entry when it was sent; `from` and `to`, the ids of the
+swap, `null` for none; the optional `actor`, the caller's principal), at
+most 32, written before the swap is sent and removed once undo has printed
+what it did. The next undo of that ref reads it to tell a run again from
+an undo of the undo (docs/CLI.md, "Taking back a ref's moves"). A file
+that does not parse, or is over 64 KiB, is ignored. An older leep never
+reads it; `leep init` over an old copy moves it aside with the other
+records.
 
 `overlaying` gains the optional `clean_op` (ADR 0019, amendment of
 2026-12-28), written by a merge, cherry-pick or revert with nothing to stop
@@ -660,7 +679,7 @@ command reads or writes through them. Every repository path in
 no `.` or `..` part, no reserved name (`.leep`, `.git` in any spelling),
 and on Windows no `\`, `:` or device name. That covers the keys of `files`
 and `sides`, `conflicts`, `unresolved`, the `added`, `wrote`,
-`wrote_kinds` and `kept_aside` of a merge or pick, `overlaying` (with the
+`wrote_kinds`, `kept_aside` and `resolved` of a merge or pick, `overlaying` (with the
 `wrote` and `wrote_kinds` of its `clean_op`), and a restack's
 `stop_paths`, `stop_kinds`, `took_ignored` and `aborting.discarded`. The
 same goes for `prefixes` in `config.json`, where `""` is the root, and for

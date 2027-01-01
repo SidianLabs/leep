@@ -88,6 +88,8 @@ const ENTRIES: &[(&str, Fate)] = &[
     ("clock", Fate::Moves),
     ("abort-progress", Fate::Lost("an abort in progress")),
     ("bisect.json", Fate::Lost("a bisect")),
+    // What an undo cut off had sent: it speaks of the old copy's server.
+    (crate::commands::reflog::UNDO_FILE, Fate::Moves),
     (crate::notices::FILE, Fate::Moves),
     (crate::folder_session::FILE, Fate::Moves),
     // The link to a workspace's origin, and an origin's list of its

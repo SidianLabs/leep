@@ -1610,7 +1610,11 @@ concurrent move is a 409. Undoing a land on a protected ref is therefore
 refused; the CLI points at `leep revert`. Before the swap the CLI checks
 whose moves it takes back and refuses someone else's without `--force`
 (ADR 0018, amendment). It never touches the working copy. Undoing a delete recreates the ref, undoing a
-create deletes it, and the redo of an undo is another undo. The log is
+create deletes it, and the redo of an undo is another undo. In a working
+copy the CLI records each undo in `.leep/undo.json` before the swap and
+drops the record once it has printed the outcome, so a run again after one
+cut off finds its own undo as the ref's newest entry and says it is done
+(exit 6) rather than redoing. The log is
 unbounded; every entry's targets are roots of the changeset sweep (ADR
 0059), so what the log names is never deleted.
 

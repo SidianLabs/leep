@@ -260,6 +260,11 @@ pub struct MergeState {
     /// older leep ignores the field and would commit them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_aside: Vec<String>,
+    /// Paths `leep resolve` settled in this merge, so that a resolve run
+    /// again says so instead of that no conflicted file matches. An older
+    /// leep ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved: Vec<String>,
 }
 
 /// A cherry-pick or revert that stopped on conflicts. The next `leep commit`
@@ -289,6 +294,9 @@ pub struct PickState {
     /// equal one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temp: Option<ChangesetId>,
+    /// See [`MergeState::resolved`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,6 +426,7 @@ impl State {
             )?;
             each(F, "merge_in_progress.wrote_kinds", m.wrote_kinds.keys())?;
             each(F, "merge_in_progress.kept_aside", &m.kept_aside)?;
+            each(F, "merge_in_progress.resolved", &m.resolved)?;
         }
         if let Some(p) = &self.pick_in_progress {
             each(F, "pick_in_progress.added", &p.added)?;
@@ -428,6 +437,7 @@ impl State {
             )?;
             each(F, "pick_in_progress.wrote_kinds", p.wrote_kinds.keys())?;
             each(F, "pick_in_progress.kept_aside", &p.kept_aside)?;
+            each(F, "pick_in_progress.resolved", &p.resolved)?;
         }
         if let Some(o) = &self.overlaying {
             each(F, "overlaying.paths", &o.paths)?;
@@ -1883,6 +1893,7 @@ mod tests {
             wrote: None,
             wrote_kinds: Default::default(),
             kept_aside: Vec::new(),
+            resolved: Vec::new(),
         });
         wc.state.pick_in_progress = Some(PickState {
             from: ChangesetId(Hash::of_blob(b"from")),
@@ -1893,6 +1904,7 @@ mod tests {
             wrote_kinds: Default::default(),
             kept_aside: Vec::new(),
             temp: None,
+            resolved: Vec::new(),
         });
         wc.save_state().unwrap();
         let back = WorkCopy::open(dir.path()).unwrap();

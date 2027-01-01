@@ -2256,8 +2256,14 @@ fn tags_are_created_listed_resolved_and_deleted() {
     assert_eq!(branch::tag(&ctx, &tag_args("v1", None, false)).unwrap(), 0);
     assert_eq!(ref_of(&mock, "tags/v1"), Some(first));
     assert_eq!(ref_of(&mock, "v1"), None);
-    let e = msg(branch::tag(&ctx, &tag_args("v1", None, false)).unwrap_err());
-    assert!(e.contains("already exists") && e.contains("tag -d"), "{e}");
+    // Made again where it stands: nothing to do, and no advice to delete it.
+    let e = branch::tag(&ctx, &tag_args("v1", None, false)).unwrap_err();
+    assert_eq!(e.exit_code(), 6, "{e}");
+    let e = e.to_string();
+    assert!(
+        e.contains("already stands at") && !e.contains("tag -d"),
+        "{e}"
+    );
     assert!(branch::tag(&ctx, &tag_args("bad..name", None, false)).is_err());
     assert_eq!(
         branch::tag(

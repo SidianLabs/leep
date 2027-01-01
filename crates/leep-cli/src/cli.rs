@@ -1119,6 +1119,10 @@ fn run_locked(
         Command::Branch(a) => branch::branch(&mut ctx, a),
         Command::Switch(a) => branch::switch(&mut ctx, a),
         Command::Tag(a) => branch::tag(&ctx, a),
+        Command::Undo(a) => {
+            let dir = ctx.wc.root.join(crate::state::DIR);
+            reflog::undo_in(&ctx.remote(), a, Some(&dir))
+        }
         other => read_only_cmd(other, &ctx.remote()),
     }
 }

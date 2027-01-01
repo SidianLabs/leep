@@ -179,7 +179,10 @@ pub const UNDO: &str = "\
 Examples:
   leep undo                             # the target ref's last move, if it is yours
   leep reflog main -n 5 && leep undo main --to 41
-  leep undo main --force                # someone else's move too";
+  leep undo main --force                # someone else's move too
+A second undo on purpose takes back the first (a redo). Run again in the
+working copy after a run cut off once its move went through, undo says the
+entry is already taken back and exits 6.";
 
 pub const AUTH: &str = "\
 Examples:

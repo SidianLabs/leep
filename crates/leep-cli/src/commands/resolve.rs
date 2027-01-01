@@ -17,7 +17,7 @@ use super::{print_json, Ctx};
 use crate::error::{naming_discarded, CliError, Result};
 use crate::fmt::plural;
 use crate::materialize::write_file;
-use crate::state::{ConflictSide, RACY_MTIME_NS};
+use crate::state::{ConflictSide, State, RACY_MTIME_NS};
 use crate::status::still_conflicted;
 use leep_core::outln;
 
@@ -76,7 +76,8 @@ pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
         .into_iter()
         .collect();
     if picked.is_empty() {
-        return Err(CliError::user("no conflicted file matches"));
+        return Err(already_resolved(state, &specs)
+            .unwrap_or_else(|| CliError::user("no conflicted file matches")));
     }
     if let Some(target) = &args.into {
         let [path] = picked.as_slice() else {
@@ -110,6 +111,7 @@ pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
     }
     ctx.wc.state.conflicts.retain(|p| !picked.contains(p));
     ctx.wc.state.unresolved.retain(|p| !picked.contains(p));
+    note_resolved(&mut ctx.wc.state, &picked);
     ctx.wc.save_state()?;
     if ctx.json {
         return print_json(&serde_json::json!({ "resolved": picked })).map(|()| 0);
@@ -119,6 +121,62 @@ pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
     }
     outln!("Marked {} resolved", plural(picked.len(), "file"));
     Ok(0)
+}
+
+/// Remember `paths` as settled in the merge or pick in progress, for
+/// [`already_resolved`].
+fn note_resolved(state: &mut State, paths: &[String]) {
+    let list = match (&mut state.merge_in_progress, &mut state.pick_in_progress) {
+        (Some(m), _) => &mut m.resolved,
+        (None, Some(p)) => &mut p.resolved,
+        (None, None) => return,
+    };
+    for p in paths {
+        if !list.contains(p) {
+            list.push(p.clone());
+        }
+    }
+}
+
+/// The answer to a resolve that matches no conflicted file but files this
+/// merge or pick already settled, as a run again after one cut off leaves
+/// them: nothing to do (exit 6), and what finishes it. `None` when none
+/// matches, so a path never in conflict keeps its refusal.
+fn already_resolved(state: &State, specs: &[String]) -> Option<CliError> {
+    let (what, done) = match (&state.merge_in_progress, &state.pick_in_progress) {
+        (Some(m), _) => ("merge", &m.resolved),
+        (None, Some(p)) if p.revert => ("revert", &p.resolved),
+        (None, Some(p)) => ("cherry-pick", &p.resolved),
+        (None, None) => return None,
+    };
+    let hit: Vec<String> = done
+        .iter()
+        .filter(|p| specs.iter().any(|s| within(p, s)))
+        .map(|p| crate::fmt::one_line(p))
+        .collect();
+    if hit.is_empty() {
+        return None;
+    }
+    let left = state.conflicts.len() + state.unresolved.len();
+    let next = if left == 0 {
+        format!("`leep commit` finishes the {what}")
+    } else {
+        format!(
+            "{} {} still conflicted (`leep status` lists {them}); resolve {them}, then \
+             `leep commit` finishes the {what}",
+            plural(left, "file"),
+            if left == 1 { "is" } else { "are" },
+            them = if left == 1 { "it" } else { "them" },
+        )
+    };
+    let are = if hit.len() == 1 { "is" } else { "are" };
+    Some(
+        CliError::nothing_to_do(format!(
+            "{} {are} already resolved in this {what}",
+            hit.join(", ")
+        ))
+        .with_hint(next),
+    )
 }
 
 /// Refuse a plain resolve while a path whose conflict deletes against a
@@ -316,6 +374,7 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool, discard_unkept: bool)
     }
     ctx.wc.state.conflicts.retain(|p| !picked.contains(p));
     ctx.wc.state.unresolved.retain(|p| !picked.contains(p));
+    note_resolved(&mut ctx.wc.state, picked);
     naming_discarded(ctx.wc.save_state(), &thrown)?;
     if ctx.json {
         let took: Vec<_> = chosen

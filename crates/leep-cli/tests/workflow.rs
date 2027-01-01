@@ -2075,6 +2075,7 @@ fn commit_refuses_to_split_a_merge_pick_or_land_resolution() {
         wrote: None,
         wrote_kinds: Default::default(),
         kept_aside: Vec::new(),
+        resolved: Vec::new(),
     };
     ctx.wc.state.merge_in_progress = Some(merge);
     let e = commit_paths(&mut ctx, &["a.txt"], "m").unwrap_err();
@@ -2090,6 +2091,7 @@ fn commit_refuses_to_split_a_merge_pick_or_land_resolution() {
         wrote_kinds: Default::default(),
         kept_aside: Vec::new(),
         temp: None,
+        resolved: Vec::new(),
     };
     ctx.wc.state.pick_in_progress = Some(pick);
     let e = commit_paths(&mut ctx, &["a.txt"], "m").unwrap_err();

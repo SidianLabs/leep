@@ -379,6 +379,11 @@ pub struct Data {
     pub lose_land_answers: usize,
     /// Apply this many more ref swaps but answer them 500.
     pub lose_cas_answers: usize,
+    /// Apply each ref swap, then wait this long before answering: a test
+    /// kills the client in between, as after its write went through.
+    pub cas_answer_hold: Option<std::time::Duration>,
+    /// Answer this many more reads of one ref's log 500.
+    pub fail_reflog: usize,
     /// Answer this many more refused ref swaps 500 instead of 409.
     pub lose_cas_refusals: usize,
     /// Refuse this many more ref swaps with a 429 of leep-server's own
@@ -1408,53 +1413,63 @@ async fn cas_ref(
     if leep_core::refname::is_tag(&name) && r.expected.is_some() && r.new.is_some() {
         return Err(err(StatusCode::BAD_REQUEST, "tag is immutable"));
     }
-    let mut d = s.lock().unwrap();
-    let current = d.refs.get(&name).copied();
-    if current != r.expected && d.lose_cas_refusals > 0 {
-        d.lose_cas_refusals -= 1;
-        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "killed"));
-    }
-    if current != r.expected {
-        return Ok((
-            StatusCode::CONFLICT,
-            Json(CasRefResponse { ok: false, current }),
-        ));
-    }
-    if let Some(new) = r.new {
-        if d.require_signed.contains(&name) && !d.signatures.iter().any(|(c, _)| *c == new) {
-            return Err(err(
-                StatusCode::BAD_REQUEST,
-                &format!("changeset {new} is not signed by a trusted key"),
+    let (lose, hold) = {
+        let mut d = s.lock().unwrap();
+        let current = d.refs.get(&name).copied();
+        if current != r.expected && d.lose_cas_refusals > 0 {
+            d.lose_cas_refusals -= 1;
+            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "killed"));
+        }
+        if current != r.expected {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(CasRefResponse { ok: false, current }),
             ));
         }
-        // As the server's policy asks of a swap what it asks of a land.
-        let approved = d
-            .reviews
-            .iter()
-            .rev()
-            .find(|(c, _)| *c == new)
-            .is_some_and(|(_, v)| *v == leep_core::review::Verdict::Approve);
-        if d.require_review.contains(&name) && !approved {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(
-                    ErrorResponse::new(format!(
-                        "changeset {new} {}",
-                        leep_core::review::NEEDS_REVIEW_MARKER
-                    ))
-                    .with_code(error_code::NEEDS_REVIEW),
-                ),
-            ));
+        if let Some(new) = r.new {
+            if d.require_signed.contains(&name) && !d.signatures.iter().any(|(c, _)| *c == new) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("changeset {new} is not signed by a trusted key"),
+                ));
+            }
+            // As the server's policy asks of a swap what it asks of a land.
+            let approved = d
+                .reviews
+                .iter()
+                .rev()
+                .find(|(c, _)| *c == new)
+                .is_some_and(|(_, v)| *v == leep_core::review::Verdict::Approve);
+            if d.require_review.contains(&name) && !approved {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(
+                        ErrorResponse::new(format!(
+                            "changeset {new} {}",
+                            leep_core::review::NEEDS_REVIEW_MARKER
+                        ))
+                        .with_code(error_code::NEEDS_REVIEW),
+                    ),
+                ));
+            }
         }
+        d.set_ref(
+            &name,
+            r.new,
+            r.operation.as_deref().unwrap_or("cas"),
+            r.message,
+        );
+        let lose = d.lose_cas_answers > 0;
+        if lose {
+            d.lose_cas_answers -= 1;
+        }
+        let hold = d.cas_answer_hold;
+        (lose, hold)
+    };
+    if let Some(t) = hold {
+        tokio::time::sleep(t).await;
     }
-    d.set_ref(
-        &name,
-        r.new,
-        r.operation.as_deref().unwrap_or("cas"),
-        r.message,
-    );
-    if d.lose_cas_answers > 0 {
-        d.lose_cas_answers -= 1;
+    if lose {
         return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "killed"));
     }
     Ok((
@@ -1508,8 +1523,13 @@ async fn reflog_one(
     State(s): State<Shared>,
     Path(name): Path<String>,
     Query(q): Query<LogParams>,
-) -> Json<RefLogResponse> {
-    reflog_page(&mut s.lock().unwrap(), Some(&name), q)
+) -> Result<Json<RefLogResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let mut d = s.lock().unwrap();
+    if d.fail_reflog > 0 {
+        d.fail_reflog -= 1;
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "reflog failed"));
+    }
+    Ok(reflog_page(&mut d, Some(&name), q))
 }
 
 /// A ref or full id, then git-style suffixes walked one parent at a time

@@ -1716,6 +1716,7 @@ mod tests {
                 wrote: None,
                 wrote_kinds: Default::default(),
                 kept_aside: Vec::new(),
+                resolved: Vec::new(),
             }),
             ..State::default()
         };
@@ -1730,6 +1731,7 @@ mod tests {
                 wrote_kinds: Default::default(),
                 kept_aside: Vec::new(),
                 temp: None,
+                resolved: Vec::new(),
             }),
             ..State::default()
         };

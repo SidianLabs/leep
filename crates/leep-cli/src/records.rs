@@ -27,6 +27,7 @@ pub const KEPT: &[&str] = &[
     "clock",
     "abort-progress",
     "bisect.json",
+    crate::commands::reflog::UNDO_FILE,
     // Not `private.json`: anything there, a link too, is the mark that
     // keeps the checkout private, and `leep private off` removes it.
     crate::notices::FILE,

@@ -989,6 +989,7 @@ fn stop(
         // one's commit left it clean.
         kept_aside: Vec::new(),
         temp: None,
+        resolved: Vec::new(),
     }));
     // The journal is saved and the copy checked out: `leep restack` again
     // would be refused, so a file in the way names the way on.

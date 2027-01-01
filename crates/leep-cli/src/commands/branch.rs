@@ -1093,11 +1093,13 @@ pub fn tag(ctx: &Ctx, args: &TagArgs) -> Result<i32> {
         if args.rev.is_some() {
             return Err(CliError::user("`tag -d` takes only a tag name"));
         }
-        let head = ctx
-            .client
-            .get_ref(&full)?
-            .target
-            .ok_or_else(|| CliError::not_found(format!("tag {short_name} does not exist")))?;
+        // Exit 4 as for any name not found: a mistyped name looks the same
+        // as a tag a cut-off run already deleted.
+        let head = ctx.client.get_ref(&full)?.target.ok_or_else(|| {
+            CliError::not_found(format!(
+                "tag {short_name} does not exist: already deleted, or never made"
+            ))
+        })?;
         let label = format!("tag {}", one_line(short_name));
         let gone = matches!(
             swap(ctx, &full, &label, Some(head), None, || {
@@ -1123,12 +1125,22 @@ pub fn tag(ctx: &Ctx, args: &TagArgs) -> Result<i32> {
              `leep tag -d {short_name}` first"
         )
     })?;
-    if let Swapped::MaybeEarlier = swapped {
-        return Err(CliError::user(format!(
-            "{label} already exists, at {}, where this would have made it; the answer to this \
-             run's write was lost, so whether this run made it is not known",
-            short(id)
-        )));
+    match swapped {
+        // A run again after one cut off once it made the tag: nothing to do.
+        Swapped::Already => {
+            return Err(CliError::nothing_to_do(format!(
+                "{label} already stands at {}",
+                short(id)
+            )))
+        }
+        Swapped::MaybeEarlier => {
+            return Err(CliError::nothing_to_do(format!(
+                "{label} already stands at {}; the answer to this run's write was lost, so \
+                 whether this run made it is not known",
+                short(id)
+            )))
+        }
+        Swapped::Done | Swapped::Gone => {}
     }
     if ctx.json {
         print_json(&serde_json::json!({ "name": short_name, "target": id }))?;
@@ -1216,6 +1228,9 @@ fn create_branch(ctx: &Ctx, name: &str, id: ChangesetId, switching: bool) -> Res
         let at = ctx.client.get_ref(name).ok().and_then(|r| r.target);
         exists_line(name, id, at, switching)
     })?;
+    if let Swapped::Already = swapped {
+        return Err(CliError::user(exists_line(name, id, Some(id), switching)));
+    }
     if let Swapped::MaybeEarlier = swapped {
         // Where it would have been made, but perhaps made by someone else
         // before: the answer a run again gives, never taken as this run's.
@@ -1465,6 +1480,9 @@ enum Swapped {
     /// A create whose answer was lost, the ref found at the id asked for
     /// but perhaps there before.
     MaybeEarlier,
+    /// A create that found the ref already at the id asked for, before it
+    /// sent anything or in the server's refusal: nothing was written.
+    Already,
 }
 
 /// One compare-and-swap; `lost` explains a lost race: the ref already exists
@@ -1482,6 +1500,7 @@ fn swap(
     let mut absent_seen = false;
     if expected.is_none() {
         match ctx.client.get_ref_once(name, LOOK) {
+            Ok(r) if r.target.is_some() && r.target == new => return Ok(Swapped::Already),
             Ok(r) if r.target.is_some() => return Err(CliError::user(lost())),
             Ok(_) => absent_seen = true,
             Err(_) => {}
@@ -1530,6 +1549,8 @@ fn swap(
     };
     if resp.ok {
         Ok(Swapped::Done)
+    } else if expected.is_none() && resp.current.is_some() && resp.current == new {
+        Ok(Swapped::Already)
     } else if expected.is_none() {
         // A create loses only to a ref that exists: a state, not a race.
         Err(CliError::user(lost()))

@@ -364,6 +364,7 @@ fn finish(
                 wrote_kinds: Default::default(),
                 kept_aside: Vec::new(),
                 temp: pick.temp,
+                resolved: Vec::new(),
             }));
             let written = overlay::written_paths(&plan);
             plan.keep = overlay::keep_aside(ctx, st, written.keys().map(String::as_str), verb)?;

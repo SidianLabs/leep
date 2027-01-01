@@ -6,11 +6,15 @@
 //! every server policy applies, and a concurrent move fails with 409 instead
 //! of being overwritten. The working copy is never touched.
 
+use std::path::Path;
+
 use clap::Args;
 use leep_core::api::{error_code, CasRefRequest};
 use leep_core::outln;
 use leep_core::refname::NOT_FORWARD_MARKER;
 use leep_core::{ChangesetId, RefLogEntry};
+
+use serde::{Deserialize, Serialize};
 
 use super::{print_json, Remote};
 use crate::client::moved_on;
@@ -49,6 +53,171 @@ const MAX_TAKEN_BACK: usize = 10 * PAGE;
 const OWN_LAND_LOOK: usize = 100;
 /// Longest straight line of changesets counted as leaving a ref.
 const MAX_COUNTED: u32 = 200;
+
+/// `.leep/undo.json`: the undos this working copy sent whose outcome it has
+/// not printed yet, one per ref. A run of `leep undo` cut off after its
+/// write went out leaves its record, and the next undo of that ref tells a
+/// run again (the undo is done; nothing to do) from an undo of the undo,
+/// which redoes. A file of its own, not `state.json`: undo holds no working
+/// copy lock, and a lost record costs only today's answer.
+pub const UNDO_FILE: &str = "undo.json";
+/// Most records kept, one per ref; the oldest go first.
+const MAX_SENT: usize = 32;
+/// Largest record file read; a bigger one is not leep's and is ignored.
+const SENT_LIMIT: u64 = 64 * 1024;
+
+/// An undo sent: what it takes back, where the ref was, and who sent it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Sent {
+    name: String,
+    /// The entry it takes back.
+    undone: u64,
+    /// The ref's newest log entry when it was sent: the undo's own entry
+    /// comes straight after it.
+    newest: u64,
+    from: Option<ChangesetId>,
+    to: Option<ChangesetId>,
+    /// The caller's principal; `None` where the server names no one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor: Option<String>,
+}
+
+fn read_sent(dir: &Path) -> Vec<Sent> {
+    crate::records::read_plain(&dir.join(UNDO_FILE), Some(SENT_LIMIT))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Best effort: a record not written or not removed costs only the
+/// answer undo gave before it kept one.
+fn write_sent(dir: &Path, all: &[Sent]) {
+    let path = dir.join(UNDO_FILE);
+    if all.is_empty() {
+        let _ = std::fs::remove_file(&path);
+    } else if let Ok(b) = serde_json::to_vec(all) {
+        let _ = crate::state::atomic_write(&path, &b);
+    }
+}
+
+fn put_sent(dir: &Path, sent: &Sent) {
+    let mut all = read_sent(dir);
+    all.retain(|s| s.name != sent.name);
+    all.push(sent.clone());
+    let over = all.len().saturating_sub(MAX_SENT);
+    all.drain(..over);
+    write_sent(dir, &all);
+}
+
+fn forget_sent(dir: Option<&Path>, name: &str) {
+    let Some(dir) = dir else { return };
+    let mut all = read_sent(dir);
+    let n = all.len();
+    all.retain(|s| s.name != name);
+    if all.len() != n {
+        write_sent(dir, &all);
+    }
+}
+
+/// Whether `e`, the ref's newest log entry with `below` the one under it,
+/// is the write of the undo `s`: nothing else moved the ref in between.
+fn is_sent(s: &Sent, e: &RefLogEntry, below: Option<u64>) -> bool {
+    e.operation == "undo"
+        && e.message.as_deref() == Some(format!("undo of {}", s.undone).as_str())
+        && e.name == s.name
+        && (e.old, e.new) == (s.from, s.to)
+        && below == Some(s.newest)
+}
+
+/// Whose undo entry `e`, found where `s` would have written, is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Whose {
+    /// Recorded under the principal that sent `s`.
+    Ours,
+    /// Neither names a principal (a server without tokens), so another
+    /// client's undo of the same entry would look the same.
+    CannotTell,
+    /// Someone else's.
+    Theirs,
+}
+
+fn whose(s: &Sent, e: &RefLogEntry) -> Whose {
+    match (&s.actor, &e.actor) {
+        (Some(a), Some(b)) if a == b => Whose::Ours,
+        (None, None) => Whose::CannotTell,
+        _ => Whose::Theirs,
+    }
+}
+
+/// The words for an undo entry that could be another client's.
+const CANNOT_TELL: &str = "the server records no principal for it, so another client's undo of \
+                           the same entry would look the same";
+
+/// A run again of an undo of `name` whose record `s` this working copy
+/// kept: when the ref's newest entry `m` is that undo, with nothing since,
+/// the answer that it is done (exit 6). `None` to go on as any undo; the
+/// record is dropped either way, and kept only when a read fails.
+fn run_again(
+    r: &Remote,
+    dir: &Path,
+    s: &Sent,
+    taken: &[RefLogEntry],
+    current: Option<ChangesetId>,
+) -> Result<Option<CliError>> {
+    let m = &taken[0];
+    let below = match taken.get(1) {
+        Some(e) => Some(e.seq),
+        None if m.operation == "undo" => r
+            .client
+            .ref_log(Some(&s.name), Some(m.seq), 1)?
+            .entries
+            .first()
+            .map(|e| e.seq),
+        None => None,
+    };
+    forget_sent(Some(dir), &s.name);
+    if current != m.new || !is_sent(s, m, below) {
+        return Ok(None);
+    }
+    let who = whose(s, m);
+    if who == Whose::Theirs {
+        return Ok(None);
+    }
+    let name = &s.name;
+    let mut hint = "the undo this working copy sent for it was cut off before it said what it \
+                    did"
+    .to_string();
+    if who == Whose::CannotTell {
+        hint.push_str(&format!(
+            ", and entry {} is most likely it, but {CANNOT_TELL}; either way {name} is where \
+             the undo asked",
+            m.seq
+        ));
+    }
+    hint.push_str(&format!(
+        ". To take entry {} back as well (a redo): `leep undo {name} --to {}`",
+        s.undone, m.seq
+    ));
+    Ok(Some(
+        CliError::nothing_to_do(format!(
+            "entry {} of {name} is already taken back (entry {}); nothing was done",
+            s.undone, m.seq
+        ))
+        .with_hint(hint),
+    ))
+}
+
+/// After the answer to undo `s` was lost: the entry it wrote, when the
+/// ref's log shows it (with whose it is), read once.
+fn look_after_loss(r: &Remote, s: &Sent) -> Option<(RefLogEntry, Whose)> {
+    let log = r
+        .client
+        .for_an_extra()
+        .ref_log(Some(&s.name), None, 2)
+        .ok()?;
+    let e = log.entries.first()?;
+    is_sent(s, e, log.entries.get(1).map(|b| b.seq)).then(|| (e.clone(), whose(s, e)))
+}
 
 fn side(id: Option<ChangesetId>) -> String {
     id.map_or_else(|| "-".to_string(), short)
@@ -409,7 +578,15 @@ fn leaving(r: &Remote, from: ChangesetId, to: ChangesetId) -> Option<u32> {
     None
 }
 
+/// `leep undo` outside a working copy: nowhere to keep a record of the undo
+/// sent, so only a lost answer in the same run is looked into.
 pub fn undo(r: &Remote, args: &UndoArgs) -> Result<i32> {
+    undo_in(r, args, None)
+}
+
+/// `leep undo`; `dir`, the working copy's `.leep`, keeps the record
+/// ([`UNDO_FILE`]) that tells a run again from an undo of the undo.
+pub fn undo_in(r: &Remote, args: &UndoArgs, dir: Option<&Path>) -> Result<i32> {
     let name = args.refname.as_deref().unwrap_or(r.target_ref);
     // `taken`: newest first, down to the entry undone. `unread` says why
     // they are not all of what the undo takes back (only with --force).
@@ -448,6 +625,17 @@ pub fn undo(r: &Remote, args: &UndoArgs) -> Result<i32> {
         }
         unread = Some(format!("{name} moved while undo read them"));
     }
+    // Only where every entry down to the one undone was read is the
+    // newest one known.
+    let dir = dir.filter(|_| unread.is_none());
+    if let Some(d) = dir {
+        let sent = read_sent(d).into_iter().find(|s| s.name == name);
+        if let Some(s) = sent.filter(|s| args.to.is_none_or(|seq| seq == s.undone)) {
+            if let Some(done) = run_again(r, d, &s, &taken, current)? {
+                return Err(done);
+            }
+        }
+    }
     if current == entry.old {
         return Err(CliError::user(format!(
             "nothing to undo: {name} is already at {}",
@@ -464,94 +652,116 @@ pub fn undo(r: &Remote, args: &UndoArgs) -> Result<i32> {
     if !theirs.is_empty() && !args.force {
         return Err(refused(r, name, args, &caller, &theirs, entry.seq, current));
     }
-    let resp = r
-        .client
-        .cas_ref(
-            name,
-            &CasRefRequest {
-                expected: current,
-                new: entry.old,
-                operation: Some("undo".into()),
-                message: Some(format!("undo of {}", entry.seq)),
-            },
-        )
-        .map_err(|e| {
-            // A protected ref never moves back, so the change has to be undone
-            // by a new change that goes through review and signing.
-            if e.kind() != ErrorKind::User
-                || !e.is_server(error_code::NOT_FORWARD, NOT_FORWARD_MARKER)
-            {
-                return e;
+    let sent = Sent {
+        name: name.to_string(),
+        undone: entry.seq,
+        newest: taken[0].seq,
+        from: current,
+        to: entry.old,
+        actor: me.map(String::from),
+    };
+    if let Some(d) = dir {
+        put_sent(d, &sent);
+    }
+    let answer = r.client.cas_ref(
+        name,
+        &CasRefRequest {
+            expected: current,
+            new: entry.old,
+            operation: Some("undo".into()),
+            message: Some(format!("undo of {}", entry.seq)),
+        },
+    );
+    // The entry this undo wrote, when its answer was lost and the log
+    // shows it.
+    let mut found: Option<u64> = None;
+    let resp = match answer {
+        Ok(resp) => Ok(resp),
+        Err(e) => {
+            match e.unsure() {
+                None => Err(e),
+                Some(why) => match look_after_loss(r, &sent) {
+                    Some((m, Whose::Theirs)) => {
+                        forget_sent(dir, name);
+                        return Err(CliError::nothing_to_do(format!(
+                        "entry {} of {name} is taken back, by {}'s undo (entry {}), not by this \
+                         one; nothing more was done",
+                        entry.seq,
+                        m.actor.as_deref().map_or_else(|| "someone".into(), one_line),
+                        m.seq
+                    ))
+                        .with_hint(format!(
+                        "the answer to this undo was lost; `leep reflog {name}` shows the moves"
+                    )));
+                    }
+                    Some((m, who)) => {
+                        eprintln!(
+                        "note: the answer to this undo was lost; {name}'s log shows it done, as \
+                         entry {}{}",
+                        m.seq,
+                        if who == Whose::CannotTell {
+                            format!(" (most likely this undo, but {CANNOT_TELL})")
+                        } else {
+                            String::new()
+                        }
+                    );
+                        found = Some(m.seq);
+                        Ok(leep_core::api::CasRefResponse {
+                            ok: true,
+                            current: entry.old,
+                        })
+                    }
+                    None => {
+                        let next = match dir {
+                            Some(_) => format!(
+                                "`leep undo {name}` run again here says whether it was done, and \
+                             does it if it was not"
+                            ),
+                            None => format!(
+                                "`leep reflog {name}` shows whether its newest entry is \"undo of \
+                             {}\"; run the undo again only if it is not",
+                                entry.seq
+                            ),
+                        };
+                        return Err(super::branch::unsure(
+                            e,
+                            why,
+                            &format!("the undo of entry {} of {name}", entry.seq),
+                            &next,
+                        ));
+                    }
+                },
             }
-            let undone = entry.new.map_or_else(|| "<id>".into(), |id| id.to_string());
-            e.map_message(|m| {
-                format!(
-                    "{m}\n{name} is protected, so undo cannot move it back. Revert the change \
+        }
+    }
+    .map_err(|e| {
+        forget_sent(dir, name);
+        // A protected ref never moves back, so the change has to be undone
+        // by a new change that goes through review and signing.
+        if e.kind() != ErrorKind::User || !e.is_server(error_code::NOT_FORWARD, NOT_FORWARD_MARKER)
+        {
+            return e;
+        }
+        let undone = entry.new.map_or_else(|| "<id>".into(), |id| id.to_string());
+        e.map_message(|m| {
+            format!(
+                "{m}\n{name} is protected, so undo cannot move it back. Revert the change \
                  instead: `leep revert {undone}` (once per changeset the move brought in), \
                  then `leep land`, which goes through review and signing."
-                )
-            })
-        })?;
+            )
+        })
+    })?;
     if !resp.ok {
+        forget_sent(dir, name);
         return Err(CliError::lost_race(format!(
             "{name} changed while undoing it (409 conflict, now {}); run `leep reflog {name}` \
              and retry",
             side(resp.current)
         )));
     }
-    // The ref has moved: the rest only says what happened.
-    let client = r.client.for_an_extra();
-    let r = &Remote {
-        client: &client,
-        ..*r
-    };
-    // The entry the undo wrote; a failed read only drops the exact redo hint.
-    let undo_seq = r
-        .client
-        .ref_log(Some(name), None, 1)
-        .ok()
-        .and_then(|l| l.entries.into_iter().next())
-        .filter(|e| e.operation == "undo" && e.old == current && e.new == entry.old)
-        .map(|e| e.seq);
-    let way = direction(r, current, entry.old);
-    let left = match (way, current, entry.old) {
-        (Some("back"), Some(f), Some(t)) => leaving(r, f, t),
-        _ => None,
-    };
-    // Forced when it took back someone else's move, or may have.
-    let forced = args.force && (!theirs.is_empty() || unread.is_some());
-    if r.json {
-        // Null when not all of them were read.
-        let moves = unread.is_none().then(|| {
-            taken
-                .iter()
-                .map(|e| {
-                    serde_json::json!({
-                        "seq": e.seq, "actor": e.actor, "operation": e.operation,
-                        "old": e.old, "new": e.new, "yours": !foreign(e, me),
-                    })
-                })
-                .collect::<Vec<_>>()
-        });
-        print_json(&serde_json::json!({
-            "name": name, "from": current, "to": entry.old,
-            "undone": entry.seq, "seq": undo_seq,
-            "direction": way, "taken_back": moves, "leaving": left,
-            "forced": forced,
-        }))?;
-        return Ok(0);
-    }
-    match (current, entry.old) {
-        (Some(from), Some(to)) => outln!(
-            "Moved {name}{}: {} -> {}",
-            way.map(|w| format!(" {w}")).unwrap_or_default(),
-            short(from),
-            short(to)
-        ),
-        (Some(from), None) => outln!("Deleted {name} (was {})", short(from)),
-        (None, Some(to)) => outln!("Recreated {name} at {}", short(to)),
-        (None, None) => unreachable!("current == old returned above"),
-    }
+    // The ref has moved: the rest only says what happened. What was taken
+    // back needs no read, so it is said first: a run cut off in the reads
+    // after it has still said what it did.
     let n = taken.len();
     let what = match &taken[..] {
         _ if unread.is_some() => format!(
@@ -579,13 +789,70 @@ pub fn undo(r: &Remote, args: &UndoArgs) -> Result<i32> {
             }
         ),
     };
-    match left {
-        Some(k) => outln!(
-            "{what}; {} {} {name}.",
+    if !r.json {
+        outln!("{what}.");
+    }
+    let client = r.client.for_an_extra();
+    let r = &Remote {
+        client: &client,
+        ..*r
+    };
+    // The entry the undo wrote; a failed read only drops the exact redo hint.
+    let undo_seq = found.or_else(|| {
+        r.client
+            .ref_log(Some(name), None, 1)
+            .ok()
+            .and_then(|l| l.entries.into_iter().next())
+            .filter(|e| e.operation == "undo" && e.old == current && e.new == entry.old)
+            .map(|e| e.seq)
+    });
+    let way = direction(r, current, entry.old);
+    let left = match (way, current, entry.old) {
+        (Some("back"), Some(f), Some(t)) => leaving(r, f, t),
+        _ => None,
+    };
+    // Forced when it took back someone else's move, or may have.
+    let forced = args.force && (!theirs.is_empty() || unread.is_some());
+    if r.json {
+        // Null when not all of them were read.
+        let moves = unread.is_none().then(|| {
+            taken
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "seq": e.seq, "actor": e.actor, "operation": e.operation,
+                        "old": e.old, "new": e.new, "yours": !foreign(e, me),
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        print_json(&serde_json::json!({
+            "name": name, "from": current, "to": entry.old,
+            "undone": entry.seq, "seq": undo_seq,
+            "direction": way, "taken_back": moves, "leaving": left,
+            "forced": forced,
+        }))?;
+        forget_sent(dir, name);
+        return Ok(0);
+    }
+    let leave = match left {
+        Some(k) => format!(
+            "; {} {} {name}",
             plural(k as usize, "changeset"),
             if k == 1 { "leaves" } else { "leave" }
         ),
-        None => outln!("{what}."),
+        None => String::new(),
+    };
+    match (current, entry.old) {
+        (Some(from), Some(to)) => outln!(
+            "Moved {name}{}: {} -> {}{leave}",
+            way.map(|w| format!(" {w}")).unwrap_or_default(),
+            short(from),
+            short(to)
+        ),
+        (Some(from), None) => outln!("Deleted {name} (was {})", short(from)),
+        (None, Some(to)) => outln!("Recreated {name} at {}", short(to)),
+        (None, None) => unreachable!("current == old returned above"),
     }
     if let Some(line) = caller.cannot_tell() {
         outln!("{line}, so undo cannot tell whose moves these were.");
@@ -597,6 +864,7 @@ pub fn undo(r: &Remote, args: &UndoArgs) -> Result<i32> {
     if name == r.target_ref && entry.old.is_some() {
         outln!("The working copy is unchanged; run `leep sync` to follow {name}.");
     }
+    forget_sent(dir, name);
     Ok(0)
 }
 

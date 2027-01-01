@@ -772,7 +772,11 @@ would have made it at, as a run cut off after making the branch leaves it;
 A run again does not take such a branch over: leep cannot tell an earlier
 run's branch from one someone else made at the same commit.
 Making a branch or a tag first looks at the ref, and one already there is
-refused before anything is sent. When the answer to a ref write (`leep
+refused before anything is sent; a tag already at the changeset asked
+for is not refused but says `tag NAME already stands at ID` and exits 6
+(nothing to do), as a run again after one cut off once it made the tag
+finds it. `leep tag -d NAME` on a tag that is not there exits 4 and says
+`tag NAME does not exist: already deleted, or never made`. When the answer to a ref write (`leep
 branch NAME`, `branch -D`, `switch -c`, `tag`, `tag -d`, or the ref
 `leep restack` makes) is lost or cut, the write is not sent again: leep
 reads the ref once, with a 5 s limit. A create found at the commit asked
@@ -780,8 +784,9 @@ for, after the look before it saw no ref, goes on with a note
 (`switch -c` switches); another client making the same ref at the same
 commit in between leaves it just as this write would have. Found there
 without that look, it may have been there before, so the answer is the one
-a run again gives (it exists, where this would have made it), and says the
-answer to this run's write was lost. A delete found gone goes on and says
+a run again gives (it exists, where this would have made it; for a tag,
+that it already stands there, exit 6), and says the answer to this run's
+write was lost. A delete found gone goes on and says
 the ref is gone (`Branch NAME is gone`), not that this run deleted it.
 Restack's ref is made at copies nobody else has, so found there it is the
 restack's own. Otherwise the error says the write may or may not have been
@@ -3161,7 +3166,11 @@ which puts back only what it wrote and keeps every other change
 ## Resolving a conflicted file
 
 Fix the markers by hand and run `leep resolve PATH`, or take one side of
-the conflict whole:
+the conflict whole (below). A resolve run again on a file it already
+resolved in this merge, cherry-pick or revert says `PATH is already
+resolved in this merge` and that `leep commit` finishes it (or which
+files are still conflicted), and exits 6; a path that was never in
+conflict is still refused with `no conflicted file matches` (exit 1).
 
 - `leep resolve --ours PATH...` writes the `<<<<<<<` side's version of each
   file (the first column of the table above) and marks it resolved;
@@ -3424,10 +3433,36 @@ reads at most 10000 entries to see whose they are, and refuses past that.
 With `--force` it reads the same; past the bound, or when the ref moved
 meanwhile, it goes on and says it did not read them all.
 
-On success undo says which way the ref went (`back`, `forward` or
-`sideways`, left out when the server cannot say), which entries it took
-back and by whom, and, when the way back
-is a straight line of up to 200 changesets, how many leave the ref.
+Undo run twice on purpose takes back the first undo (a redo), as it
+always has. A run again after one cut off is told apart from that: in a
+working copy, undo writes down in `.leep/undo.json`, before it sends the
+move, which ref and which entry it takes back, and removes that once it
+has printed what it did. The next undo of that ref that finds the record,
+with the ref's newest entry the undo of that same entry straight after
+the entry that was newest then, says `entry N of REF is already taken
+back (entry M); nothing was done`, with the redo line `leep undo REF --to
+M`, and exits 6. The entry has to be recorded under the principal that
+sent the cut-off undo: another principal's undo of the same entry is not
+taken for it, and undo goes on as any undo (which refuses to take back
+their move without `--force`). On a server without tokens the two cannot
+be told apart for certain, and the answer says so. When anything else
+moved the ref since, or the cut-off undo was never carried out, the
+record is dropped and undo goes on as any undo; when a read fails, it is
+kept for the next run. Outside a working copy there is nowhere to keep
+the record. In both, when the answer to the move is lost, undo reads the
+ref's log once: when the newest entry is its own undo (as above), it
+says `note: the answer to this undo was lost; REF's log shows it done, as
+entry M` and goes on; otherwise the error says the undo may or may not
+have been done, and that `leep undo REF` run again in the working copy
+says which (outside one, that `leep reflog REF` shows it).
+
+On success undo first says which entries it took back and by whom
+(`Took back entry N: land by alice.`), before it reads anything more, so
+a run cut off in those reads has still said what it did; then which way
+the ref went (`Moved REF back: A -> B`; `back`, `forward` or `sideways`,
+left out when the server cannot say) and, when the way back is a straight
+line of up to 200 changesets, how many leave the ref (`; 2 changesets
+leave REF`).
 `--json` adds `direction`, `taken_back` (each `seq`, `actor`, `operation`,
 `old`, `new`, `yours`; null when not all were read), `leaving` and
 `forced` (true when `--force` was needed, or may have been). `seq`,
@@ -4200,7 +4235,7 @@ Decided in [ADR 0034](adr/0034-cli-exit-codes-and-json-errors.md).
 | 3 | The server or the network failed: unreachable, 5xx, a timeout, rate limited after retries. Running the command again may work. An HTTPS proxy that refuses to connect to the server's host (its `CONNECT` answered 403, 407 or any other non-200, as a sandbox's network allow-list does) is exit 1 instead, with a hint to allow the host: retrying does not help unless the proxy or its upstream was down. |
 | 4 | Not found: a revision, ref, branch, tag, file, stash or log entry; also `who --overlaps` with no live session of yours. |
 | 5 | Conflict: content conflicts to resolve (a land, sync, merge, cherry-pick, revert or stash apply that wrote markers; a command refused while conflicts wait), a conflict found before anything was written (`land --squash`, `land --check`: `nothing landed`, nothing to resolve), or a concurrent update that won (409, a lost compare-and-swap). The text says which; with `--json`, every exit 5 answer also says in `conflicted_count` how many paths this working copy has in conflict (see "Exit 5 in JSON" below). |
-| 6 | Nothing to do: `commit`, `amend` or `stash push` found nothing to record. |
+| 6 | Nothing to do: `commit`, `amend` or `stash push` found nothing to record, or a command run again found its work already done (`undo` after one cut off, `tag NAME` where the tag stands already, `resolve PATH` on a file already resolved). |
 | 7 | Nothing yet: a `--wait` ran out of time before what it waited for came (`review status --wait`, `review request --wait`: no verdict yet; `review inbox --wait`: no request). Not an error; `--json` prints the usual result. Waiting again may succeed. |
 | 130 | Interrupted (SIGINT; the shell reports 128 + 2). |
 | 141 | stdout was closed before the output was written (`leep log \| head -1`); the shell reports 128 + 13 for SIGPIPE. Nothing is printed on stderr. |
@@ -4268,7 +4303,7 @@ line, in addition to the usual text on stderr:
 | `indexing` | 3 | The server's index lags too far behind and it answered 503 after `LEEP_INDEX_WAIT` seconds (60) of retries; `retry_after_ms` says when to try again (ADR 0058). `log`, `last-change`, `blame` and `search` print `indexing: N changesets behind ..., retrying in Ss` while they retry, and `--stale-ok` takes an answer at the newest indexed changeset instead, printing `(answered at X, N behind)` on stderr. |
 | `not_found` | 4 | Something named does not exist. |
 | `conflict` | 5 | Conflicts to resolve, or (with `retryable: true`) a concurrent update that won. |
-| `nothing_to_do` | 6 | Nothing to record. |
+| `nothing_to_do` | 6 | Nothing to record, or the work is already done. |
 | `server_mismatch` | 1 | `LEEP_SERVER` names another server than the working copy's, or the working copy cannot be read to tell, and the command would write; or `workspace add --server` names another server. Nothing was sent (ADR 0136). |
 
 When the server named the error (servers since error codes; see
