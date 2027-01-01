@@ -769,6 +769,17 @@ many. When NAME exists it refuses, says where NAME is and that `leep switch
 NAME` goes there, and says so when NAME is already at the commit this run
 would have made it at, as a run cut off after making the branch leaves it;
 `leep branch NAME` says the same, without the switch. The same holds for `leep switch -c NAME REV` when `REV` is the base.
+A run again does not take such a branch over: leep cannot tell an earlier
+run's branch from one someone else made at the same commit.
+When the answer to making the branch (or to `leep branch -D`, or to the
+ref `leep restack` makes) is lost or cut, the write is not sent again:
+leep reads the ref once, with a 5 s limit. Found where the write asked (at
+the commit asked for, or gone), the write was certainly done, as the
+server makes it only from where it stood, so a note says so and the
+command goes on (`switch -c` switches). Another client making the same
+branch at the same commit at that moment leaves it just as this write
+would have. Otherwise the error says the write may or may not have been
+done and that `leep refs` shows whether the ref is there.
 Without `REV`, from a working copy on a ref other than `main`, the new
 branch starts on that ref's work, so stderr says it is stacked there:
 `note: NAME starts at this working copy's base, on REF, so it is stacked on
@@ -2389,6 +2400,11 @@ change leaves the commit out. It may stop again. A changed path that
 neither the conflicting commit nor the stop touched (a scratch file, an
 edit elsewhere) refuses `--continue`, named, because the copy would hold
 it: commit it by hand if it belongs there, or move or remove it.
+
+**Stopped making NAME** (its answer lost, or the run cut off, after every
+copy was made): the refusals and status say every copy is made and that
+making NAME did not finish, and name no conflict; `leep restack
+--continue` looks at NAME and makes it only if it is not there.
 
 `leep restack --abort` puts the working copy back on B's tip with B as its
 target. It asks the server first, then looks at the disk (not at status,

@@ -1234,7 +1234,15 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             short(m.other)
         );
     }
-    if let Some(r) = &ctx.wc.state.restack {
+    if let Some(r) = ctx.wc.state.restack.as_ref().filter(|r| r.publishing()) {
+        outln!(
+            "restacking {} as {}: every copy made, making {} did not finish (`leep restack \
+             --continue` finishes it; `leep restack --abort` gives it up)",
+            one_line(&r.branch),
+            one_line(&r.name),
+            one_line(&r.name)
+        );
+    } else if let Some(r) = &ctx.wc.state.restack {
         outln!(
             "restacking {} as {}: {} of {} copied (fix the conflicts, then `leep restack \
              --continue`; `leep restack --abort` gives it up)",

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use clap::Args;
-use leep_core::api::CasRefRequest;
+use leep_core::api::{CasRefRequest, CasRefResponse};
 use leep_core::outln;
 use leep_core::prefix::looks_like_prefix;
 use leep_core::refname::{self, is_tag, tag_ref, TAGS_PREFIX};
@@ -15,7 +15,7 @@ use leep_core::ChangesetId;
 
 use super::log_lines::shell_word;
 use super::{print_json, Ctx};
-use crate::error::{CliError, ErrorKind, Result};
+use crate::error::{CliError, Delivery, ErrorKind, Result};
 use crate::fmt::{one_line, plural, prose_line, short};
 use crate::materialize::{materialize, Stats};
 use crate::snapshot::now_secs;
@@ -1343,6 +1343,67 @@ fn target_rev(ctx: &Ctx, rev: Option<&str>) -> Result<ChangesetId> {
     }
 }
 
+/// How long the one look at a ref after a lost answer may take.
+const LOOK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One compare-and-swap whose answer may be lost. The write is never sent
+/// again; the ref is read once instead. `Ok(Ok(answer))`: the server's
+/// answer, or the ref found certainly where the write asked. `Ok(Err(e))`:
+/// the write may or may not have been carried out, `e` being its error.
+pub(crate) fn cas_or_look(
+    ctx: &Ctx,
+    name: &str,
+    req: &CasRefRequest,
+) -> Result<std::result::Result<CasRefResponse, CliError>> {
+    let e = match ctx.client.cas_ref(name, req) {
+        Ok(r) => return Ok(Ok(r)),
+        Err(e) if maybe_done(&e) => e,
+        Err(e) => return Err(e),
+    };
+    // The swap is done only where it held: the ref stood at `expected`
+    // (absent for a create). Found at `new` now, it is certainly where
+    // this run asked. Another client may have made the same swap at the
+    // same moment, its write winning and this one's losing; going on is
+    // harmless then: the ref stands exactly where it would if this write
+    // had won, nothing here moves it again, and the other client's own
+    // answer tells it what it did.
+    match ctx.client.get_ref_once(name, LOOK) {
+        Ok(r) if r.target == req.new => {
+            crate::changes::changed();
+            let at = match req.new {
+                Some(id) => format!("stands at {}", short(id)),
+                None => "is gone".to_string(),
+            };
+            eprintln!(
+                "note: the answer to the write of ref {} was lost; it {at}, as asked, so this \
+                 goes on",
+                one_line(name)
+            );
+            Ok(Ok(CasRefResponse {
+                ok: true,
+                current: req.new,
+            }))
+        }
+        _ => Ok(Err(e)),
+    }
+}
+
+/// Whether a failed ref write may have been carried out: anything but a
+/// request never sent, or leep-server's own answer that it was not done.
+fn maybe_done(e: &CliError) -> bool {
+    match e.delivery() {
+        Delivery::NotSent => false,
+        Delivery::Leep => e.is_retryable(),
+        Delivery::Unknown | Delivery::Unreadable | Delivery::Lost | Delivery::Foreign => true,
+    }
+}
+
+/// The error for a ref write that may or may not have been carried out.
+fn unsure(e: CliError, what: &str, next: &str) -> CliError {
+    e.map_message(|m| format!("{what} may or may not have been done: {m}"))
+        .with_hint(next.to_string())
+}
+
 /// One compare-and-swap; `lost` explains a lost race: the ref already exists
 /// (create) or moved (delete).
 fn swap(
@@ -1352,14 +1413,29 @@ fn swap(
     new: Option<ChangesetId>,
     lost: impl FnOnce() -> String,
 ) -> Result<()> {
-    let resp = ctx.client.cas_ref(
-        name,
-        &CasRefRequest {
-            expected,
-            new,
-            ..CasRefRequest::default()
-        },
-    )?;
+    let req = CasRefRequest {
+        expected,
+        new,
+        ..CasRefRequest::default()
+    };
+    let resp = match cas_or_look(ctx, name, &req)? {
+        Ok(r) => r,
+        Err(e) => {
+            let (what, w) = (one_line(name), shell_word(name));
+            let what = match new {
+                Some(_) => format!("making branch {what}"),
+                None => format!("deleting branch {what}"),
+            };
+            return Err(unsure(
+                e,
+                &what,
+                &format!(
+                    "the answer was lost; `leep refs` shows whether {w} is there and where, \
+                     once the server answers"
+                ),
+            ));
+        }
+    };
     if resp.ok {
         Ok(())
     } else if expected.is_none() {

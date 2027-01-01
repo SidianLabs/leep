@@ -1334,14 +1334,23 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
         ctx.wc.save_state()?;
     }
     pause_at("journal");
-    let made = ctx.client.cas_ref(
-        &j.name,
-        &CasRefRequest {
-            expected: None,
-            new: Some(tip),
-            ..CasRefRequest::default()
-        },
-    )?;
+    let req = CasRefRequest {
+        expected: None,
+        new: Some(tip),
+        ..CasRefRequest::default()
+    };
+    let made = super::branch::cas_or_look(ctx, &j.name, &req)?.map_err(|e| {
+        e.map_message(|m| {
+            format!(
+                "every copy is made, and making ref {} may or may not have been done: {m}",
+                one_line(&j.name)
+            )
+        })
+        .with_hint(
+            "the answer was lost; `leep restack --continue` finishes it once the server \
+             answers: it looks at the ref and makes it only if it is not there",
+        )
+    })?;
     if !made.ok {
         // Made by this restack before it was cut off, or by someone else.
         match ctx.client.get_ref(&j.name)?.target {
