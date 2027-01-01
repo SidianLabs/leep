@@ -19,19 +19,26 @@ Everything the CLI does is HTTPS to the server URL, so the sandbox needs
 exactly one host on its allow-list: `leep.example.com`. If the CLI binary
 comes from somewhere else (step 2), allow that host too.
 
-A refused host does not look like a refusal. Through a proxy that rejects
-the `CONNECT`, every command prints
+A refused host does not always look like a refusal. A proxy that answers
+the `CONNECT` with a refusal is named, and the command exits 1:
+
+```
+leep: cannot reach https://leep.example.com/myrepo: the HTTPS proxy refused to connect to leep.example.com (its CONNECT answer was not 200)
+hint: most likely the network allow-list in front of this machine (HTTPS_PROXY) does not include leep.example.com, ...
+```
+
+A proxy that closes the connection instead gives
 
 ```
 leep: cannot reach https://leep.example.com/myrepo: error sending request for url (...)
-hint: check that leep-server runs at that URL; ...
+hint: check the URL and that leep-server runs there (`curl URL/v1/ready`); ...
 ```
 
-and exits 3, which [CLI.md](CLI.md) ("Exit codes") says is worth retrying.
+and exit 3, which [CLI.md](CLI.md) ("Exit codes") says is worth retrying.
 Here it is not: retrying a host the sandbox refuses never succeeds. If the
-first command you ever run exits 3, check the allow-list before you write a
-retry loop. Many sandbox proxies also print their own line naming the
-refused host.
+first command you ever run exits 3 this way, check the allow-list before
+you write a retry loop. Many sandbox proxies also print their own line
+naming the refused host.
 
 ## 2. Get the CLI
 
