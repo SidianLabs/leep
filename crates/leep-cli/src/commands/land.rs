@@ -1,6 +1,7 @@
 //! `leep land`.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use clap::Args;
 use leep_core::api::{
@@ -17,7 +18,7 @@ use leep_core::{ChangesetId, FileChange, FileKind, RepoPath};
 use super::{print_answer, print_json, Ctx};
 use crate::client::LogQuery;
 use crate::client::{new_land_id, LandReply};
-use crate::error::{exit, CliError, Delivery, ErrorKind, Result};
+use crate::error::{exit, CliError, Delivery, ErrorKind, Result, Unsure};
 use crate::fmt::{one_line, plural, short};
 use crate::markers::{explain, Labels};
 use crate::materialize::{materialize, target_files};
@@ -166,6 +167,18 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
     if let (true, LandResponse::Conflicts { conflicts, .. }) = (dirty, &resp) {
         return Err(conflict_while_dirty(&st, conflicts, &target_ref));
     }
+    // The land is done; moving the working copy to it can take a while,
+    // and its reads are not cut short, so say so before they start.
+    if let LandResponse::Landed {
+        landed,
+        rebased: true,
+        ..
+    } = &resp
+    {
+        if !ctx.json && (!dirty || *landed != base) {
+            eprintln!("{}", moving_line(*landed, &target_ref));
+        }
+    }
     let carried = match &resp {
         LandResponse::Landed {
             landed,
@@ -186,6 +199,12 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         }
         _ => Ok(()),
     };
+    // Only output from here on: the reads share one limit, so a server that
+    // stopped answering cannot hold up a land that is done.
+    let whole = matches!(resp, LandResponse::Landed { .. }).then(|| {
+        let bounded = ctx.client.until(Instant::now() + EXTRAS_WITHIN);
+        std::mem::replace(&mut ctx.client, bounded)
+    });
     // The stack members the server says it left out, exactly those, so a
     // change the target reverted since is not taken as landed (ADR 0135).
     let skipped = match (&resp, &reply.skipped) {
@@ -248,6 +267,14 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                     let orig = ctx.cache.changeset(&client, &base).ok()?;
                     Some(copy_change(base, &orig.changeset, &c.changeset))
                 });
+                let mut unshown = Vec::new();
+                if rebased && landed != base {
+                    match (&copy, &change) {
+                        (None, _) => unshown.push("which head it was replayed onto"),
+                        (Some(_), None) => unshown.push("what the copy changes"),
+                        _ => {}
+                    }
+                }
                 let elsewhere = matches!(change, Some(CopyChange::Elsewhere));
                 let mut lines =
                     landed_lines(landed, base, rebased, &target_ref, attempts, onto, change);
@@ -281,8 +308,13 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                         &plan.sides,
                     );
                 }
-                if let Some(line) = session_line(ctx, base, landed, reply.session_ended) {
-                    outln!("{line}");
+                match session_line(ctx, base, landed, reply.session_ended) {
+                    Ok(Some(line)) => outln!("{line}"),
+                    Ok(None) => {}
+                    Err(Unread) => unshown.push("whether it ended your session"),
+                }
+                if let Some(line) = unshown_line(&unshown) {
+                    eprintln!("{line}");
                 }
                 if let Some(line) = still_targets_line(&ctx.wc.config.target_ref, &target_ref) {
                     eprintln!("{line}");
@@ -295,6 +327,9 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             }
             if let Err(e) = &moved {
                 warn(not_moved_text(e, base, landed));
+            }
+            if let Some(whole) = whole {
+                ctx.client = whole;
             }
             Ok(0)
         }
@@ -807,6 +842,35 @@ fn still_targets_line(wc_target: &str, landed_on: &str) -> Option<String> {
     })
 }
 
+/// How long the reads that only add to the output of a land that is done
+/// may take, all together.
+pub(super) const EXTRAS_WITHIN: Duration = Duration::from_secs(10);
+
+/// A read for the output of a land that is done did not come back.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Unread;
+
+/// Said on stderr as soon as a land is known to be done, before the working
+/// copy moves to it.
+pub(super) fn moving_line(landed: ChangesetId, target: &str) -> String {
+    format!(
+        "landed {} on {target}; now bringing the working copy to it",
+        short(landed)
+    )
+}
+
+/// Said when reads for the output of a land that is done did not come back:
+/// the land stands, only these parts of its report are missing.
+pub(super) fn unshown_line(unshown: &[&str]) -> Option<String> {
+    (!unshown.is_empty()).then(|| {
+        format!(
+            "note: the land is done, but the server did not answer in time (or answered \
+             with an error), so this leaves out {}",
+            unshown.join(" and ")
+        )
+    })
+}
+
 /// What a land of `base` as `landed` did to the session `base` records:
 /// nothing to say when the server answered that it ended none.
 pub(super) fn session_line(
@@ -814,42 +878,43 @@ pub(super) fn session_line(
     base: ChangesetId,
     landed: ChangesetId,
     ended: Option<bool>,
-) -> Option<String> {
+) -> std::result::Result<Option<String>, Unread> {
     if ended == Some(false) {
-        return None;
+        return Ok(None);
     }
-    let key = landed_session(ctx, base)?;
-    session_ended_line(&session_of(ctx, &key)?, base, landed)
+    let Some(key) = landed_session(ctx, base)? else {
+        return Ok(None);
+    };
+    Ok(session_of(ctx, &key)?.and_then(|s| session_ended_line(&s, base, landed)))
 }
 
 /// The agent session the landed commit records: the server ends that
-/// session when its newest commit lands (ADR 0095), best effort.
-fn landed_session(ctx: &Ctx, base: ChangesetId) -> Option<String> {
+/// session when its newest commit lands (ADR 0095).
+fn landed_session(ctx: &Ctx, base: ChangesetId) -> std::result::Result<Option<String>, Unread> {
     let client = ctx.client.for_an_extra();
-    let info = ctx.cache.changeset(&client, &base).ok()?;
-    info.changeset
+    let info = ctx.cache.changeset(&client, &base).map_err(|_| Unread)?;
+    Ok(info
+        .changeset
         .extra
         .get(EXTRA_AGENT_SESSION)
         .filter(|k| !k.is_empty())
-        .cloned()
+        .cloned())
 }
 
-/// The caller's session of `key` as the server has it now, best effort:
-/// `None` from a server without sessions too.
-fn session_of(ctx: &Ctx, key: &str) -> Option<SessionEntry> {
+/// The caller's session of `key` as the server has it now: `None` from a
+/// server without sessions too.
+fn session_of(ctx: &Ctx, key: &str) -> std::result::Result<Option<SessionEntry>, Unread> {
     let query = [
         ("mine", "true".into()),
         ("session", key.to_string()),
         ("all", "true".into()),
         ("limit", "1".into()),
     ];
-    ctx.client
-        .for_an_extra()
-        .sessions(&query)
-        .ok()?
-        .sessions
-        .into_iter()
-        .next()
+    match ctx.client.for_an_extra().sessions(&query) {
+        Ok(page) => Ok(page.sessions.into_iter().next()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Unread),
+    }
 }
 
 /// Said after a land that ended the lander's session, which would
@@ -1044,15 +1109,19 @@ pub(super) fn land_creating(
     result.map_err(|e| answer_lost(e, base, target_ref, squash, kept))
 }
 
-/// Whether a failed land may have been carried out: an error that sending
-/// again can change, an answer that came but could not be read, one after
-/// an attempt that may have reached the server, or any answer to the land
-/// from something in front of the server. When the id was `kept` from an
-/// earlier run, also any error that is not leep-server's own answer (a
+/// Whether a failed land may have been carried out: whatever
+/// [`CliError::unsure`] counts (leep-server's own 5xx or 408 among them), an
+/// error that sending again can change, an answer that came but could not be
+/// read, one after an attempt that may have reached the server, or any
+/// answer to the land from something in front of the server. When the id
+/// was `kept` from an earlier run, also any error that is not leep-server's own answer (a
 /// refused connection, a gateway's page to a read before the land): only
 /// the server can say what came of that run's land. A new id may go on
 /// such an error, as this run's land did not reach the server.
 fn outcome_unknown(e: &CliError, kept: bool) -> bool {
+    if e.unsure().is_some() {
+        return true;
+    }
     match e.delivery() {
         Delivery::Unreadable | Delivery::Lost => true,
         Delivery::Leep => e.is_retryable(),
@@ -1062,9 +1131,11 @@ fn outcome_unknown(e: &CliError, kept: bool) -> bool {
 
 /// A land that may have been carried out though its answer was lost (a
 /// timeout, a dropped connection, a 5xx, also from a gateway in front, or
-/// an answer cut short) says so, and when running it again is safe. Not
-/// when no attempt was sent (every connection refused): then the error's
-/// own hint, to check the URL, stands. The id stays in this working copy
+/// an answer cut short) says so, and when running it again is safe; after
+/// leep-server's own 5xx or 408 it says that the server reported an error
+/// or stopped the request, not that the answer was lost. Not when no
+/// attempt was sent (every connection refused): then the error's own
+/// hint, to check the URL, stands. The id stays in this working copy
 /// for this commit and ref ([`pending_land_id`]): a server that records
 /// land ids answers the resend with the first result, and for one that
 /// does not, the run stops instead of sending ([`Pending::Ask`]). Another
@@ -1086,6 +1157,7 @@ fn answer_lost(
     kept: bool,
 ) -> CliError {
     let lost = matches!(e.delivery(), Delivery::Unreadable | Delivery::Lost)
+        || e.unsure().is_some()
         || (e.is_retryable()
             && e.refused().is_none()
             && e.delivery() != Delivery::NotSent
@@ -1119,7 +1191,17 @@ fn answer_lost(
             sentence(own)
         ),
         None if refused => "the land may have been carried out all the same".into(),
-        None => "the land may have been carried out before its answer was lost".into(),
+        None => match e.unsure() {
+            Some(Unsure::ServerError) => "the server reported an error, and the land may or \
+                                          may not have been carried out"
+                .into(),
+            Some(Unsure::TimedOut) => "the server stopped the request at its time limit, and \
+                                       the land may or may not have been carried out"
+                .into(),
+            Some(Unsure::Lost) | None => {
+                "the land may have been carried out before its answer was lost".into()
+            }
+        },
     };
     e.with_hint(format!(
         "{what}. Once the server \
@@ -2058,5 +2140,60 @@ mod tests {
             answer_lost(settled, base, "main", false, false).hint(),
             None
         );
+    }
+
+    /// leep-server's own 5xx or 408 after a land is said as what it is, not
+    /// as a lost answer, and running the same land again stays the way to
+    /// settle it. A lost answer keeps its words.
+    #[test]
+    fn a_server_error_on_a_land_says_the_server_reported_it() {
+        let base = ChangesetId(leep_core::Hash([7; 32]));
+        for (status, words) in [
+            (500, "the server reported an error"),
+            (503, "the server reported an error"),
+            (408, "the server stopped the request at its time limit"),
+        ] {
+            let e = CliError::server("unavailable")
+                .with_http_status(status)
+                .with_delivery(Delivery::Leep)
+                .retryable(false);
+            assert!(outcome_unknown(&e, false), "{status}");
+            let hint = answer_lost(e, base, "main", false, false)
+                .hint()
+                .unwrap()
+                .to_string();
+            assert!(hint.starts_with(words), "{status}: {hint}");
+            assert!(
+                hint.contains("may or may not have been carried out"),
+                "{hint}"
+            );
+            assert!(!hint.contains("answer was lost"), "{hint}");
+            assert!(hint.contains("run the same `leep land` again"), "{hint}");
+        }
+        let e = CliError::server("connection closed").with_delivery(Delivery::Lost);
+        let hint = answer_lost(e, base, "main", false, false)
+            .hint()
+            .unwrap()
+            .to_string();
+        assert!(hint.contains("before its answer was lost"), "{hint}");
+    }
+
+    /// The reads that only add to a done land's report say what they left
+    /// out, and nothing when they left out nothing.
+    #[test]
+    fn a_report_cut_short_says_what_it_leaves_out() {
+        assert_eq!(unshown_line(&[]), None);
+        let line = unshown_line(&[
+            "which head it was replayed onto",
+            "whether it ended your session",
+        ])
+        .unwrap();
+        assert!(line.starts_with("note: the land is done"), "{line}");
+        assert!(
+            line.ends_with("which head it was replayed onto and whether it ended your session"),
+            "{line}"
+        );
+        let id = ChangesetId(leep_core::Hash([7; 32]));
+        assert!(moving_line(id, "main").starts_with(&format!("landed {} on main", short(id))));
     }
 }

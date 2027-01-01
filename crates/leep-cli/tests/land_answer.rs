@@ -6,6 +6,7 @@
 mod common;
 
 use std::fs;
+use std::time::{Duration, Instant};
 
 use common::Mock;
 use leep_cli::cache::Cache;
@@ -150,6 +151,40 @@ fn a_failed_revert_lookup_says_it_could_not_look() {
         "{text}"
     );
     assert_absent(&text, &["if that is reverted later", "Nothing new landed"]);
+}
+
+/// A server that stops answering after the land holds up its report for
+/// a bounded time only: the land is reported, the lookup it could not make
+/// is said, and `--json` is still one document with the same fields.
+#[test]
+fn a_stuck_lookup_after_the_land_does_not_hold_it_up() {
+    for json in [false, true] {
+        let mut w = wc(2);
+        let top = w.stack[1];
+        w.answer_with(json!({
+            "moved": true,
+            "skipped": [skip(top, "original_in_history", w.main)],
+        }));
+        w.mock.data.lock().unwrap().log_delay = Some(Duration::from_secs(60));
+        let started = Instant::now();
+        let text = w.land(json);
+        let took = started.elapsed();
+        // The move reads the log too, for its own 10 s; unbounded, the
+        // lookup alone would take 60 s.
+        assert!(took < Duration::from_secs(40), "{took:?}");
+        if json {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["status"], "landed", "{v}");
+            assert_eq!(v["skipped"][0]["changeset"], json!(top), "{v}");
+            assert!(v.get("skipped_reverted_by").is_none(), "{v}");
+        } else {
+            assert!(text.contains("Landed "), "{text}");
+            assert!(
+                text.contains("whether main reverted it since could not be looked up"),
+                "{text}"
+            );
+        }
+    }
 }
 
 /// A land again of a stack whose copy is on the ref: nothing moved, and

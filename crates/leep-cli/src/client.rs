@@ -165,7 +165,7 @@ pub struct Client {
     /// Whether something in front of the server refuses `/v1/submit`;
     /// shared by clones.
     submit_path: Arc<Mutex<PathRefused>>,
-    /// When every download of this client must be over ([`Client::until`]).
+    /// When every request of this client must be over ([`Client::until`]).
     until: Option<std::time::Instant>,
 }
 
@@ -917,6 +917,19 @@ impl Client {
         eprintln!("{}", busy_read_line(&reason, wait));
     }
 
+    /// One stderr line, as [`Client::note_busy_read`], for a read sent again
+    /// after a 503 that did not promise that nothing was done ([`away`]).
+    fn note_away_read(&self, wait: Duration) {
+        use std::sync::atomic::Ordering;
+        if !self.busy_notes || self.busy_noted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        eprintln!(
+            "the server is unavailable for now (often its database); trying again in {:.1}s",
+            wait.as_secs_f64()
+        );
+    }
+
     /// Wait out one refusal for the body budget ([`no_room`]), the server's
     /// or the token's, which a whole fleet may share, and say so.
     /// The request was refused before its handler ran, like a land that was
@@ -1034,7 +1047,7 @@ impl Client {
         self
     }
 
-    /// This client for several downloads that share one time limit: one
+    /// This client for several requests that share one time limit: one
     /// still open at `end` is cut off, and a read refused for now (429, or
     /// 503 with `Leep-Refused`) is not sent again after it.
     pub fn until(&self, end: std::time::Instant) -> Client {
@@ -1356,7 +1369,12 @@ impl Client {
         let mut built = built
             .map_err(|e| CliError::user(leep_core::redact::text(&format!("bad request: {e}"))))
             .map_err(unsent)?;
-        let limit = limit_of(&mut built);
+        let mut limit = limit_of(&mut built);
+        // A client with a time limit for all its requests ([`Client::until`]).
+        if self.until.is_some() {
+            limit = self.left(limit);
+            *built.timeout_mut() = Some(limit);
+        }
         let read = built.method() == reqwest::Method::GET;
         // `POST /v1/context` is a query (ADR 0097): sent again on a shed
         // or a rate limit like a search.
@@ -1381,6 +1399,8 @@ impl Client {
         let mut refusals = 0;
         let mut waited = Duration::ZERO;
         let mut room = RoomWait::default();
+        // A read waits out one 503 that said when to come back ([`away`]).
+        let mut away_waited = false;
         loop {
             // Each pass: a mark set during a back-off stops the resend.
             let first = attempt == 1 && drops == 0 && refusals == 0;
@@ -1459,6 +1479,25 @@ impl Client {
                 ) {
                     self.note_busy_read(&resp, wait);
                     self.pause(wait);
+                    attempt += 1;
+                    current = next;
+                    continue;
+                }
+                return Err(self.error_from(resp));
+            }
+            if read && !away_waited && self.refusal_retries && away(&resp) {
+                // Sending a read again is safe whatever the server did; once
+                // only, as an outage longer than the stated pause is reported.
+                if let (Some(next), Some(wait)) = (
+                    spare,
+                    retry_after(&resp)
+                        .filter(|w| *w <= MAX_RETRY_WAIT)
+                        .map(|w| jittered(w).min(MAX_RETRY_WAIT))
+                        .filter(|w| *w <= self.left(*w)),
+                ) {
+                    self.note_away_read(wait);
+                    self.pause(wait);
+                    away_waited = true;
                     attempt += 1;
                     current = next;
                     continue;
@@ -4083,6 +4122,19 @@ pub(crate) fn waited_for_room(e: CliError, room: RoomWait) -> CliError {
          the command again later",
         room.waited.as_secs_f64()
     ))
+}
+
+/// Whether an answer is leep-server's 503 that says when to come back but not
+/// that nothing was done: no `Leep-Refused`, no indexing wait (ADR 0058, a
+/// wait of its own). Its database it could not reach, for one (`unavailable`,
+/// `Retry-After: 2`). Read from the headers, so the body stays for the error.
+fn away(resp: &Response) -> bool {
+    let h = resp.headers();
+    resp.status() == StatusCode::SERVICE_UNAVAILABLE
+        && names_leep(h)
+        && h.contains_key(RETRY_AFTER)
+        && !h.contains_key(REFUSED_HEADER)
+        && !h.contains_key(INDEXING_HEADER)
 }
 
 /// Whether the server refused the request for its body budget (`503`) or for
@@ -7970,6 +8022,75 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Server);
         assert_eq!(e.refused(), None);
         assert_eq!(e.retry_after_ms(), None);
+    }
+
+    /// Leep's answer while its database cannot be reached.
+    fn away_answer(after: u32) -> String {
+        reply(
+            "503 Service Unavailable",
+            &format!("leep-version: 0.0.0\r\nretry-after: {after}\r\n"),
+            r#"{"error":"the database is unavailable","code":"unavailable"}"#,
+        )
+    }
+
+    /// A read the server is away for waits the stated time and goes once
+    /// more; a write, a second such answer, a pause over the limit and a
+    /// client that must not sleep get the error at once.
+    #[test]
+    fn a_read_the_server_is_away_for_is_sent_once_more() {
+        let id = ChangesetId(Hash::of_blob(b"x"));
+        let (url, heads) = recording_stub(vec![away_answer(0), found()]);
+        Client::new(&url).search(&id, &search_query()).unwrap();
+        assert_eq!(heads.lock().unwrap().len(), 2);
+
+        let (url, heads) = recording_stub(vec![away_answer(0), away_answer(0), found()]);
+        let e = Client::new(&url).search(&id, &search_query()).unwrap_err();
+        assert_eq!(heads.lock().unwrap().len(), 2);
+        assert_eq!(e.kind(), ErrorKind::Server);
+        assert_eq!(e.refused(), None);
+
+        let over = MAX_RETRY_WAIT.as_secs() as u32 + 1;
+        let (url, heads) = recording_stub(vec![away_answer(over), found()]);
+        Client::new(&url).search(&id, &search_query()).unwrap_err();
+        assert_eq!(heads.lock().unwrap().len(), 1);
+
+        let (url, heads) = recording_stub(vec![away_answer(0), found()]);
+        Client::new(&url)
+            .for_an_extra()
+            .search(&id, &search_query())
+            .unwrap_err();
+        assert_eq!(heads.lock().unwrap().len(), 1);
+
+        for (what, ok, ask) in requests_of_a_commit() {
+            let (url, seen) = body_stub(vec![away_answer(0), ok]);
+            let (client, _) = recording(Client::new(&url));
+            let tries = if what.starts_with("GET") { 2 } else { 1 };
+            assert_eq!(ask(&client).is_ok(), tries == 2, "{what}");
+            assert_eq!(seen.lock().unwrap().len(), tries, "{what}");
+        }
+    }
+
+    /// [`Client::until`] cuts off an ordinary request too, not only a
+    /// download: a land's report must not wait on a server that is stuck.
+    #[test]
+    fn a_time_limit_cuts_off_a_request_that_gets_no_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming() {
+                held.push(conn);
+            }
+        });
+        let started = std::time::Instant::now();
+        let c = Client::new(&url).until(started + Duration::from_millis(300));
+        let id = ChangesetId(Hash::of_blob(b"x"));
+        c.get_changeset(&id).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// One answer of `head` (its header lines) and `body`; the request's

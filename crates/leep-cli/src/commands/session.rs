@@ -169,8 +169,6 @@ pub fn new_key() -> String {
     format!("leep-{}", hex::encode(b))
 }
 
-/// A server older than ADR 0095, or one started with `--sessions off`,
-/// has no sessions.
 /// A refused start whose key this working copy could not forget: the
 /// refusal stays the error, and its hint says the key is still kept.
 fn still_kept(e: CliError, key: &str, saving: &CliError) -> CliError {
@@ -185,6 +183,8 @@ fn still_kept(e: CliError, key: &str, saving: &CliError) -> CliError {
     e.with_hint(hint)
 }
 
+/// A server older than ADR 0095, or one started with `--sessions off`,
+/// has no sessions.
 fn unsupported(e: CliError) -> CliError {
     let off = e.kind() == ErrorKind::NotFound
         && (e.server_code().is_none() || e.message().contains("keeps none"));

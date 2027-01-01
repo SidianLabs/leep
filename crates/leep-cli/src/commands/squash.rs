@@ -14,13 +14,17 @@
 //! and the move onto the target after it.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use clap::Args;
 use leep_core::api::{Authorship, CasRefRequest, LandResponse, MergeRequest, MergeResponse};
 use leep_core::{outln, Changeset, ChangesetId};
 
 use super::commit::{self, with_trailers, CommitArgs};
-use super::land::{land_creating, land_json, review_guidance, session_line};
+use super::land::{
+    land_creating, land_json, moving_line, review_guidance, session_line, unshown_line, Unread,
+    EXTRAS_WITHIN,
+};
 use super::review_range::{landing_range, Range};
 use super::squash_plan::{self, squash_changes, way_on, Already, Plan, Shown, Squash, Want};
 use super::{land_check, print_answer, print_json, Ctx};
@@ -262,6 +266,11 @@ fn squash_and_land(
         } => {
             ctx.wc.state.pending_squash = None;
             ctx.wc.save_state()?;
+            // Moving the working copy can take a while: say first that the
+            // land is done.
+            if !ctx.json {
+                eprintln!("{}", moving_line(*landed, target));
+            }
             let moved = follow(ctx, &branch, target, *landed);
             if ctx.json {
                 let mut v = land_json(&resp, target)?;
@@ -271,8 +280,19 @@ fn squash_and_land(
                 print_json(&v)?;
             } else {
                 outln!("Landed {landed} on {target}: {branch} as one changeset");
-                if let Some(line) = session_line(ctx, id, *landed, reply.session_ended) {
-                    outln!("{line}");
+                // Only output: bounded, so it cannot hold up a done land.
+                let bounded = ctx.client.until(Instant::now() + EXTRAS_WITHIN);
+                let whole = std::mem::replace(&mut ctx.client, bounded);
+                let line = session_line(ctx, id, *landed, reply.session_ended);
+                ctx.client = whole;
+                match line {
+                    Ok(Some(line)) => outln!("{line}"),
+                    Ok(None) => {}
+                    Err(Unread) => {
+                        if let Some(l) = unshown_line(&["whether it ended your session"]) {
+                            eprintln!("{l}");
+                        }
+                    }
                 }
             }
             if *rebased && *landed != id {

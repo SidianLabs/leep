@@ -4331,6 +4331,28 @@ that ends on a 409 (`conflict`, retryable) says the same: with several
 servers the 409 speaks for the last try only, and the id is kept. A land
 that never reached the server (the connection was refused) says only that.
 
+leep-server's own 5xx or 408 to a land is said as what it is: the server
+reported an error, or stopped the request at its time limit, and the land
+may or may not have been carried out. The id is kept the same way, and the
+same `leep land` again settles it.
+
+A read (a GET) that leep-server answers 503 with a `Retry-After` and without
+`Leep-Refused` (code `unavailable`: it cannot reach its database) waits the
+stated time, at most 10 s, says so on stderr without `--json` (`the server
+is unavailable for now (often its database); trying again in 2.1s`) and is
+sent once more; a second such answer is the error. A write is not sent again, and neither is a
+read of a client that must not wait (the MCP server, and the reads that only
+add to a command's output).
+
+Once a land is known to be done, `leep land` says so on stderr (`landed
+<id> on main; now bringing the working copy to it`) before it moves the
+working copy there; those reads are needed, and not cut short. The reads
+that only add to its report (the head a rebased land was replayed onto, the
+revert lookup for members left out, whether the land ended a session) share
+10 s. What they could not read is said (`note: the land is done, but the
+server did not answer in time ...`), and the land exits 0. `--json` prints
+the same one document.
+
 `code` values are stable; new ones may be added. `retryable` says whether
 running the same command again can succeed. Commands that finish with
 conflicts (`land`, `sync`, `merge`, `cherry-pick`, `revert`, `stash apply`)
