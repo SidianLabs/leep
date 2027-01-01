@@ -8,7 +8,7 @@ mod common;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use common::Mock;
+use common::{Gateway, GatewayPage, Mock};
 use leep_core::FileKind;
 
 struct Env {
@@ -156,4 +156,81 @@ fn a_server_error_keeps_the_key_and_a_refusal_does_not() {
         );
         assert!(!err.contains("answer was lost"), "{code} {header:?}: {err}");
     }
+}
+
+/// leep-server stops a request at its time limit wherever it is, so a 408
+/// may follow a session written: the key stays.
+#[test]
+fn a_timed_out_start_keeps_the_key() {
+    let env = Env::new();
+    env.mock.data.lock().unwrap().refuse_sessions = Some(408);
+    let out = env.run(&["session", "start", "-t", "work"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    let key = env.kept().expect("kept after a 408");
+    assert!(
+        err.contains(
+            "the server stopped the request at its time limit, and the session may or may not \
+             have been started"
+        ),
+        "{err}"
+    );
+    assert!(err.contains(&format!("its key {key} is kept")), "{err}");
+}
+
+/// A gateway's 401, 403 or 404, or its redirect to a login page, did not
+/// pass the start on: no key is kept, and the gateway's hint is shown.
+#[test]
+fn a_gateway_refusal_keeps_no_key() {
+    for (page, hint) in [
+        (
+            GatewayPage::json(401, r#"{"message":"Unauthorized"}"#),
+            "leep auth login",
+        ),
+        (GatewayPage::html(403), "leep auth login"),
+        (GatewayPage::html(404), "leep auth login"),
+        (GatewayPage::login_redirect(), "LEEP_EXTRA_HEADERS"),
+    ] {
+        let status = page.status;
+        let env = Env::new();
+        env.mock.data.lock().unwrap().gateway = Some(Gateway::WritePage(page));
+        let out = env.run(&["session", "start", "-t", "work"]);
+        let err = text(&out.stderr);
+        assert!(!out.status.success(), "{status}: {err}");
+        assert_eq!(env.kept(), None, "{status}: {err}");
+        assert!(env.declared().is_empty(), "{status}: {err}");
+        assert!(!err.contains("may or may not"), "{status}: {err}");
+        assert!(!err.contains("is kept"), "{status}: {err}");
+        assert!(err.contains("hint: "), "{status}: {err}");
+        assert!(err.contains(hint), "{status}: {err}");
+    }
+}
+
+/// A refused start whose key could not be taken back out shows the
+/// refusal, and beside it that the key is still kept.
+#[test]
+fn a_refusal_whose_key_cannot_be_forgotten_says_both() {
+    let env = Env::new();
+    let state = env.repo().join(".leep").join("state.json");
+    {
+        let mut d = env.mock.data.lock().unwrap();
+        d.refuse_sessions = Some(403);
+        // The working copy's state file turned into a directory while the
+        // start was on its way, so saving it fails.
+        let at = state.clone();
+        d.on_session = Some(Box::new(move || {
+            std::fs::remove_file(&at).unwrap();
+            std::fs::create_dir(&at).unwrap();
+        }));
+    }
+    let out = env.run(&["session", "start", "-t", "work"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("refused"), "{err}");
+    assert!(
+        err.contains("this working copy still keeps the key "),
+        "{err}"
+    );
+    assert!(err.contains("`leep session end` forgets it"), "{err}");
+    std::fs::remove_dir(&state).unwrap();
 }

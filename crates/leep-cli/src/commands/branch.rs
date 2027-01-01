@@ -1449,6 +1449,7 @@ pub(crate) fn unsure(e: CliError, why: Why, what: &str, next: &str) -> CliError 
     let said = match why {
         Why::Lost => "the answer was lost",
         Why::ServerError => "the server reported an error",
+        Why::TimedOut => "the server stopped the request at its time limit",
     };
     e.map_message(|m| format!("{what} may or may not have been done: {m}"))
         .with_hint(format!("{said}; {next}"))

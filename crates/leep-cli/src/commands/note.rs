@@ -318,6 +318,10 @@ fn lost_note_hint(e: CliError) -> CliError {
         Some(Unsure::ServerError) => {
             "the server reported an error, and the note may or may not have been written"
         }
+        Some(Unsure::TimedOut) => {
+            "the server stopped the request at its time limit, and the note may or may not \
+             have been written"
+        }
     };
     e.with_hint(format!(
         "{said}: `leep note list --mine` shows your notes. Writing it again makes a second one"

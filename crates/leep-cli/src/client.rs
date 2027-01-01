@@ -1374,6 +1374,7 @@ impl Client {
         let askable = !["/v1/land", "/v1/submit"]
             .iter()
             .any(|p| built.url().path().ends_with(p));
+        let asked = (built.method().to_string(), built.url().clone());
         let mut current = built;
         let mut attempt = 1;
         let mut drops = 0;
@@ -1407,7 +1408,10 @@ impl Client {
             crate::skew::observe(resp.headers());
             let status = resp.status();
             if status.is_success() {
-                return Ok(resp);
+                return match self.sent_to_login(&asked.0, &asked.1, &resp) {
+                    Some(e) => Err(e),
+                    None => Ok(resp),
+                };
             }
             if blob_upload && self.refused_uploads_return && no_room(&resp) {
                 return Err(self.error_from(resp));
@@ -1481,6 +1485,38 @@ impl Client {
             }
             return Err(self.error_from(resp));
         }
+    }
+
+    /// A page something in front of the server answered after redirecting
+    /// the request to another path at the same address (its login page,
+    /// say): the request never reached the endpoint it was sent to, as a
+    /// gateway redirects instead of passing a request on.
+    fn sent_to_login(
+        &self,
+        method: &str,
+        asked: &reqwest::Url,
+        resp: &Response,
+    ) -> Option<CliError> {
+        let page = content_type(resp.headers()).is_some_and(|c| is_html("", Some(&c)));
+        if resp.url().path() == asked.path() || names_leep(resp.headers()) || !page {
+            return None;
+        }
+        Some(
+            CliError::user(format!(
+                "{} answered {method} {} with a redirect to {}, a page rather than Leep's \
+                 answer; the request was not passed on to the server",
+                self.shown,
+                asked.path(),
+                crate::redirect::shown(resp.url())
+            ))
+            .with_hint(
+                "usually a gateway in front of the server asking for a login, because its \
+                 service token is missing or has expired: check LEEP_EXTRA_HEADERS, and the \
+                 URL with `leep whoami`",
+            )
+            .with_request_id(Some(self.request_id()))
+            .with_delivery(Delivery::Foreign),
+        )
     }
 
     fn error_from(&self, resp: Response) -> CliError {

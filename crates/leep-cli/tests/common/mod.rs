@@ -387,6 +387,9 @@ pub struct Data {
     /// Answer this many more ref swaps with a 500 of leep-server's own,
     /// doing nothing.
     pub fail_cas_leep: usize,
+    /// Answer this many more ref swaps 408 with a `Leep-Version` header,
+    /// not carried out, as leep-server stops a request at its time limit.
+    pub time_out_cas_leep: usize,
     /// Run once when a merge is asked for, as another client would that
     /// moves a ref after this one read it.
     pub on_merge: Option<fn(&mut Data)>,
@@ -409,6 +412,9 @@ pub struct Data {
     pub lose_session_answers: usize,
     /// Refuse session starts with this status, keeping nothing.
     pub refuse_sessions: Option<u16>,
+    /// Run on each session start before it is answered, as something else
+    /// happening meanwhile on the client's machine.
+    pub on_session: Option<Box<dyn Fn() + Send>>,
     /// Refuse note writes with this status, keeping nothing.
     pub refuse_notes: Option<u16>,
     /// The `Leep-Refused` value those two refusals carry, if any: the
@@ -592,8 +598,8 @@ pub enum BlobFault {
 
 /// Answers [`Data::busy_reads`] reads as busy, and applies
 /// [`Data::blob_faults`] for the blob asked, else [`Data::blob_fault`], to
-/// blob downloads, and [`Data::busy_cas`] and [`Data::fail_cas_leep`] to ref
-/// swaps.
+/// blob downloads, and [`Data::busy_cas`], [`Data::fail_cas_leep`] and
+/// [`Data::time_out_cas_leep`] to ref swaps.
 async fn blob_faults(
     State(s): State<Shared>,
     req: axum::extract::Request,
@@ -610,6 +616,9 @@ async fn blob_faults(
         } else if d.fail_cas_leep > 0 {
             d.fail_cas_leep -= 1;
             Some((StatusCode::INTERNAL_SERVER_ERROR, "storage failed"))
+        } else if d.time_out_cas_leep > 0 {
+            d.time_out_cas_leep -= 1;
+            Some((StatusCode::REQUEST_TIMEOUT, "request timed out"))
         } else {
             None
         };
@@ -1742,6 +1751,9 @@ async fn declare_session(
     use axum::response::IntoResponse;
     let mut d = s.lock().unwrap();
     d.declared.push(req.session.clone());
+    if let Some(f) = &d.on_session {
+        f();
+    }
     if let Some(code) = d.refuse_sessions {
         return Err(refusal(&d, code));
     }
@@ -3147,6 +3159,9 @@ pub enum Gateway {
     /// page (its answer lost), then answer every later land with the
     /// second, not carried out; pass every other request on.
     LandThen(GatewayPage, GatewayPage),
+    /// Answer every request but a `GET` with this page, not passed on, and
+    /// pass reads on: a gateway whose rule for writes refuses them.
+    WritePage(GatewayPage),
 }
 
 #[derive(Clone, Debug)]
@@ -3156,6 +3171,8 @@ pub struct GatewayPage {
     pub body: String,
     /// Echo the request's `X-Request-Id`, as some proxies do.
     pub echo_request_id: bool,
+    /// A `Location` header, for a redirect.
+    pub location: Option<&'static str>,
 }
 
 impl GatewayPage {
@@ -3167,6 +3184,7 @@ impl GatewayPage {
             status,
             content_type: "text/html; charset=UTF-8",
             echo_request_id: false,
+            location: None,
             body: format!(
                 "<!DOCTYPE html>\n<html><head><title>{status} | gateway</title></head>\n\
                  <body><h1>Error {status}</h1>\n{filler}</body></html>\n"
@@ -3181,6 +3199,20 @@ impl GatewayPage {
             content_type: "application/json",
             body: body.to_string(),
             echo_request_id: false,
+            location: None,
+        }
+    }
+
+    /// A redirect to the login page at [`LOGIN_PATH`] on the same address,
+    /// which the mock answers with [`GatewayPage::login`] while a gateway
+    /// is set.
+    pub fn login_redirect() -> GatewayPage {
+        GatewayPage {
+            status: 302,
+            content_type: "text/html",
+            body: String::new(),
+            echo_request_id: false,
+            location: Some(LOGIN_PATH),
         }
     }
 
@@ -3195,12 +3227,16 @@ impl GatewayPage {
         GatewayPage {
             status: 200,
             echo_request_id: false,
+            location: None,
             content_type: "text/html",
             body: "<!DOCTYPE html><html><body><form action=\"/login\">Sign in</form></body></html>"
                 .into(),
         }
     }
 }
+
+/// Where [`GatewayPage::login_redirect`] points.
+pub const LOGIN_PATH: &str = "/login";
 
 fn gateway_page(
     p: &GatewayPage,
@@ -3214,6 +3250,12 @@ fn gateway_page(
     );
     if let Some(id) = req_id.filter(|_| p.echo_request_id) {
         resp.headers_mut().insert(REQUEST_ID_HEADER, id);
+    }
+    if let Some(to) = p.location {
+        resp.headers_mut().insert(
+            axum::http::header::LOCATION,
+            axum::http::HeaderValue::from_static(to),
+        );
     }
     resp
 }
@@ -3263,6 +3305,7 @@ async fn gateway(
     let land = req.method() == axum::http::Method::POST && req.uri().path() == "/v1/land";
     match g {
         None => next.run(req).await,
+        Some(_) if req.uri().path() == LOGIN_PATH => gateway_page(&GatewayPage::login(), id),
         Some(Gateway::Page(p)) => gateway_page(&p, id),
         Some(Gateway::BlobsPage(p))
             if req.method() == axum::http::Method::GET
@@ -3295,6 +3338,10 @@ async fn gateway(
             gateway_page(&first, id)
         }
         Some(Gateway::LandThen(..)) => next.run(req).await,
+        Some(Gateway::WritePage(p)) if req.method() != axum::http::Method::GET => {
+            gateway_page(&p, id)
+        }
+        Some(Gateway::WritePage(_)) => next.run(req).await,
         Some(Gateway::CutLand(p)) => {
             let resp = next.run(req).await;
             if !land {

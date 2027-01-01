@@ -1029,10 +1029,14 @@ it kept in the working copy, so the next commit starts a new session.
 `leep session start` keeps a key it makes before it asks the server, so
 when the answer is lost the same command again goes on with that session
 instead of starting a second one. A start that was never sent, or that
-the server refused before doing anything (a 4xx, or a 503 with
-`Leep-Refused`), takes the key back out; after a 500, or a 503 without
-that header, the session may have been written, so the key stays and
-the hint says so. `leep session end`
+was refused before anything was done, takes the key back out: a 4xx but
+a 408, a 429 or 503 with `Leep-Refused`, or an answer from something in
+front of the server below 500 (a gateway's 401, 403 or 404, or its
+redirect to a login page). After a 500 or more without that header, or a
+408 (the server stops a request at its time limit wherever it is), the
+session may have been written, so the key stays and the hint says so. If
+the working copy cannot be saved without the key after a refusal, the
+refusal is shown with a hint that the key is still kept. `leep session end`
 with a kept key that names no session on the server forgets the key and
 exits 4.
 

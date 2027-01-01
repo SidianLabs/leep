@@ -171,6 +171,20 @@ pub fn new_key() -> String {
 
 /// A server older than ADR 0095, or one started with `--sessions off`,
 /// has no sessions.
+/// A refused start whose key this working copy could not forget: the
+/// refusal stays the error, and its hint says the key is still kept.
+fn still_kept(e: CliError, key: &str, saving: &CliError) -> CliError {
+    let kept = format!(
+        "this working copy still keeps the key {key}, as saving it without the key failed \
+         ({saving}); no session has that key, and `leep session end` forgets it"
+    );
+    let hint = match e.hint() {
+        Some(h) => format!("{h}. Also, {kept}"),
+        None => kept,
+    };
+    e.with_hint(hint)
+}
+
 fn unsupported(e: CliError) -> CliError {
     let off = e.kind() == ErrorKind::NotFound
         && (e.server_code().is_none() || e.message().contains("keeps none"));
@@ -295,11 +309,18 @@ pub fn declare_session(
                         "the server reported an error, and the session may or may not have \
                          been started"
                     }
+                    Some(Unsure::TimedOut) => {
+                        "the server stopped the request at its time limit, and the session may \
+                         or may not have been started"
+                    }
                     // Certainly not started: the key names nothing.
                     None => {
                         wc.state.session = None;
-                        wc.save_state()?;
-                        return Err(unsupported(e));
+                        let e = unsupported(e);
+                        return Err(match wc.save_state() {
+                            Ok(()) => e,
+                            Err(saving) => still_kept(e, &key, &saving),
+                        });
                     }
                 };
                 e = e.with_hint(format!(

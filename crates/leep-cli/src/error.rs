@@ -205,11 +205,14 @@ const FILES_FULL_HINT: &str = "the disk is full. A command that downloads files 
 /// ([`CliError::unsure`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unsure {
-    /// The answer was lost or cut, or came from something in front of the
-    /// server.
+    /// The answer was lost or cut, or something in front of the server
+    /// answered that it failed (a gateway's 5xx).
     Lost,
     /// leep-server answered that it failed (a 5xx without `Leep-Refused`).
     ServerError,
+    /// The request ran out of time (a 408), its own or a gateway's: the
+    /// work may have been done before it was stopped.
+    TimedOut,
 }
 
 /// What a failed request says about whether the server got it.
@@ -556,21 +559,24 @@ impl CliError {
 
     /// Why a failed write may have been carried out, or `None` where it
     /// certainly was not: a request never sent, a 429 or a refusal before
-    /// any work (`Leep-Refused`), leep-server's own answer below 500, or an
+    /// any work (`Leep-Refused`), an answer below 500 but a 408, or an
     /// error that is not a request's. A 5xx of leep-server's may follow
-    /// work done (its database's answer to a COMMIT lost, say), and an
-    /// answer from something in front of it (a gateway's 502 or 504) may
-    /// follow a write the server did.
+    /// work done (its database's answer to a COMMIT lost, say), as may a
+    /// 408 (leep-server stops a request at its time limit wherever it is),
+    /// and an answer from something in front of it (a gateway's 502 or
+    /// 504) may follow a write the server did. A gateway's 401, 403 or 404,
+    /// or its redirect to a login page, did not pass the request on.
     pub fn unsure(&self) -> Option<Unsure> {
-        if self.http_status() == Some(429) || self.refused().is_some() {
+        let status = self.http_status();
+        if status == Some(429) || self.refused().is_some() {
             return None;
         }
         match self.delivery {
             Delivery::NotSent => None,
-            Delivery::Leep => {
-                (self.http_status().unwrap_or(0) >= 500).then_some(Unsure::ServerError)
-            }
-            Delivery::Unreadable | Delivery::Lost | Delivery::Foreign => Some(Unsure::Lost),
+            Delivery::Leep | Delivery::Foreign if status == Some(408) => Some(Unsure::TimedOut),
+            Delivery::Leep => (status.unwrap_or(0) >= 500).then_some(Unsure::ServerError),
+            Delivery::Foreign => (status.unwrap_or(0) >= 500).then_some(Unsure::Lost),
+            Delivery::Unreadable | Delivery::Lost => Some(Unsure::Lost),
             // No answer came, or the error is not a request's: only a lost
             // connection or a timeout may follow a write that went out.
             Delivery::Unknown => matches!(self.kind, ErrorKind::Unreachable | ErrorKind::Timeout)
@@ -853,7 +859,7 @@ mod tests {
     /// write that was done; a refusal before any work, a 4xx of the
     /// server's or a request never sent did nothing.
     #[test]
-    fn a_server_error_may_follow_work_done_and_a_refusal_does_not() {
+    fn a_server_error_or_a_timeout_may_follow_work_done_and_a_refusal_does_not() {
         let leep = |s| {
             CliError::server("x")
                 .with_http_status(s)
@@ -878,6 +884,11 @@ mod tests {
         };
         assert_eq!(gateway(502).unsure(), Some(Unsure::Lost));
         assert_eq!(gateway(504).unsure(), Some(Unsure::Lost));
+        for s in [401, 403, 404, 302, 400] {
+            assert_eq!(gateway(s).unsure(), None, "{s}");
+        }
+        assert_eq!(leep(408).unsure(), Some(Unsure::TimedOut));
+        assert_eq!(gateway(408).unsure(), Some(Unsure::TimedOut));
         for d in [Delivery::Unreadable, Delivery::Lost] {
             assert_eq!(
                 CliError::server("x").with_delivery(d).unsure(),

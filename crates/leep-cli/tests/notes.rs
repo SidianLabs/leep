@@ -340,14 +340,19 @@ fn a_note_newer_than_the_base_is_not_stale() {
     );
 }
 
-/// A 500, or a 503 without `Leep-Refused`, may follow a note written, and
-/// says so; a 503 with the header did nothing, and says nothing of it.
+/// A 500, a 503 without `Leep-Refused` or a 408 may follow a note written,
+/// and says so; a 503 with the header did nothing, and says nothing of it.
 #[test]
 fn a_server_error_on_a_note_says_it_may_have_been_written() {
-    for (code, header, unsure) in [
-        (500, None, true),
-        (503, None, true),
-        (503, Some("admission"), false),
+    const ERROR: &str =
+        "the server reported an error, and the note may or may not have been written";
+    const TIMED_OUT: &str = "the server stopped the request at its time limit, and the note may \
+         or may not have been written";
+    for (code, header, said) in [
+        (500, None, Some(ERROR)),
+        (503, None, Some(ERROR)),
+        (408, None, Some(TIMED_OUT)),
+        (503, Some("admission"), None),
     ] {
         let mock = Mock::start();
         {
@@ -366,11 +371,12 @@ fn a_server_error_on_a_note_says_it_may_have_been_written() {
             .unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{code} {header:?}: {err}");
+        if let Some(said) = said {
+            assert!(err.contains(said), "{code} {header:?}: {err}");
+        }
         assert_eq!(
-            err.contains(
-                "the server reported an error, and the note may or may not have been written"
-            ),
-            unsure,
+            err.contains("may or may not"),
+            said.is_some(),
             "{code} {header:?}: {err}"
         );
         assert!(!err.contains("answer was lost"), "{code} {header:?}: {err}");
