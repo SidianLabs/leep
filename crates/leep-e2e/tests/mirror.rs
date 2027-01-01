@@ -92,6 +92,18 @@ impl Mirror {
         extra: &[&str],
         crash_at: Option<&str>,
     ) -> Mirror {
+        Self::start_url(&server.url, remote, work, log_dir, extra, crash_at)
+    }
+
+    /// Start against `url`, which need not answer yet.
+    fn start_url(
+        url: &str,
+        remote: &Path,
+        work: &Path,
+        log_dir: &Path,
+        extra: &[&str],
+        crash_at: Option<&str>,
+    ) -> Mirror {
         let log = log_dir.join("mirror.log");
         let out = fs::OpenOptions::new()
             .create(true)
@@ -109,7 +121,7 @@ impl Mirror {
             None => cmd.env_remove("LEEP_MIRROR_CRASH_AT"),
         };
         let child = cmd
-            .args(["mirror", "run", "--server", &server.url])
+            .args(["mirror", "run", "--server", url])
             .args(["--remote", remote.to_str().unwrap()])
             .args(["--work-dir", work.to_str().unwrap()])
             .args(["--ref", "main", "--import"])
@@ -2184,4 +2196,49 @@ fn a_mirror_kept_across_a_restore_fails_loudly_and_moves_nothing() {
         "{message}"
     );
     assert_trees_match(&client, root, &remote, "restored");
+}
+
+/// A mirror started before its server waits for it instead of exiting:
+/// `/health` answers, `mirror status` says it is waiting and exits 1, and
+/// once the server is up the mirror follows its lands.
+#[test]
+fn a_mirror_started_before_its_server_waits_for_it() {
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let stores = Stores::sqlite(&root.join("data"));
+    let remote = make_remote(root);
+    let port = free_port();
+    let url = format!("http://127.0.0.1:{port}");
+    let m = Mirror::start_url(&url, &remote, &root.join("work"), root, &[], None);
+    wait_until(
+        "the mirror to say it waits for the server",
+        TIMEOUT,
+        || m.status().1["waiting"].is_string(),
+        || m.log_text(),
+    );
+    let (code, v) = m.status();
+    assert_eq!(code, 1, "{v}");
+    let (code, _, body) = http_get(m.listen.parse().unwrap(), "/health", None);
+    assert_eq!(code, 200, "{body}");
+    assert!(m.child.is_some());
+    std::thread::sleep(Duration::from_millis(1500));
+    let said = format!("cannot reach the server at {url} yet");
+    assert!(m.log_text().contains(&said), "{}", m.log_text());
+    assert!(m.log_text().contains("check --server"), "{}", m.log_text());
+    let waiting = m.status().1["waiting"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(waiting.contains(&url), "{waiting}");
+
+    let server = Server::start_on(port, &stores, root);
+    let client = Client::new(&server.url, &root.join("cache"));
+    let agent = Agent::new(&client, root, "agent");
+    agent.land("a.txt", "one\n");
+    wait_converged(&server, &remote, &m);
+    let (code, v) = m.status();
+    assert_eq!(code, 0, "{v}");
+    assert!(v["waiting"].is_null(), "{v}");
+    assert_eq!(git(&remote, &["show", "main:a.txt"]), "one\n");
 }
