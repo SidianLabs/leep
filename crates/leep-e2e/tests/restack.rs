@@ -346,6 +346,49 @@ fn the_new_name_is_the_next_free_one_and_a_taken_as_refuses() {
     expect_b_on_main(&b);
 }
 
+/// The same restack run again after it finished, as after a kill at its
+/// very end, says it is done and where the copies are; once the target
+/// has moved on, that is no longer certain and it is not said.
+#[test]
+fn the_same_restack_again_says_it_is_done() {
+    let w = world();
+    let (a, b) = stacked(&w);
+    exits(
+        &w.run(&b, &["restack", "--as", "review/b-2"]),
+        0,
+        "as review/b-2",
+    );
+    let (refs, disk) = (w.refs(&b), files(&b));
+    let tip = w.head(&b, "review/b-2");
+    let main = w.head(&b, "main");
+    let all = exits(
+        &w.run(&b, &["restack", "--as", "review/b-2"]),
+        6,
+        "review/b-2 is already the restack of review/b onto main",
+    );
+    assert!(
+        all.contains(&format!("main's head {}", &main[..12])),
+        "{all}"
+    );
+    assert!(
+        all.contains(&format!("at {}; nothing changed", &tip[..12])),
+        "{all}"
+    );
+    assert!(!all.contains("--after"), "{all}");
+    assert_eq!((w.refs(&b), files(&b)), (refs, disk));
+
+    // main moves on: not certain any more.
+    w.ok(&a, &["switch", "main"]);
+    fs::write(a.join("m.txt"), "m\n").unwrap();
+    w.commit(&a, "main moves");
+    w.ok(&a, &["land"]);
+    let refs = w.refs(&b);
+    let out = w.run(&b, &["restack", "--as", "review/b-2"]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!all.contains("is already the restack"), "{all}");
+    assert_eq!(w.refs(&b), refs);
+}
+
 #[test]
 fn uncommitted_files_refuse_it() {
     let w = world();

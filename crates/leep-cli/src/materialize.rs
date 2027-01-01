@@ -2731,7 +2731,9 @@ const BESIDE: &str = "beside-";
 /// exactly the temp files leep made and never a user's file of that shape.
 pub fn write_file(tmp: &Path, abs: &Path, data: &[u8], kind: FileKind) -> Result<()> {
     write_file_with(tmp, abs, data, kind, &|a, b| fs::rename(a, b))
-        .map_err(|e| e.writing(abs, WriteTo::WorkingCopy))
+        .map_err(|e| e.writing(abs, WriteTo::WorkingCopy))?;
+    crate::changes::changed();
+    Ok(())
 }
 
 type Rename<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<()>;
@@ -2900,8 +2902,11 @@ pub fn remove_file(root: &Path, abs: &Path) -> Result<bool> {
     let removed = match fs::remove_file(abs) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(CliError::from(e).writing(abs, WriteTo::WorkingCopy)),
     };
+    if removed {
+        crate::changes::changed();
+    }
     prune_empty_dirs(root, abs);
     Ok(removed)
 }

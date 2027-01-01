@@ -270,6 +270,26 @@ pub fn main(checkout: Option<&str>) -> ExitCode {
     };
     let json = cli.json;
     term::init(cli.color);
+    // These write files in ways `changes` does not hear of: an error of
+    // theirs claims nothing about what was changed.
+    if matches!(
+        cli.command,
+        Command::Init(_)
+            | Command::Clone(_)
+            | Command::Keygen(_)
+            | Command::Config(_)
+            | Command::Auth(_)
+            | Command::Saved(_)
+            | Command::Restore(_)
+            | Command::Resolve(_)
+            | Command::Env(_)
+            | Command::Agent(_)
+            | Command::Upgrade(_)
+            | Command::Private(_)
+            | Command::Workspace(_)
+    ) {
+        crate::changes::unknown();
+    }
     let result = run(cli);
     // After the output and its pager, once.
     if let Some(note) = term::escaped_note().filter(|_| !json) {
@@ -279,7 +299,9 @@ pub fn main(checkout: Option<&str>) -> ExitCode {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
             // A command that kept a copy and then failed names the copy.
-            let e = e.with_saved(crate::saved::kept_this_run());
+            let e = e
+                .with_saved(crate::saved::kept_this_run())
+                .with_what_changed();
             e.report(json);
             ExitCode::from(e.exit_code() as u8)
         }

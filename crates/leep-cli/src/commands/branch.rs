@@ -91,7 +91,7 @@ pub fn branch(ctx: &mut Ctx, args: &BranchArgs) -> Result<i32> {
         return delete_branch(ctx, name, args.force_delete);
     }
     let id = target_rev(ctx, args.rev.as_deref())?;
-    create_branch(ctx, name, id)?;
+    create_branch(ctx, name, id, false)?;
     forget_restack(ctx, name);
     if ctx.json {
         print_json(&serde_json::json!({ "name": name, "target": id }))?;
@@ -232,7 +232,7 @@ fn switch_inner(
             refuse_for_switch(ctx)?;
             crate::materialize::refuse_overwrite(ctx, at)?;
         }
-        let id = create_branch(ctx, name, at)?;
+        let id = create_branch(ctx, name, at, true)?;
         *created = Some(id);
         forget_restack(ctx, name);
         // Before any file is written: if that fails, the branch exists.
@@ -977,8 +977,9 @@ fn cut_off_switch_to(ctx: &Ctx, name: &str) -> Option<ChangesetId> {
         .then_some(st.materializing?)
 }
 
-/// Create branch `name` at `id` and return it.
-fn create_branch(ctx: &Ctx, name: &str, id: ChangesetId) -> Result<ChangesetId> {
+/// Create branch `name` at `id` and return it. `switching`: for `leep
+/// switch -c`, whose refusal names the switch that goes there.
+fn create_branch(ctx: &Ctx, name: &str, id: ChangesetId, switching: bool) -> Result<ChangesetId> {
     if is_tag(name) {
         return Err(CliError::user(format!(
             "{TAGS_PREFIX} is reserved for tags; create one with `leep tag`"
@@ -986,9 +987,29 @@ fn create_branch(ctx: &Ctx, name: &str, id: ChangesetId) -> Result<ChangesetId> 
     }
     refname::validate(name)?;
     swap(ctx, name, None, Some(id), || {
-        format!("branch {name} already exists")
+        let at = ctx.client.get_ref(name).ok().and_then(|r| r.target);
+        exists_line(name, id, at, switching)
     })?;
     Ok(id)
+}
+
+/// The refusal to create `name` at `id` where it exists, at `at` when the
+/// server said: a run cut off after it made the branch leaves it at the
+/// commit the rerun would make it at, which is worth saying.
+fn exists_line(name: &str, id: ChangesetId, at: Option<ChangesetId>, switching: bool) -> String {
+    let mut line = match at {
+        Some(at) if at == id => format!(
+            "branch {name} already exists, at {}, where this would have made it",
+            short(at)
+        ),
+        Some(at) => format!("branch {name} already exists, at {}", short(at)),
+        None => format!("branch {name} already exists"),
+    };
+    if switching {
+        let w = shell_word(name);
+        line.push_str(&format!("; `leep switch {w}` goes there"));
+    }
+    line
 }
 
 fn delete_branch(ctx: &mut Ctx, name: &str, force: bool) -> Result<i32> {

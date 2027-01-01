@@ -1990,6 +1990,10 @@ impl Client {
         target_ref: Option<&str>,
         land: Option<&SubmitLand>,
     ) -> Result<Submitted> {
+        // It may move a ref, and its answer may be lost: no claim either way.
+        if target_ref.is_some() || land.is_some() {
+            crate::changes::unknown();
+        }
         let json = |e: serde_json::Error| CliError::user(format!("bad request: {e}"));
         let mut batch = leep_core::blob_batch::Encoder::new();
         for (hash, data) in files {
@@ -2129,10 +2133,12 @@ impl Client {
         id: &ChangesetId,
         req: &AddSignatureRequest,
     ) -> Result<AddSignatureResponse> {
-        self.json(
-            self.http
-                .post(self.url(&format!("/v1/changesets/{id}/signatures")))
-                .json(req),
+        crate::changes::after(
+            self.json(
+                self.http
+                    .post(self.url(&format!("/v1/changesets/{id}/signatures")))
+                    .json(req),
+            ),
         )
     }
 
@@ -2149,10 +2155,12 @@ impl Client {
         id: &ChangesetId,
         req: &AddReviewRequest,
     ) -> Result<AddReviewResponse> {
-        self.json(
-            self.http
-                .post(self.url(&format!("/v1/changesets/{id}/reviews")))
-                .json(req),
+        crate::changes::after(
+            self.json(
+                self.http
+                    .post(self.url(&format!("/v1/changesets/{id}/reviews")))
+                    .json(req),
+            ),
         )
     }
 
@@ -2196,10 +2204,12 @@ impl Client {
         id: &ChangesetId,
         req: &PostCheckRequest,
     ) -> Result<PostCheckResponse> {
-        self.json(
-            self.http
-                .post(self.url(&format!("/v1/changesets/{id}/checks")))
-                .json(req),
+        crate::changes::after(
+            self.json(
+                self.http
+                    .post(self.url(&format!("/v1/changesets/{id}/checks")))
+                    .json(req),
+            ),
         )
     }
 
@@ -2300,7 +2310,7 @@ impl Client {
 
     /// `POST /v1/review-requests` (ADR 0086).
     pub fn request_review(&self, req: &CreateReviewRequest) -> Result<CreateReviewRequestResponse> {
-        self.json(self.http.post(self.url("/v1/review-requests")).json(req))
+        crate::changes::after(self.json(self.http.post(self.url("/v1/review-requests")).json(req)))
     }
 
     /// `GET /v1/review-requests` with `query` as its filters.
@@ -2325,10 +2335,12 @@ impl Client {
     }
 
     pub fn withdraw_review_request(&self, id: u64) -> Result<ReviewRequestEntry> {
-        self.json(
-            self.http
-                .post(self.url(&format!("/v1/review-requests/{id}/withdraw")))
-                .json(&serde_json::json!({})),
+        crate::changes::after(
+            self.json(
+                self.http
+                    .post(self.url(&format!("/v1/review-requests/{id}/withdraw")))
+                    .json(&serde_json::json!({})),
+            ),
         )
     }
 
@@ -2429,7 +2441,7 @@ impl Client {
 
     /// `POST /v1/notes` (ADR 0098).
     pub fn add_note(&self, req: &AddNoteRequest) -> Result<NoteEntry> {
-        self.json(self.http.post(self.url("/v1/notes")).json(req))
+        crate::changes::after(self.json(self.http.post(self.url("/v1/notes")).json(req)))
     }
 
     /// `GET /v1/notes` with `query` as its filters.
@@ -2485,24 +2497,28 @@ impl Client {
 
     /// `DELETE /v1/notes/{id}`: retract it.
     pub fn retract_note(&self, id: u64) -> Result<NoteEntry> {
-        self.json(self.http.delete(self.url(&format!("/v1/notes/{id}"))))
+        crate::changes::after(self.json(self.http.delete(self.url(&format!("/v1/notes/{id}")))))
     }
 
     /// `POST /v1/notes/{id}/report`.
     pub fn report_note(&self, id: u64) -> Result<ReportNoteResponse> {
-        self.json(
-            self.http
-                .post(self.url(&format!("/v1/notes/{id}/report")))
-                .json(&serde_json::json!({})),
+        crate::changes::after(
+            self.json(
+                self.http
+                    .post(self.url(&format!("/v1/notes/{id}/report")))
+                    .json(&serde_json::json!({})),
+            ),
         )
     }
 
     /// `POST /v1/notes/{id}/endorse`: a human owner vouches for it.
     pub fn endorse_note(&self, id: u64) -> Result<NoteEntry> {
-        self.json(
-            self.http
-                .post(self.url(&format!("/v1/notes/{id}/endorse")))
-                .json(&serde_json::json!({})),
+        crate::changes::after(
+            self.json(
+                self.http
+                    .post(self.url(&format!("/v1/notes/{id}/endorse")))
+                    .json(&serde_json::json!({})),
+            ),
         )
     }
 
@@ -2522,7 +2538,7 @@ impl Client {
         &self,
         req: &crate::commands::agent::SpawnRequest,
     ) -> Result<leep_core::api::SpawnAgentResponse> {
-        self.json(self.http.post(self.url("/v1/agents")).json(req))
+        crate::changes::after(self.json(self.http.post(self.url("/v1/agents")).json(req)))
     }
 
     /// `GET /v1/agents`: the caller's descendants.
@@ -2535,9 +2551,11 @@ impl Client {
         if dot_segment(name, true) {
             return Err(CliError::not_found(format!("no such agent: {name:?}")));
         }
-        self.json(
-            self.http
-                .delete(self.url(&format!("/v1/agents/{}", enc_segment(name)))),
+        crate::changes::after(
+            self.json(
+                self.http
+                    .delete(self.url(&format!("/v1/agents/{}", enc_segment(name)))),
+            ),
         )
     }
 
@@ -2621,7 +2639,11 @@ impl Client {
                 took: sent.elapsed(),
             };
             if resp.status().is_success() || resp.status() == StatusCode::CONFLICT {
-                return read_json(resp);
+                let r: CasRefResponse = read_json(resp)?;
+                if r.ok {
+                    crate::changes::changed();
+                }
+                return Ok(r);
             }
             match again {
                 Some(next) if self.wait_for_room(&resp, sent, &mut room) => req = next,
@@ -2637,10 +2659,12 @@ impl Client {
         if dot_segment(name, false) {
             return Err(no_such_ref(name));
         }
-        self.json(
-            self.http
-                .post(self.url(&format!("/v1/refs/{}/rebase-onto", enc(name))))
-                .json(req),
+        crate::changes::after(
+            self.json(
+                self.http
+                    .post(self.url(&format!("/v1/refs/{}/rebase-onto", enc(name))))
+                    .json(req),
+            ),
         )
     }
 
@@ -3270,6 +3294,7 @@ impl Client {
     /// [`LandResponse`] (ADR 0135).
     pub fn land_reply(&self, req: &LandRequest) -> Result<LandReply> {
         let v: serde_json::Value = self.json(self.http.post(self.url("/v1/land")).json(req))?;
+        crate::changes::changed();
         self.land_answer(v)
     }
 

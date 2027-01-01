@@ -1527,7 +1527,13 @@ fn branch_create_switch_land_and_delete() {
     );
     assert_eq!(ref_of(&mock, "feature"), Some(base));
     let e = msg(branch::branch(&mut ctx, &branch_args("feature", None)).unwrap_err());
-    assert_eq!(e, "branch feature already exists");
+    assert_eq!(
+        e,
+        format!(
+            "branch feature already exists, at {}, where this would have made it",
+            &base.to_string()[..12]
+        )
+    );
     for bad in ["a..b", "x.lock", "with space"] {
         assert!(
             branch::branch(&mut ctx, &branch_args(bad, None)).is_err(),
@@ -2204,7 +2210,24 @@ fn switch_create_starts_at_the_base_or_a_given_rev() {
 
     // Creating an existing branch fails before anything changes.
     let e = msg(branch::switch(&mut ctx, &switch_args("topic", true, None)).unwrap_err());
-    assert_eq!(e, "branch topic already exists");
+    assert_eq!(
+        e,
+        format!(
+            "branch topic already exists, at {}; `leep switch topic` goes there",
+            &second.to_string()[..12]
+        )
+    );
+    // Where this run would have made it, as a run cut off after making it
+    // leaves it: that is said too.
+    let e = msg(branch::switch(&mut ctx, &switch_args("old", true, None)).unwrap_err());
+    assert_eq!(
+        e,
+        format!(
+            "branch old already exists, at {}, where this would have made it; \
+             `leep switch old` goes there",
+            &first.to_string()[..12]
+        )
+    );
     assert_eq!(ctx.wc.config.target_ref, "old");
 }
 

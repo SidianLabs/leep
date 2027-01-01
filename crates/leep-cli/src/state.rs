@@ -889,6 +889,10 @@ fn write_replacing(path: &Path, bytes: &[u8], private: bool, durable: bool) -> R
         let _ = fs::remove_file(&tmp);
         named(e)
     })?;
+    // A cache file only saves work; a record is a change.
+    if durable {
+        crate::changes::changed();
+    }
     Ok(())
 }
 
@@ -1175,7 +1179,18 @@ pub fn damaged_hint(root: &Path) -> String {
         "Meanwhile, to ask the server alone, run the command from outside the working copy \
          with --server {server}"
     );
-    match WorkCopy::recorded_base(root) {
+    // A cut-off `--keep-files` run left the records this way: running it
+    // again finishes it, or says why it cannot.
+    let rerun = if crate::commands::init_keep::cut_off_in(root) {
+        format!(
+            "A `leep init --keep-files` here was cut off before it finished; running it again \
+             finishes it: `leep init --keep-files {here}` (it says why if it cannot). \
+             Otherwise:\n"
+        )
+    } else {
+        String::new()
+    };
+    let recipe = match WorkCopy::recorded_base(root) {
         Some(base) => format!(
             "leep changed none of the files here. To go on with your edits without taking back \
              what others landed since:\n  \
@@ -1205,7 +1220,8 @@ pub fn damaged_hint(root: &Path) -> String {
              An unfinished merge or pick, and commits not landed yet, are not carried over. \
              {tail}"
         ),
-    }
+    };
+    format!("{rerun}{recipe}")
 }
 
 /// `s` as one shell word to paste, quoted where it needs it; `None` for a
