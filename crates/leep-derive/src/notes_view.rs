@@ -146,6 +146,7 @@ impl ViewedNote {
                 anchor: n.anchor,
                 agent_model: n.agent_model,
             },
+            repeat: false,
         }
     }
 }

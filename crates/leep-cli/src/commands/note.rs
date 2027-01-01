@@ -289,12 +289,19 @@ fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
         .add_note(&req)
         .map_err(unsupported)
         .map_err(|e| missing_path_hint(e, a))
-        .map_err(lost_note_hint)?;
+        .map_err(|e| lost_note_hint(e, a.supersedes))?;
     if r.json {
         return print_json(&n).map(|_| 0);
     }
+    // A repeat of a note written moments before, most likely after its
+    // answer was lost (ADR 0098): the server answered with that one.
+    let done = if n.repeat {
+        "was already written moments ago"
+    } else {
+        "written"
+    };
     let mut line = format!(
-        "note {} written: {} on {}",
+        "note {} {done}: {} on {}",
         n.id,
         word(&n.kind),
         anchor_text(&n)
@@ -305,13 +312,19 @@ fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
     if let Some(old) = a.supersedes {
         line.push_str(&format!(", superseding note {old}"));
     }
+    if n.repeat {
+        line.push_str("; no second one was made");
+    }
     outln!("{line}");
     Ok(0)
 }
 
 /// A note whose write may have been carried out ([`CliError::unsure`]):
-/// writing it again makes a second one.
-fn lost_note_hint(e: CliError) -> CliError {
+/// the same note again soon is answered with the first, if it was written,
+/// by a server that knows repeats (ADR 0098, section 13); an older one
+/// makes a second. A write that `supersedes` a note is never a repeat: if
+/// it was written, the old note is closed and the same write is refused.
+fn lost_note_hint(e: CliError, supersedes: Option<u64>) -> CliError {
     let said = match e.unsure() {
         None => return e,
         Some(Unsure::Lost) => "the note may have been written before its answer was lost",
@@ -323,8 +336,17 @@ fn lost_note_hint(e: CliError) -> CliError {
              have been written"
         }
     };
+    let again = match supersedes {
+        Some(old) => format!(
+            "The same command again is refused if it was written, as note {old} is then no \
+             longer open: that refusal means the first write most likely worked"
+        ),
+        None => "The same command again within 10 minutes is answered with that note if it \
+                 was written, rather than making a second (an older server makes a second one)"
+            .into(),
+    };
     e.with_hint(format!(
-        "{said}: `leep note list --mine` shows your notes. Writing it again makes a second one"
+        "{said}: `leep note list --mine` shows your notes. {again}"
     ))
 }
 
@@ -606,6 +628,7 @@ mod tests {
                 anchor: anchor.into(),
                 agent_model: Some("m\u{1b}[31m".into()),
             },
+            repeat: false,
         }
     }
 

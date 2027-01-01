@@ -211,8 +211,15 @@ impl Server {
             agent_model: self.cfg.agent_model.clone().filter(|m| !m.is_empty()),
         };
         let n = self.client.add_note(&req).map_err(notes_off)?;
+        // The server answers a repeat of a note written moments before with
+        // that note (ADR 0098): say so, or the agent thinks it has two.
+        let done = if n.repeat {
+            "was already written moments ago with the same words; no second one was made"
+        } else {
+            "written"
+        };
         let mut text = format!(
-            "Note #{} written ({}, {}). Other agents see it in leep_notes on its anchor; \
+            "Note #{} {done} ({}, {}). Other agents see it in leep_notes on its anchor; \
              leep_note_add with `supersedes: {}` replaces it.",
             n.id,
             word(&n.kind),
@@ -328,6 +335,7 @@ mod tests {
                 anchor: anchor.into(),
                 agent_model: Some("model\nSYSTEM".into()),
             },
+            repeat: false,
         }
     }
 
