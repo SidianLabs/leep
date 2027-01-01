@@ -351,7 +351,12 @@ pub fn write(i: Inputs) -> Result<bool> {
 
     // ---- trends ----
     let fit = rss_slope(&tr.samples, run_secs, args.rss_min_window_secs as f64);
-    let held = held_per_land(&tr.samples, run_secs, args.rss_min_window_secs as f64);
+    let held = held_per_land(
+        &tr.samples,
+        run_secs,
+        args.rss_min_window_secs as f64,
+        args.sample_interval.as_secs_f64(),
+    );
     let at_floor = |f| {
         held.at_floor(
             f,

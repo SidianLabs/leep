@@ -5228,21 +5228,28 @@ minutes, and some run every minute, so a line fitted through every sample
 of the second half was decided by where those peaks fell, late in the run
 most of all. The two limits per hour (`--max-held-mib-h`,
 `--max-held-rest-mib-h`) judge the floor instead: the smallest value in
-each full 10-minute window of the second half (a last window cut short by
-the run's end is left out), and the steepest line fitted through those
-floors from any window on to the last, over at least three windows. A leak
-that starts late in a run then shows at its full rate, where one fit over
-the whole half spreads it over windows that had none. What it cannot do:
+each full 10-minute window of the second half, and the steepest line fitted through those
+floors from any window on to the last, over at least three windows. A last
+window that the run's end cuts short by more than two sample intervals is
+left out, and so is a window with fewer than half the samples it should
+hold (failed scrapes, a server that came up late in it), whose one sample
+may be a peak. A leak that starts late in a run then shows at its full
+rate, where one fit over the whole half spreads it over windows that had
+none. What it cannot do:
 - A leak that starts in the last 30 minutes of a run can be missed: fewer
   than three windows lie after its start.
 - With three windows only, as in an hour-long run, a long pass that lifts a
   whole window's floor moves the figure more than in a longer run.
+- Memory that grows only in the peaks, with passes that take more each
+  time while the floor stays, is not seen by these two figures; the check
+  of RSS at the end against the bounds (`--max-rss-over-bounds-mib`) is
+  what would notice it.
 - The weekly run in CI (30 minutes by default) is too short for these two
   figures to be judged, as it was before: its second half is 15 minutes,
   and the report says "not judged" with the reason.
 The slope over all samples and the fit through every window's floor stay
-in the report and the summary as information (`information` in each row
-of `thresholds`, and `held_fit`).
+in the report and the summary as information (`information` in the two
+rows per hour of `thresholds`, and `held_fit`).
 
 What each catches, for a steady leak at the workflow's load (50 agents,
 about 13,000 lands an hour), from hour-long runs, read with the slope over
