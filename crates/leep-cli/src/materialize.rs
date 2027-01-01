@@ -275,6 +275,9 @@ pub fn materialize_from(
     };
     let result = run(ctx, target, listing, forced, &notes);
     let saved = ctx.wc.save_state();
+    if result.is_ok() && saved.is_ok() {
+        test_hook::abort_at(AFTER_MOVE);
+    }
     let mut config = Ok(());
     if let Some(f) = followed.filter(|_| !mine) {
         // As `checkout --prefix`: a run stopped part way needs the new
@@ -349,10 +352,17 @@ pub fn materialize_listed(
         &[],
     );
     let saved = ctx.wc.save_state();
+    if result.is_ok() && saved.is_ok() {
+        test_hook::abort_at(AFTER_MOVE);
+    }
     let stats = result?;
     naming_discarded(saved, &stats.discarded)?;
     Ok(stats)
 }
+
+/// For the tests of a kill after a move saved its last state and before
+/// the command that made it saves anything else.
+pub const AFTER_MOVE: &str = "after-move";
 
 /// For the tests of a kill after a switch saved its target ref and before
 /// the state without the cut-off mark is saved.
@@ -1888,6 +1898,16 @@ pub mod test_hook {
             eprintln!("leep: waiting at {point}");
             let mut line = String::new();
             let _ = std::io::stdin().read_line(&mut line);
+        }
+    }
+
+    /// For the tests, in debug builds only: end the process at once, as a
+    /// kill would, at `point` when `LEEP_DEBUG_ABORT_AT` names it.
+    pub(crate) fn abort_at(point: &str) {
+        if cfg!(debug_assertions)
+            && std::env::var("LEEP_DEBUG_ABORT_AT").ok().as_deref() == Some(point)
+        {
+            std::process::abort();
         }
     }
 

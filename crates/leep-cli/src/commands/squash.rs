@@ -934,13 +934,24 @@ fn clean_merges(
 }
 
 /// Put the clean working copy on what landed, so the next work starts there.
-/// The mark is saved before the target, so a save that fails between them
-/// leaves a copy that refuses a plain land, never one on the target without
-/// the mark.
+/// The mark goes into the state before the move, so every state the move
+/// saves carries it: a kill after the new base is saved and before the
+/// target is leaves a copy that refuses a plain land, never one on the
+/// landed changeset with the branch as its target and no mark. A move
+/// refused before anything moved takes the mark back.
 fn follow(ctx: &mut Ctx, branch: &str, target: &str, landed: ChangesetId) -> Result<()> {
-    materialize(ctx, landed, false)?;
-    ctx.wc.state.failed_switch = None;
-    ctx.wc.state.squashed_from = Some(branch.to_string());
+    let was = (
+        ctx.wc.state.failed_switch.take(),
+        ctx.wc.state.squashed_from.replace(branch.to_string()),
+    );
+    let base = ctx.wc.state.base;
+    if let Err(e) = materialize(ctx, landed, false) {
+        if ctx.wc.state.base == base && ctx.wc.state.materializing != Some(landed) {
+            (ctx.wc.state.failed_switch, ctx.wc.state.squashed_from) = was;
+            let _ = ctx.wc.save_state();
+        }
+        return Err(e);
+    }
     ctx.wc.save_state()?;
     ctx.wc.config.target_ref = target.to_string();
     ctx.wc.save_config()

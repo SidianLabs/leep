@@ -270,15 +270,23 @@ fn switch_inner(
     };
     let left = ctx.wc.state.base;
     let old_target = ctx.wc.config.target_ref.clone();
-    let stats = if stays {
-        Stats::default()
+    let (stats, leaving) = if stays {
+        (Stats::default(), None)
     } else {
+        let leaving = leaving(ctx, left, head, &old_target);
         crate::materialize::run_for("switch", Some(name));
-        materialize(ctx, head, false)?
+        match materialize(ctx, head, false) {
+            Ok(stats) => (stats, leaving),
+            Err(e) => {
+                unrecord_leaving(ctx, leaving);
+                return Err(e);
+            }
+        }
     };
     ctx.wc.config.target_ref = name.to_string();
     crate::error::naming_discarded(ctx.wc.save_config(), &stats.discarded)?;
-    let note = left.and_then(|l| leave_behind(ctx, l, head, name, &old_target));
+    let note = settle_leaving(ctx, leaving, name, &old_target);
+    let earlier = settle_earlier(ctx, head, name);
     let left_here = left_for(ctx, name, Some(head), left, 3);
     let since = resumed
         .then(|| ref_since_cut_off(ctx, name, head))
@@ -308,6 +316,9 @@ fn switch_inner(
         }
         if !stats.kept_edits.is_empty() {
             v["kept_paths"] = serde_json::json!(stats.kept_edits);
+        }
+        if !earlier.is_empty() {
+            v["left_earlier"] = serde_json::json!(earlier);
         }
         return print_json(&v).map(|()| 0);
     }
@@ -342,6 +353,9 @@ fn switch_inner(
         }
     }
     if let Some(note) = note {
+        eprintln!("{note}");
+    }
+    for note in &earlier {
         eprintln!("{note}");
     }
     if let Some(l) = left_here {
@@ -421,6 +435,68 @@ pub fn leave_behind(
     name: &str,
     old_target: &str,
 ) -> Option<String> {
+    let before = record_leaving(ctx, left, head, old_target)?;
+    let _ = ctx.wc.save_state();
+    settle_left(ctx, left, head, name, old_target, before)
+}
+
+/// What a move records before it writes anything: the old base, as
+/// [`record_leaving`] left it in memory, with the list as it was.
+pub struct Leaving {
+    left: ChangesetId,
+    head: ChangesetId,
+    before: Vec<LeftBehind>,
+}
+
+/// Before a move from `left` to `head`: put `left` in the list of commits
+/// left behind, as unsettled, in memory only. The move saves it with the
+/// first state it writes, so the old base is on disk no later than the new
+/// one: a kill after the move's last save still leaves it named.
+/// [`settle_leaving`] settles it afterwards; [`unrecord_leaving`] takes it
+/// back when the move was refused before anything moved. `None` when the
+/// move leaves nothing (`left == head`).
+pub fn leaving(
+    ctx: &mut Ctx,
+    left: Option<ChangesetId>,
+    head: ChangesetId,
+    old_target: &str,
+) -> Option<Leaving> {
+    let left = left?;
+    let before = record_leaving(ctx, left, head, old_target)?;
+    Some(Leaving { left, head, before })
+}
+
+/// A move refused before anything moved leaves the list as it was, on
+/// disk too (a refused checkout saves its state). A move that started
+/// keeps the entry: the run that finishes it settles it.
+pub fn unrecord_leaving(ctx: &mut Ctx, l: Option<Leaving>) {
+    let Some(l) = l else { return };
+    let st = &ctx.wc.state;
+    if st.base == Some(l.left) && st.materializing != Some(l.head) {
+        ctx.wc.state.left_behind = l.before;
+        let _ = ctx.wc.save_state();
+    }
+}
+
+/// After the move: settle what [`leaving`] recorded, as [`leave_behind`]
+/// does, and the note to print when nothing reaches the old base.
+pub fn settle_leaving(
+    ctx: &mut Ctx,
+    l: Option<Leaving>,
+    name: &str,
+    old_target: &str,
+) -> Option<String> {
+    let l = l?;
+    settle_left(ctx, l.left, l.head, name, old_target, l.before)
+}
+
+/// `left` at the front of the list, unsettled; the list as it was.
+fn record_leaving(
+    ctx: &mut Ctx,
+    left: ChangesetId,
+    head: ChangesetId,
+    old_target: &str,
+) -> Option<Vec<LeftBehind>> {
     if left == head {
         return None;
     }
@@ -439,7 +515,20 @@ pub fn leave_behind(
         },
     );
     bound_left(list);
-    let _ = ctx.wc.save_state();
+    Some(before)
+}
+
+/// Ask whether anything reaches `left` and settle its entry: settled when
+/// nothing does, the list as it was (`before`) when something does, left
+/// unsettled when the server did not answer.
+fn settle_left(
+    ctx: &mut Ctx,
+    left: ChangesetId,
+    head: ChangesetId,
+    name: &str,
+    old_target: &str,
+    before: Vec<LeftBehind>,
+) -> Option<String> {
     let answer = left_behind_check(ctx, left, head, old_target);
     let list = &mut ctx.wc.state.left_behind;
     match answer {
@@ -458,6 +547,42 @@ pub fn leave_behind(
     answer
         .unwrap_or(false)
         .then(|| left_behind_line(left, name))
+}
+
+/// Entries an earlier move recorded and never settled, as a move killed
+/// just after its last write leaves them: settled now, with the note that
+/// move would have printed for each that nothing reaches. Best effort.
+pub fn settle_earlier(ctx: &mut Ctx, head: ChangesetId, name: &str) -> Vec<String> {
+    let open: Vec<(ChangesetId, String)> = ctx
+        .wc
+        .state
+        .left_behind
+        .iter()
+        .filter(|l| l.unsettled && l.id != head)
+        .map(|l| (l.id, l.target_ref.clone()))
+        .collect();
+    let mut notes = Vec::new();
+    let mut changed = false;
+    for (id, target) in open {
+        let Some(nothing_reaches) = left_behind_check(ctx, id, head, &target) else {
+            continue;
+        };
+        let list = &mut ctx.wc.state.left_behind;
+        if nothing_reaches {
+            if let Some(l) = list.iter_mut().find(|l| l.id == id) {
+                l.unsettled = false;
+            }
+            notes.push(left_behind_line(id, name));
+        } else {
+            list.retain(|l| l.id != id);
+        }
+        changed = true;
+    }
+    if changed {
+        bound_left(&mut ctx.wc.state.left_behind);
+        let _ = ctx.wc.save_state();
+    }
+    notes
 }
 
 /// Keep the newest [`MAX_LEFT_BEHIND`] settled entries and, apart from

@@ -117,9 +117,18 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     // A list changed here is the user's own; otherwise a profile copy
     // follows its profile to `id`, as any move does.
     let mine = (sparse_of(ctx) != before).then(|| before.0.clone());
+    let target = ctx.wc.config.target_ref.clone();
+    let leaving = super::branch::leaving(ctx, left, id, &target);
     crate::materialize::run_for("checkout", None);
     let done = materialize_from(ctx, id, args.force.then_some("checkout --force"), mine)
         .map_err(|e| crate::materialize::in_the_way_or_force(e, "leep checkout --force REV"));
+    let leaving = match done {
+        Ok(_) => leaving,
+        Err(_) => {
+            super::branch::unrecord_leaving(ctx, leaving);
+            None
+        }
+    };
     if let Some(w) = warning {
         if done.is_ok() || ctx.wc.state.materializing == Some(id) {
             eprintln!("{w}");
@@ -143,10 +152,10 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     let stats = done?;
     naming_discarded(config, &stats.discarded)?;
     report(ctx, "Checked out", id, &stats, None)?;
-    let target = ctx.wc.config.target_ref.clone();
-    if let Some(note) = left.and_then(|l| super::branch::leave_behind(ctx, l, id, &target, &target))
-    {
-        if !ctx.json {
+    let note = super::branch::settle_leaving(ctx, leaving, &target, &target);
+    let earlier = super::branch::settle_earlier(ctx, id, &target);
+    if !ctx.json {
+        for note in note.iter().chain(&earlier) {
             eprintln!("{note}");
         }
     }
@@ -482,9 +491,17 @@ fn strict_sync(
             "`leep branch <name> {base}` keeps them under a name"
         )));
     }
-    let code = plain_sync(ctx, head)?;
-    // Remembered like a switch's, so `leep branch --left` lists it.
-    let listed = super::branch::leave_behind(ctx, base, head, &target, &target).is_some();
+    // Remembered like a switch's, so `leep branch --left` lists it; on
+    // disk with the move's first state, not after its last.
+    let leaving = super::branch::leaving(ctx, Some(base), head, &target);
+    let code = match plain_sync(ctx, head) {
+        Ok(code) => code,
+        Err(e) => {
+            super::branch::unrecord_leaving(ctx, leaving);
+            return Err(e);
+        }
+    };
+    let listed = super::branch::settle_leaving(ctx, leaving, &target, &target).is_some();
     eprintln!(
         "note: abandoned {}, which is not on {target}; return to it with \
          `leep checkout {base}` or keep it with `leep branch <name> {base}`{}",
