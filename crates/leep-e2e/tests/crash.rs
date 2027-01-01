@@ -105,6 +105,9 @@ impl Shared {
             "cut short",
             "truncated",
             "cannot reach",
+            "stopped answering",
+            "was lost before its answer came",
+            "cut off after",
             "error sending request",
         ]
         .iter()

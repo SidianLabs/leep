@@ -18,7 +18,7 @@
 //! of a file it did not stop before; at most [`MAX_NOTICES`] per answer
 //! besides those that stop one.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -229,8 +229,16 @@ const MAX_SEEN_PER_SESSION: usize = 64;
 /// at most once per the second time.
 const PURGE_EVERY_SECS: i64 = 300;
 const PURGE_FULL_EVERY_SECS: i64 = 60;
-/// Sessions whose `landed` answer is kept until the ref or head moves.
+/// Sessions whose `landed` answer is kept until the ref or head moves, or
+/// it is not asked for in [`SEEN_TTL_SECS`].
 const MAX_LANDED_CACHE: usize = 10_000;
+/// How long what a session was said is kept after the session ends here
+/// (a land or an abandon) before a purge forgets it. A land on the default
+/// ref ends a session that the agent's next commit revives under the same
+/// id; kept this long, an agent that lands and goes on is not said again
+/// what it heard before its land, while a session that is gone stops
+/// costing memory long before [`SEEN_TTL_SECS`].
+const ENDED_KEPT_SECS: i64 = 5 * 60;
 
 /// Which notices an answer carries: the lowest level wanted, the request's
 /// own paths (probed first), and whether to compare intents for
@@ -380,6 +388,11 @@ struct SeenSessions {
     purged: i64,
     /// What it held after that purge.
     bytes: usize,
+    /// Sessions that ended here, and when; a mark goes when the session is
+    /// said something again or asks again.
+    ended: HashMap<u64, i64>,
+    /// Sessions the last purge forgot as ended, for their `landed` walks.
+    forgot: HashSet<u64>,
 }
 
 fn string_heap(s: &String) -> usize {
@@ -445,14 +458,25 @@ impl SeenSessions {
             return;
         }
         self.purged = now;
-        self.by_id.retain(|_, v| {
+        let ended = &mut self.ended;
+        let forgot = &mut self.forgot;
+        ended.retain(|session, at| {
+            let keep = now - *at < ENDED_KEPT_SECS;
+            if !keep {
+                forgot.insert(*session);
+            }
+            keep
+        });
+        self.ended.shrink_to(2 * self.ended.len());
+        self.by_id.retain(|session, v| {
             v.retain(|s| s.fresh(now));
-            !v.is_empty()
+            !v.is_empty() && !self.forgot.contains(session)
         });
         self.by_id.shrink_to(2 * self.by_id.len());
         // Its table's room as `capacity()` reports it, which deleted slots
         // can lower; right after a shrink there are none.
         self.bytes = hash_table::<(u64, Vec<Seen>)>(self.by_id.capacity())
+            + hash_table::<(u64, i64)>(self.ended.capacity())
             + self
                 .by_id
                 .values()
@@ -489,6 +513,8 @@ impl SeenSessions {
     /// hears every reason to stop in one answer.
     fn pick(&mut self, session: u64, found: Vec<Found>, max: usize, now: i64) -> Vec<Found> {
         self.purge(now, PURGE_EVERY_SECS);
+        // It asks again: whatever ended, it did not go.
+        self.ended.remove(&session);
         let mut seen = self.by_id.remove(&session).unwrap_or_default();
         seen.retain(|s| s.fresh(now));
         let mut out = Vec::new();
@@ -558,8 +584,9 @@ impl SeenSessions {
 #[derive(Default)]
 pub struct NoticeState {
     seen: Mutex<SeenSessions>,
-    /// Session id to (target head, session head, `landed` found).
-    landed: Mutex<HashMap<u64, LandedWalk>>,
+    /// Session id to (target head, session head, `landed` found), and when
+    /// it was kept.
+    landed: Mutex<HashMap<u64, (LandedWalk, i64)>>,
 }
 
 impl NoticeState {
@@ -590,9 +617,15 @@ impl NoticeState {
             .map(|(f, _)| f);
         let mut picked = all.pick(session, found, MAX_NOTICES, now);
         all.say_for(session, ask.changeset, &picked);
-        let seen = (all.purged != purged).then_some(all.bytes);
+        let seen = (all.purged != purged).then(|| (all.bytes, std::mem::take(&mut all.forgot)));
         drop(all);
-        if let Some(seen) = seen {
+        if let Some((seen, forgot)) = seen {
+            let mut landed = self.landed.lock().unwrap();
+            landed
+                .retain(|session, (_, at)| now - *at < SEEN_TTL_SECS && !forgot.contains(session));
+            let kept = landed.len();
+            landed.shrink_to(2 * kept);
+            drop(landed);
             self.publish(seen);
         }
         for f in again {
@@ -610,15 +643,40 @@ impl NoticeState {
     fn publish(&self, seen: usize) {
         let landed = {
             let l = self.landed.lock().unwrap();
-            hash_table::<(u64, LandedWalk)>(l.capacity())
-                + l.values().map(LandedWalk::heap).sum::<usize>()
+            hash_table::<(u64, (LandedWalk, i64))>(l.capacity())
+                + l.values().map(|(w, _)| w.heap()).sum::<usize>()
         };
         metrics::gauge!("leep_notices_remembered_bytes").set((seen + landed) as f64);
+    }
+
+    /// `session` ended here at `now`: what it was said, and its `landed`
+    /// walk, go at the first purge [`ENDED_KEPT_SECS`] later, unless it is
+    /// said something or asks again before. A request of it still running
+    /// may keep something after that; it expires as any entry does.
+    /// Nothing is marked for a session nothing is remembered of, so ends
+    /// on a server that is not asked for notices leave nothing behind.
+    pub(crate) fn ended(&self, session: u64, now: i64) {
+        let walked = self.landed.lock().unwrap().contains_key(&session);
+        let mut all = self.seen.lock().unwrap();
+        if walked || all.by_id.contains_key(&session) {
+            all.ended.insert(session, now);
+        }
     }
 
     #[cfg(test)]
     fn seen_bytes(&self) -> usize {
         self.seen.lock().unwrap().bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_ended(&self, session: u64) -> bool {
+        self.seen.lock().unwrap().ended.contains_key(&session)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds(&self, session: u64) -> bool {
+        self.seen.lock().unwrap().by_id.contains_key(&session)
+            || self.landed.lock().unwrap().contains_key(&session)
     }
 
     /// Count the notices `session` followed: a declared path a notice was
@@ -1516,7 +1574,13 @@ impl Repo {
         let Some(tip) = self.meta().get_ref(target).await? else {
             return Ok(Vec::new());
         };
-        let kept = self.notices.landed.lock().unwrap().get(&s.id).cloned();
+        let kept = self
+            .notices
+            .landed
+            .lock()
+            .unwrap()
+            .get(&s.id)
+            .map(|(w, _)| w.clone());
         let mut w = match kept {
             Some(w) if w.head == s.head && w.tip == tip => w,
             // The same work on a moved ref: its base stands, the walk does not.
@@ -1619,7 +1683,7 @@ impl Repo {
         if cache.len() >= MAX_LANDED_CACHE && !cache.contains_key(&session) {
             cache.clear();
         }
-        cache.insert(session, w.clone());
+        cache.insert(session, (w.clone(), unix_now()));
     }
 
     /// Whether `cs` (`id`) is the session's own work: it carries the
@@ -2026,6 +2090,109 @@ mod tests {
         assert!(b <= most, "{b} {most}");
         say(300, 1000 + PURGE_EVERY_SECS + SEEN_TTL_SECS + 1);
         assert_eq!(st.seen_bytes(), 0, "all expired");
+    }
+
+    fn walk() -> LandedWalk {
+        let id = ChangesetId(leep_core::Hash::of_blob(b"tip"));
+        LandedWalk {
+            tip: id,
+            head: Some(id),
+            bases: BTreeSet::from([id]),
+            own: BTreeSet::new(),
+            at: None,
+            walked: 3,
+            found: vec![found(NoticeLevel::SameFile, "l")],
+        }
+    }
+
+    fn keep_walk(st: &NoticeState, session: u64, at: i64) {
+        st.landed.lock().unwrap().insert(session, (walk(), at));
+    }
+
+    /// A session that ends and comes back within [`ENDED_KEPT_SECS`], as
+    /// one revived by its next commit after a land, keeps what it was said
+    /// through any purge, and is not said it again.
+    #[test]
+    fn a_session_back_soon_after_its_end_is_not_said_again() {
+        let st = NoticeState::default();
+        let ask = NoticeAsk::default();
+        let k = || vec![found(NoticeLevel::SameFile, "k")];
+        assert_eq!(st.say(1, k(), &ask, 1000).len(), 1);
+        st.ended(1, 1010);
+        assert!(st.say(1, k(), &ask, 1100).is_empty(), "back before a purge");
+        // Purges after the five minutes leave it: it came back.
+        st.say(2, Vec::new(), &ask, 1000 + PURGE_EVERY_SECS);
+        st.say(2, Vec::new(), &ask, 1000 + 2 * PURGE_EVERY_SECS);
+        assert!(st.holds(1));
+        assert!(st.say(1, k(), &ask, 1000 + 2 * PURGE_EVERY_SECS).is_empty());
+    }
+
+    /// One that ends and stays away is forgotten, with its `landed` walk,
+    /// at the first purge [`ENDED_KEPT_SECS`] after its end, and the gauge
+    /// goes back to what it was without it.
+    #[test]
+    fn an_ended_session_that_stays_away_goes_with_its_walk() {
+        let st = NoticeState::default();
+        let ask = NoticeAsk::default();
+        let k = || vec![found(NoticeLevel::SameFile, "k")];
+        st.say(1, k(), &ask, 1000);
+        keep_walk(&st, 1, 1000);
+        st.ended(1, 1010);
+        st.say(2, Vec::new(), &ask, 1000 + PURGE_EVERY_SECS);
+        assert!(st.holds(1), "a purge before its five minutes are up");
+        assert!(st.seen_bytes() > 0);
+        st.say(
+            2,
+            Vec::new(),
+            &ask,
+            1010 + ENDED_KEPT_SECS + PURGE_EVERY_SECS,
+        );
+        assert!(!st.holds(1));
+        assert_eq!(st.seen_bytes(), 0);
+        assert!(st.landed.lock().unwrap().is_empty());
+        // Nothing is marked for a session nothing is remembered of.
+        st.ended(3, 2000);
+        assert!(st.seen.lock().unwrap().ended.is_empty());
+    }
+
+    /// A request that runs through its session's end may say something
+    /// after it, or keep a walk: that expires as any entry does, and
+    /// nothing of it stays for good.
+    #[test]
+    fn a_request_through_its_sessions_end_leaves_nothing_for_good() {
+        let st = NoticeState::default();
+        let ask = NoticeAsk::default();
+        st.say(1, vec![found(NoticeLevel::SameFile, "k")], &ask, 1000);
+        st.ended(1, 1001);
+        // The request still running keeps a walk and says something.
+        keep_walk(&st, 1, 1002);
+        assert_eq!(
+            st.say(1, vec![found(NoticeLevel::SameFile, "k2")], &ask, 1002)
+                .len(),
+            1
+        );
+        // It asked again, so the five minutes do not take it.
+        st.say(
+            2,
+            Vec::new(),
+            &ask,
+            1001 + ENDED_KEPT_SECS + PURGE_EVERY_SECS,
+        );
+        assert!(st.holds(1));
+        // The expiry does, entries and walk alike.
+        st.say(2, Vec::new(), &ask, 1002 + SEEN_TTL_SECS + PURGE_EVERY_SECS);
+        assert!(!st.holds(1));
+        // A walk kept after the end with nothing said goes with the end.
+        st.say(3, vec![found(NoticeLevel::SameFile, "k")], &ask, 5000);
+        st.ended(3, 5000);
+        keep_walk(&st, 3, 5001);
+        st.say(
+            2,
+            Vec::new(),
+            &ask,
+            5000 + ENDED_KEPT_SECS + PURGE_EVERY_SECS,
+        );
+        assert!(!st.holds(3));
     }
 
     /// More overlaps than a session's memory holds: each is said once,

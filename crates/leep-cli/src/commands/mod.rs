@@ -212,6 +212,18 @@ impl Ctx {
                 crate::fmt::one_line(&r.branch)
             )));
         }
+        // Every copy made: it stopped making the ref (its answer lost, or
+        // cut off), and there is no conflict to name.
+        if r.publishing() {
+            return Err(CliError::conflict(format!(
+                "{stopped}: every copy is made, and making {} did not finish",
+                crate::fmt::one_line(&r.name)
+            ))
+            .with_hint(
+                "`leep restack --continue` finishes it: it looks at the ref and makes it only \
+                 if it is not there; or `leep restack --abort` to go back to where it began",
+            ));
+        }
         Err(CliError::conflict(stopped).with_hint(
             "resolve any conflicts (`leep commit` records the resolution), then `leep \
              restack --continue`; or `leep restack --abort` to go back to where it began",

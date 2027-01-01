@@ -769,6 +769,25 @@ many. When NAME exists it refuses, says where NAME is and that `leep switch
 NAME` goes there, and says so when NAME is already at the commit this run
 would have made it at, as a run cut off after making the branch leaves it;
 `leep branch NAME` says the same, without the switch. The same holds for `leep switch -c NAME REV` when `REV` is the base.
+A run again does not take such a branch over: leep cannot tell an earlier
+run's branch from one someone else made at the same commit.
+Making a branch or a tag first looks at the ref, and one already there is
+refused before anything is sent. When the answer to a ref write (`leep
+branch NAME`, `branch -D`, `switch -c`, `tag`, `tag -d`, or the ref
+`leep restack` makes) is lost or cut, the write is not sent again: leep
+reads the ref once, with a 5 s limit. A create found at the commit asked
+for, after the look before it saw no ref, goes on with a note
+(`switch -c` switches); another client making the same ref at the same
+commit in between leaves it just as this write would have. Found there
+without that look, it may have been there before, so the answer is the one
+a run again gives (it exists, where this would have made it), and says the
+answer to this run's write was lost. A delete found gone goes on and says
+the ref is gone (`Branch NAME is gone`), not that this run deleted it.
+Restack's ref is made at copies nobody else has, so found there it is the
+restack's own. Otherwise the error says the write may or may not have been
+done and that `leep refs` shows whether the ref is there. A 429 or another
+refusal given before any work is reported as it is, and a 500 of the
+server's own says that the server reported an error.
 Without `REV`, from a working copy on a ref other than `main`, the new
 branch starts on that ref's work, so stderr says it is stacked there:
 `note: NAME starts at this working copy's base, on REF, so it is stacked on
@@ -2389,6 +2408,11 @@ change leaves the commit out. It may stop again. A changed path that
 neither the conflicting commit nor the stop touched (a scratch file, an
 edit elsewhere) refuses `--continue`, named, because the copy would hold
 it: commit it by hand if it belongs there, or move or remove it.
+
+**Stopped making NAME** (its answer lost, or the run cut off, after every
+copy was made): the refusals and status say every copy is made and that
+making NAME did not finish, and name no conflict; `leep restack
+--continue` looks at NAME and makes it only if it is not there.
 
 `leep restack --abort` puts the working copy back on B's tip with B as its
 target. It asks the server first, then looks at the disk (not at status,

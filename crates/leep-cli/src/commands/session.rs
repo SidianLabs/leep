@@ -214,6 +214,7 @@ pub fn declare_session(
     wc: Option<&mut WorkCopy>,
     start: bool,
 ) -> Result<(String, leep_core::api::DeclareSessionResponse)> {
+    let made = session_key(a.session.as_deref(), wc.as_deref()).is_none();
     let key = match session_key(a.session.as_deref(), wc.as_deref()) {
         Some(k) => k,
         None if !start => return Err(CliError::user(
@@ -272,7 +273,22 @@ pub fn declare_session(
         claims,
     };
     r.client.set_session(Some(&key));
-    let resp = r.client.declare_session(&req).map_err(unsupported)?;
+    let resp = r
+        .client
+        .declare_session(&req)
+        .map_err(unsupported)
+        .map_err(|e| {
+            // A key made here is kept only once the server answers, so the
+            // same command again would start another session.
+            if made && e.answer_lost() {
+                e.with_hint(
+                    "the session may have been started before its answer was lost: `leep \
+                     session list` shows your sessions. Starting one again makes a second one",
+                )
+            } else {
+                e
+            }
+        })?;
     // Kept so later commits here carry the key; an env key stays the
     // caller's to set.
     if let Some(wc) = wc {

@@ -324,7 +324,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_derive_cache_limit_bytes` | gauge | `cache` | What each may hold. The byte-bounded ones add up to `--derive-cache-bytes`; `ancestry`, `new-skiplists` and `unstored-tree-origins` come on top. A cache at its limit is full, not leaking. |
 | `leep_pack_cache_bytes` | gauge | none | Bytes of decoded objects the packed blob store keeps (64 MiB at most per store, bookkeeping included as for the blob cache), apart from `--cache-bytes`. |
 | `leep_blob_pack_index_bytes` | gauge | none | Bytes the packed blob store's loaded pack indexes hold, with each pack's id and tombstones, as malloc allocates them. Set whenever the packs it reads change. No limit: it grows with the packed objects, about 40 to 50 bytes each. |
-| `leep_notices_remembered_bytes` | gauge | none | Bytes of what the server remembers about notices (ADR 0096): which notices each session was told, and the `landed` walks kept per session. Set when that memory is purged of what expired: every 5 minutes while notices are asked for, every minute while it is full. Bounded by 100,000 sessions told and 10,000 walks kept. |
+| `leep_notices_remembered_bytes` | gauge | none | Bytes of what the server remembers about notices (ADR 0096): which notices each session was told, and the `landed` walks kept per session. Set when that memory is purged of what expired, and of sessions this server ended (a land or an abandon) 5 minutes or more before that did not come back: every 5 minutes while notices are asked for, every minute while it is full. Bounded by 100,000 sessions told and 10,000 walks kept; a walk not asked for in 30 minutes goes at the next purge. |
 | `leep_malloc_bytes` | gauge | `state` = `used`, `free` | Linux with glibc: what malloc has handed out (`used`) and what it holds freed (`free`, including pages already given back). Resident memory well above `used` is freed memory malloc keeps; see [Malloc arenas](#malloc-arenas). |
 | `leep_malloc_trims_total` | counter | none | Times freed memory was given back to the kernel (`--malloc-trim-bytes`). |
 | `leep_malloc_trim_seconds` | histogram | none | Time one of those took. Allocation waits while it runs. |
@@ -1913,8 +1913,12 @@ Once the schema is current it also prints whether each write guard is set
    servers refuse has run (12 or 13, below), an old server that stops cannot
    start again, so stop each one only to start its replacement.
    A request made while no server listens fails at once with exit 3:
-   `cannot reach`, or, behind a proxy or gateway, its error page (502, 503
-   or 530) as a server error. `leep land` sends its land again under the
+   `cannot reach`, or `stopped answering` when the same command had answers
+   before, or, behind a proxy or gateway, its error page (502, 503 or 530)
+   as a server error. A request whose connection goes as the server stops
+   fails with `the connection to ... was lost before its answer came` or
+   `the answer from ... was cut off after N bytes`, also exit 3; for a
+   write, the hint says it may have been done. `leep land` sends its land again under the
    same land id (up to 3 times) and keeps the id in the working copy. Run
    again from the same working copy, for the same commit and ref, once the
    server is back, it sends that id again, and a server that records land
@@ -2754,7 +2758,7 @@ in brackets shows each part.
 | Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, frames as malloc allocates them, the map's table and the order's nodes included (ADR 0148), and a second table for the moment of a rebuild; resident, it measured up to 1.35 times what it held when it counted 160 bytes an entry, about 15% short | 128 MiB (about 160 MB resident when full, worked out from that) |
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed, bookkeeping included as for the blob cache | 64 MiB |
 | Land queues and the land fast path (ADR 0066), per ref with a land here | refs with a land in the 20 minutes before the server's last land; a server that stops landing keeps its last ones. Per ref 32,768 tips (a few MB), 2^20 paths and directories | about 4 KB a ref (100,000 refs measured 373 MiB), and about 60 to 90 B per path and directory the ref wrote |
-| Notices said to each session (ADR 0096; `leep_notices_remembered_bytes`) | sessions that heard one in the last 35 minutes, counted when notices were last looked for, never over 100,000 | about 0.6 KB a session with one or two notices |
+| Notices said to each session (ADR 0096; `leep_notices_remembered_bytes`) | sessions that heard one in the last 35 minutes, less those that ended here 5 minutes or more before the last purge and did not come back, counted when notices were last looked for, never over 100,000 | about 0.6 KB a session with one or two notices |
 | Repack's walk, then its base objects | while a repack runs | the walk: tree nodes of heads whose trees are not stored (ADR 0069), up to 86 MiB of their encoding (`leep_repack_walk_node_bytes`). That is not a bound on the memory: each node also takes a map entry, so it depends on their size. At the cap, about 125 MiB on a store of 68,000 lands, and 250 to 300 MiB if the nodes were only about 60 bytes each; then base objects, up to 256 MiB |
 | Repack's own derived-data caches (`leep_repack_walk_cache_bytes`) | `--derive-cache-bytes`, for a second set beside the server's, not in its gauges | empty once no repack has walked the store for five minutes; before that 99 to 123 MiB by the gauge at the default, on two stores of about 65,000 lands; the ancestry cache in them grows with the store |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
@@ -5203,9 +5207,9 @@ history's depth.
 | `--max-rss-slope-mib-h`, `--rss-min-window-secs` | not judged, 300 | The RSS slope over the second half is reported; it fails the run only when this is set. Set but not judged (restarts, too short a window), it is a warning. The window is also the shortest the held-memory bound is judged over |
 | `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges (what they held at the start, and no more than `--max-index-kib-per-land` for each land since), what the batch frame cache and the pack indexes hold by their gauges (`leep_batch_frame_cache_bytes`, `leep_blob_pack_index_bytes`), plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim waits for (a pace, not a bound: fragmentation can hold more). Judged on a sample from the last three sample intervals of the run; not judged against a server without the cache limit gauges, and the summary says so |
 | `--max-held-kib-per-land` | 24 | Leak bound on what the server holds outside its bounded caches (`leep_malloc_bytes{state="used"}` less the derive, blob and pack caches), per acknowledged land over the second half. Per land because indexes of history grow with it. Not judged without the malloc gauge (Linux with glibc only), and the summary says "NOT JUDGED" with the reason |
-| `--max-held-mib-h`, `--held-slope-min-window-secs` | 160, 1800 | The same memory's growth per hour over the second half, judged when that half is at least 30 minutes long, as an hour-long run's is. Hour-long runs at 50 agents read 110 to 130 MiB/h |
+| `--max-held-mib-h`, `--held-slope-min-window-secs` | 160, 1800 | The same memory's growth per hour at its floor over the second half (below): the smallest value in each full 10-minute window, and the steepest line fitted through those floors from any window on to the last, over at least three windows. Judged when that half is at least 30 minutes long and holds three full windows, as an hour-long run's does. The report names the minute that fit starts at and gives, as information, the fit through every window's floor and the slope over all samples that was judged before. Hour-long runs at 50 agents read 110 to 130 MiB/h with that slope |
 | `--max-index-kib-per-land` | 3 | Most the part of that memory that is derived segments (`leep_derived_segment_index_bytes`, `_merged_bytes` and `_state_bytes`) may grow per acknowledged land over the second half. It grows with the repository by design: an hour-long run read 2.1. The figure swings with the table of files and tree nodes that search retention keeps, whose memory doubles at once when it is full: 1.4 to 2.2 over shorter stretches of that run |
-| `--max-held-rest-mib-h` | 120 | Most the rest of it may grow per hour over the second half, judged when `--max-held-mib-h` is. Three hour-long runs with `--think 10s` read 77 to 93 MiB/h |
+| `--max-held-rest-mib-h` | 120 | Most the rest of it may grow per hour at its floor over the second half, figured and judged as `--max-held-mib-h`. Three hour-long runs with `--think 10s` read 77 to 93 MiB/h with the slope over all samples |
 | `--max-blob-store-ratio`, `--auto-repack-max-age` | 0.9, 2m | Most `leep_blob_store_size_ratio` (blob store bytes over the bytes they hold) in the second half, after the server's first automatic delta repack (not judged if none ran): the repack keeps up (ADR 0101). The second is passed to the server so the repack runs within a short soak |
 | `--baseline`, `--max-regression` | none, 1.5 | Compare p99 and throughput with an earlier `report.json` |
 | `--no-fail-fast` | off | Keep running after the first violation: the agents go on, and so do the invariant rounds, each checking again |
@@ -5241,8 +5245,38 @@ indexes, which have a limit per land); and RSS at the end against the sum of the
 accounting misses. Set `--max-rss-slope-mib-h` to judge the RSS slope
 again, for a run long enough that the caches are full.
 
+**Growth per hour is judged at the floor.** Segment passes, repacks and
+search retention lift the memory outside the caches for seconds to
+minutes, and some run every minute, so a line fitted through every sample
+of the second half was decided by where those peaks fell, late in the run
+most of all. The two limits per hour (`--max-held-mib-h`,
+`--max-held-rest-mib-h`) judge the floor instead: the smallest value in
+each full 10-minute window of the second half, and the steepest line fitted through those
+floors from any window on to the last, over at least three windows. A last
+window that the run's end cuts short by more than two sample intervals is
+left out, and so is a window with fewer than half the samples it should
+hold (failed scrapes, a server that came up late in it), whose one sample
+may be a peak. A leak that starts late in a run then shows at its full
+rate, where one fit over the whole half spreads it over windows that had
+none. What it cannot do:
+- A leak that starts in the last 30 minutes of a run can be missed: fewer
+  than three windows lie after its start.
+- With three windows only, as in an hour-long run, a long pass that lifts a
+  whole window's floor moves the figure more than in a longer run.
+- Memory that grows only in the peaks, with passes that take more each
+  time while the floor stays, is not seen by these two figures; the check
+  of RSS at the end against the bounds (`--max-rss-over-bounds-mib`) is
+  what would notice it.
+- The weekly run in CI (30 minutes by default) is too short for these two
+  figures to be judged, as it was before: its second half is 15 minutes,
+  and the report says "not judged" with the reason.
+The slope over all samples and the fit through every window's floor stay
+in the report and the summary as information (`information` in the two
+rows per hour of `thresholds`, and `held_fit`).
+
 What each catches, for a steady leak at the workflow's load (50 agents,
-about 13,000 lands an hour), from hour-long runs:
+about 13,000 lands an hour), from hour-long runs, read with the slope over
+all samples, before the floor was judged:
 
 | Check | Runs read | Limit | Smallest leak it fails |
 |---|---|---|---|

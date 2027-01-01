@@ -39,7 +39,7 @@ fn exit_code(reply: &LandReply) -> i32 {
 /// land instead would land it. Whether it also answers conflicts before a
 /// refusal for review (ADR 0060, amendment of 2026-12-27).
 pub(super) fn require_check(ctx: &Ctx) -> Result<bool> {
-    let features = ctx.client.server_features()?;
+    let features = ctx.client.needed_features()?;
     if features.iter().any(|f| f == FEATURE_LAND_CHECK) {
         return Ok(features
             .iter()

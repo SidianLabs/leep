@@ -596,6 +596,14 @@ pub struct RestackState {
     pub took_ignored: Vec<String>,
 }
 
+impl RestackState {
+    /// Every copy is made and the run was making its ref: stopped there,
+    /// it has no conflict.
+    pub fn publishing(&self) -> bool {
+        self.publish.is_some() && self.left.is_empty() && self.aborting.is_none()
+    }
+}
+
 /// See [`RestackState::aborting`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Aborting {

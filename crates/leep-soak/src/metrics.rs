@@ -438,8 +438,8 @@ pub fn rss_slope(samples: &[Sample], run_secs: f64, min_window: f64) -> RssFit {
 /// [`Sample::server_index_mib`] beside it. Per land, not per hour: some of
 /// what a server holds grows with history (segment and pack indexes, about
 /// 40 to 50 bytes a row or object), and a faster run makes more of it
-/// without leaking.
-pub fn held_per_land(samples: &[Sample], run_secs: f64, min_window: f64) -> HeldFit {
+/// without leaking. Samples come every `every` seconds.
+pub fn held_per_land(samples: &[Sample], run_secs: f64, min_window: f64, every: f64) -> HeldFit {
     let mut fit = HeldFit::default();
     let pts = second_half(samples, run_secs, |s| {
         let index = s.server_index_mib.unwrap_or(0.0);
@@ -473,6 +473,11 @@ pub fn held_per_land(samples: &[Sample], run_secs: f64, min_window: f64) -> Held
     fit.mib_per_hour = linear_fit(&hours, &mibs).map(|(slope, _)| slope);
     let rest: Vec<f64> = pts.iter().map(|p| p.2 - p.3).collect();
     fit.rest_mib_per_hour = linear_fit(&hours, &rest).map(|(slope, _)| slope);
+    let from = run_secs / 2.0;
+    let held: Vec<(f64, f64)> = pts.iter().map(|p| (p.0, p.2)).collect();
+    fit.floor = floor_fit(&held, from, run_secs, every);
+    let rest: Vec<(f64, f64)> = pts.iter().map(|p| (p.0, p.2 - p.3)).collect();
+    fit.rest_floor = floor_fit(&rest, from, run_secs, every);
     if fit.window_secs < min_window || fit.lands < 100.0 {
         fit.why_not = Some(format!(
             "{:.0} lands over {:.0}s; reported, not judged under 100 lands or {:.0}s",
@@ -500,6 +505,11 @@ pub struct HeldFit {
     pub index_kib_per_land: Option<f64>,
     /// `mib_per_hour` without the segment indexes.
     pub rest_mib_per_hour: Option<f64>,
+    /// The growth of what is held at its floor: judged, where
+    /// `mib_per_hour` is now information.
+    pub floor: FloorFit,
+    /// The same without the segment indexes.
+    pub rest_floor: FloorFit,
     pub index_end_mib: Option<f64>,
     pub samples: usize,
     pub window_secs: f64,
@@ -508,7 +518,103 @@ pub struct HeldFit {
     pub end_mib: Option<f64>,
 }
 
+/// Length of the windows whose smallest value is a figure's floor.
+pub const FLOOR_WINDOW_SECS: f64 = 600.0;
+/// Fewest windows a floor fit is drawn through.
+pub const FLOOR_MIN_WINDOWS: usize = 3;
+
+/// Growth of a figure at its floor over the second half: the smallest value
+/// in each full [`FLOOR_WINDOW_SECS`] window, and a line fitted through
+/// those. A segment pass, a repack or a retention pass lifts the figure
+/// for minutes, and some run every minute; a fit over every sample is then
+/// decided by where those peaks fall, where the floors are what stays.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FloorFit {
+    /// The steepest fit through the floors of the windows from one of them
+    /// on to the last, over at least [`FLOOR_MIN_WINDOWS`], in MiB/h: a
+    /// leak that starts late shows at its full rate, where a fit over
+    /// every window spreads it over windows that had none. What is judged.
+    pub mib_per_hour: Option<f64>,
+    /// Where that fit starts: its first window's start, in seconds of the
+    /// run.
+    pub from_secs: Option<f64>,
+    /// The fit through every window's floor, as information.
+    pub whole_mib_per_hour: Option<f64>,
+    /// Full windows of the second half with a sample.
+    pub windows: usize,
+}
+
+/// [`FloorFit`] of `pts` (seconds, MiB), sampled every `every` seconds,
+/// in windows from `from`, the start of the second half. Only full windows
+/// count: one that would end after `to`, the run's end, is left out, since
+/// its floor would stand for less time than the others'; as for
+/// [`HeldFit::over_time`], the last may end up to two sample intervals
+/// after it. A window also counts only with at least half the samples it
+/// should hold (failed scrapes, a server that came up late in it): a
+/// single sample taken in a peak is no floor.
+pub fn floor_fit(pts: &[(f64, f64)], from: f64, to: f64, every: f64) -> FloorFit {
+    let mut floors = Vec::new();
+    let enough = (FLOOR_WINDOW_SECS / every / 2.0).ceil() as usize;
+    for k in 0.. {
+        let start = from + f64::from(k) * FLOOR_WINDOW_SECS;
+        let end = start + FLOOR_WINDOW_SECS;
+        if end > to + 2.0 * every {
+            break;
+        }
+        let window: Vec<&(f64, f64)> = pts.iter().filter(|p| p.0 >= start && p.0 < end).collect();
+        if window.len() < enough {
+            continue;
+        }
+        if let Some(&&(t, mib)) = window.iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
+            floors.push((start, t, mib));
+        }
+    }
+    let slope = |f: &[(f64, f64, f64)]| {
+        let hours: Vec<f64> = f.iter().map(|p| p.1 / 3600.0).collect();
+        let mibs: Vec<f64> = f.iter().map(|p| p.2).collect();
+        linear_fit(&hours, &mibs).map(|(slope, _)| slope)
+    };
+    let mut fit = FloorFit {
+        windows: floors.len(),
+        ..Default::default()
+    };
+    if floors.len() < FLOOR_MIN_WINDOWS {
+        return fit;
+    }
+    fit.whole_mib_per_hour = slope(&floors);
+    for i in 0..=floors.len() - FLOOR_MIN_WINDOWS {
+        if let Some(m) = slope(&floors[i..]) {
+            if fit.mib_per_hour.is_none_or(|best| m > best) {
+                fit.mib_per_hour = Some(m);
+                fit.from_secs = Some(floors[i].0);
+            }
+        }
+    }
+    fit
+}
+
 impl HeldFit {
+    /// `floor`'s judged growth and where its fit starts, if the second
+    /// half covers at least `min_window` seconds (as for
+    /// [`HeldFit::over_time`]) and holds [`FLOOR_MIN_WINDOWS`] full windows,
+    /// else why it is not judged.
+    pub fn at_floor(
+        &self,
+        floor: &FloorFit,
+        min_window: f64,
+        every: f64,
+    ) -> Result<(f64, f64), String> {
+        self.over_time(min_window, every)?;
+        match (floor.mib_per_hour, floor.from_secs) {
+            (Some(m), Some(from)) => Ok((m, from)),
+            _ => Err(format!(
+                "{} full {:.0}-minute windows in the second half; judged from {FLOOR_MIN_WINDOWS}",
+                floor.windows,
+                FLOOR_WINDOW_SECS / 60.0
+            )),
+        }
+    }
+
     /// The growth per hour if the samples cover at least `min_window`
     /// seconds, else why it is not judged. Samples come every `every`
     /// seconds, so the first and the last may each miss up to that much of
@@ -780,7 +886,7 @@ mod tests {
                 }
             })
             .collect();
-        let h = held_per_land(&samples, 3600.0, 300.0);
+        let h = held_per_land(&samples, 3600.0, 300.0, 10.0);
         assert!(h.evaluated, "{h:?}");
         assert!((h.mib_per_hour.unwrap() - 100.0).abs() < 0.5, "{h:?}");
         // 100 MiB over 10,800 lands.
@@ -814,7 +920,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let held = held_per_land(&samples, 3600.0, 300.0);
+            let held = held_per_land(&samples, 3600.0, 300.0, 10.0);
             assert!(held.index_kib_per_land.unwrap() < 0.1, "{held:?}");
             assert!(held.rest_mib_per_hour.unwrap().abs() < 0.1, "{held:?}");
             rss_ceiling(&samples, 3600.0, 200.0, 3.0, 30.0).over_mib
@@ -840,7 +946,7 @@ mod tests {
                     ..Default::default()
                 })
                 .collect();
-            let held = held_per_land(&samples, run_secs, 300.0);
+            let held = held_per_land(&samples, run_secs, 300.0, 10.0);
             assert!(held.window_secs < run_secs / 2.0, "{held:?}");
             held.over_time(1800.0, 10.0)
         };
@@ -849,6 +955,185 @@ mod tests {
         // Only what the last server process held is fitted.
         assert!(judged(3600.0, 1900.0).is_err());
         assert!(HeldFit::default().over_time(1800.0, 10.0).is_err());
+    }
+
+    /// Samples every 10 s of a figure on a floor of 100 MiB, with peaks like
+    /// a soak's: every minute a segment pass lifts it for 10 to 40 s by up
+    /// to 150 MiB, in most minutes a repack for 20 to 60 s by up to
+    /// 270 MiB, and every 20 minutes a long pass for 4 to 15 minutes by 10
+    /// to 50 MiB, which lifts whole windows' floors; and a leak of `leak`
+    /// MiB/h from `leak_from` seconds on. The peaks come from a fixed seed,
+    /// so each call gives the same samples.
+    fn with_peaks(run_secs: f64, leak: f64, leak_from: f64) -> Vec<(f64, f64)> {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let n = (run_secs / 10.0) as usize;
+        let mut lift = vec![0.0_f64; n + 1];
+        for start in (0..=n).step_by(120) {
+            let at = start + next(60) as usize;
+            let (len, high) = (24 + next(67) as usize, 10.0 + next(41) as f64);
+            for l in lift.iter_mut().skip(at).take(len) {
+                *l = l.max(high);
+            }
+        }
+        for minute in 0..=n / 6 {
+            let repack = next(10) < 7;
+            for (len, high) in [(4, 130), (5, 250)]
+                .into_iter()
+                .take(1 + usize::from(repack))
+            {
+                let at = minute * 6 + next(5) as usize;
+                let (len, high) = (1 + next(len) as usize, 20.0 + next(high) as f64);
+                for l in lift.iter_mut().skip(at).take(len) {
+                    *l = l.max(high);
+                }
+            }
+        }
+        lift.iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let t = i as f64 * 10.0;
+                (t, 100.0 + l + leak * (t - leak_from).max(0.0) / 3600.0)
+            })
+            .collect()
+    }
+
+    fn judged_at_floor(run_secs: f64, leak: f64, leak_from: f64) -> f64 {
+        let pts = with_peaks(run_secs, leak, leak_from);
+        let f = floor_fit(&pts, run_secs / 2.0, run_secs, 10.0);
+        f.mib_per_hour.unwrap()
+    }
+
+    /// Peaks alone read about nothing at the floor, where a fit over every
+    /// sample reads whatever their timing gives; a leak above the limit
+    /// fails whether it starts with the run or at two thirds of it, and one
+    /// of half the limit passes.
+    #[test]
+    fn the_floor_judges_what_stays_and_a_late_leak() {
+        let limit = 120.0;
+        for run in [3600.0, 7200.0, 10_800.0] {
+            let only = judged_at_floor(run, 0.0, 0.0);
+            assert!(only < limit / 2.0, "{run}: peaks only {only}");
+            let from_start = judged_at_floor(run, 150.0, 0.0);
+            assert!(from_start > limit, "{run}: {from_start}");
+            let half = judged_at_floor(run, limit / 2.0, 0.0);
+            assert!(half < limit && half > 50.0, "{run}: {half}");
+        }
+        // From two thirds on: at least the three windows the fit needs lie
+        // after the leak starts in a run of two hours or more.
+        for run in [7200.0, 10_800.0] {
+            let late = judged_at_floor(run, 150.0, run * 2.0 / 3.0);
+            assert!(late > limit, "{run}: late leak {late}");
+            let pts = with_peaks(run, 150.0, run * 2.0 / 3.0);
+            let f = floor_fit(&pts, run / 2.0, run, 10.0);
+            assert!(f.whole_mib_per_hour.unwrap() < late, "{f:?}");
+            assert!(
+                f.from_secs.unwrap() >= run / 2.0 + FLOOR_WINDOW_SECS,
+                "{f:?}"
+            );
+        }
+    }
+
+    /// Only full windows count, a last one two sample intervals short
+    /// included, and a fit needs three of them.
+    #[test]
+    fn a_floor_needs_three_full_windows() {
+        let pts = with_peaks(3600.0, 0.0, 0.0);
+        let f = floor_fit(&pts, 1800.0, 3600.0, 10.0);
+        assert_eq!(f.windows, 3);
+        assert_eq!(f.from_secs, Some(1800.0));
+        assert_eq!(f.mib_per_hour, f.whole_mib_per_hour);
+        assert_eq!(floor_fit(&pts, 1800.0, 3580.0, 10.0).windows, 3);
+        // A last window cut shorter than that is left out, and two are
+        // not enough.
+        let f = floor_fit(&pts, 1800.0, 3579.0, 10.0);
+        assert_eq!((f.windows, f.mib_per_hour), (2, None));
+        let f = floor_fit(&pts[..200], 1000.0, 2000.0, 10.0);
+        assert_eq!((f.windows, f.mib_per_hour), (1, None));
+    }
+
+    /// A window left with few samples (failed scrapes, a server that came
+    /// up late in it) counts only with half of them or more: one sample
+    /// caught in a peak is not its floor.
+    #[test]
+    fn a_window_with_few_samples_is_no_floor() {
+        let flat: Vec<(f64, f64)> = (0..=720).map(|i| (f64::from(i) * 10.0, 100.0)).collect();
+        let thin = |keep: usize| {
+            let mut n = 0;
+            let pts: Vec<(f64, f64)> = flat
+                .iter()
+                .filter(|p| {
+                    let inside = (6600.0..7200.0).contains(&p.0);
+                    n += usize::from(inside);
+                    !inside || n <= keep
+                })
+                .map(|&(t, mib)| {
+                    (
+                        t,
+                        if (6600.0..7200.0).contains(&t) {
+                            160.0
+                        } else {
+                            mib
+                        },
+                    )
+                })
+                .collect();
+            floor_fit(&pts, 3600.0, 7200.0, 10.0)
+        };
+        // The last window holds one sample, in a peak 60 MiB above the
+        // floor: left out.
+        let f = thin(1);
+        assert_eq!(f.windows, 5);
+        assert!(f.mib_per_hour.unwrap().abs() < 1e-9, "{f:?}");
+        // Half the window's samples: it counts, peak and all.
+        let f = thin(30);
+        assert_eq!(f.windows, 6);
+        assert!(f.mib_per_hour.unwrap() > 100.0, "{f:?}");
+    }
+
+    /// The run lengths the docs and CI use: an hour is judged at its floor,
+    /// the weekly CI run of 30 minutes is not, and says why.
+    #[test]
+    fn an_hour_is_judged_at_its_floor_and_half_an_hour_is_not() {
+        let held = |run_secs: f64| {
+            let samples: Vec<Sample> = with_peaks(run_secs, 0.0, 0.0)
+                .into_iter()
+                .map(|(t, mib)| Sample {
+                    t,
+                    incarnation: 1,
+                    lands_total: (t * 3.0) as u64,
+                    server_held_mib: Some(mib),
+                    server_index_mib: Some(10.0 * t / 3600.0),
+                    ..Default::default()
+                })
+                .collect();
+            held_per_land(&samples, run_secs, 300.0, 10.0)
+        };
+        let h = held(3600.0);
+        let (m, from) = h.at_floor(&h.floor, 1800.0, 10.0).unwrap();
+        assert!(m < 60.0 && from == 1800.0, "{h:?}");
+        // Of that, the segment indexes grow 10 MiB/h.
+        let (rest, _) = h.at_floor(&h.rest_floor, 1800.0, 10.0).unwrap();
+        assert!(rest < m, "{h:?}");
+        // A run a few seconds short of an hour still is, as it was before.
+        let h = held(3580.0);
+        assert!(h.at_floor(&h.floor, 1800.0, 10.0).is_ok(), "{h:?}");
+        let h = held(1800.0);
+        let why = h.at_floor(&h.floor, 1800.0, 10.0).unwrap_err();
+        assert!(why.contains("judged from 1800"), "{why}");
+        // A second half long enough, but with two full windows only.
+        let h = held(3600.0);
+        let short = FloorFit {
+            windows: 2,
+            ..Default::default()
+        };
+        let why = h.at_floor(&short, 1800.0, 10.0).unwrap_err();
+        assert!(why.contains("2 full 10-minute windows"), "{why}");
     }
 
     /// The frame cache and the pack indexes count in the bounds for what

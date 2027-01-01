@@ -177,7 +177,7 @@ fn verdict(
     // The rest of what a land would add, only where the ref is known: the
     // reviewer's own working copy ref may hold less than the request's.
     let below = if whole_range && known && resp.on_refs.is_empty() {
-        approve_below(r, id, &target, &review)
+        approve_below(r, id, &target, &review, &resp.reviewer)
     } else {
         Below::default()
     };
@@ -239,6 +239,8 @@ fn verdict(
                 let lines = match &left {
                     // Not "now approved": that would read as the branch.
                     Left::Unapproved(_) if st.approved => Vec::new(),
+                    // Nor while a changeset below is still unapproved.
+                    _ if st.approved && !below.failed.is_empty() => Vec::new(),
                     _ => verdict_follow_up(st),
                 };
                 for line in lines {
@@ -588,8 +590,15 @@ impl Below {
 /// Approve every changeset below `tip` that a land onto `target` would add
 /// and that is not approved yet, with the tip's comment. A land policy
 /// judges each of them (ADR 0011); approving only the tip left a stack or
-/// a merged branch refused, or on an unprotected ref unreviewed.
-fn approve_below(r: &Remote, tip: ChangesetId, target: &str, review: &AddReviewRequest) -> Below {
+/// a merged branch refused, or on an unprotected ref unreviewed. `me` is
+/// the reviewer as the server named it for the tip.
+fn approve_below(
+    r: &Remote,
+    tip: ChangesetId,
+    target: &str,
+    review: &AddReviewRequest,
+    me: &str,
+) -> Below {
     let mut out = Below::default();
     let range = match super::review_range::landing_range(r, tip, target) {
         Ok(g) => g,
@@ -620,10 +629,29 @@ fn approve_below(r: &Remote, tip: ChangesetId, target: &str, review: &AddReviewR
         }
         match r.client.add_review(&e.id, review) {
             Ok(_) => out.approved.push(e.id),
+            Err(err) if err.answer_lost() && approved_by(r, e.id, me) => out.approved.push(e.id),
             Err(err) => out.failed.push((e.id, err.message().to_string())),
         }
     }
     out
+}
+
+/// Whether `id` holds an approval by `me`, read once: after an approval's
+/// answer was lost, whether the server recorded it.
+fn approved_by(r: &Remote, id: ChangesetId, me: &str) -> bool {
+    r.client.reviews(&id).is_ok_and(|x| approves(&x, me))
+}
+
+/// Whether `x` holds an approval by `me` stored for the changeset asked
+/// about: one carried from another changeset, or another's reviews listed
+/// `via`, is not the approval that was sent.
+fn approves(x: &ReviewsResponse, me: &str) -> bool {
+    x.via.is_none()
+        && x.reviews.iter().any(|v| {
+            v.carried_from.is_none()
+                && v.review.reviewer == me
+                && v.review.verdict == Verdict::Approve
+        })
 }
 
 /// Lines built from the server's names and reasons, each meant as one
@@ -1415,6 +1443,47 @@ mod tests {
 
     fn id() -> ChangesetId {
         ChangesetId(Hash::of_blob(b"x"))
+    }
+
+    /// Only an approval stored for the changeset itself counts as the one
+    /// whose answer was lost.
+    #[test]
+    fn only_an_own_approval_counts_after_a_lost_answer() {
+        let entry = |who: &str, verdict, carried: bool| ReviewEntry {
+            review: Review {
+                reviewer: who.into(),
+                verdict,
+                comment: String::new(),
+                timestamp: 0,
+            },
+            source: None,
+            via: None,
+            carried_from: carried.then(id),
+        };
+        let resp = |reviews, via: bool| ReviewsResponse {
+            reviews,
+            via: via.then(id),
+        };
+        assert!(approves(
+            &resp(vec![entry("me", Verdict::Approve, false)], false),
+            "me"
+        ));
+        assert!(!approves(
+            &resp(vec![entry("me", Verdict::Approve, true)], false),
+            "me"
+        ));
+        assert!(!approves(
+            &resp(vec![entry("me", Verdict::Approve, false)], true),
+            "me"
+        ));
+        assert!(!approves(
+            &resp(vec![entry("you", Verdict::Approve, false)], false),
+            "me"
+        ));
+        assert!(!approves(
+            &resp(vec![entry("me", Verdict::Reject, false)], false),
+            "me"
+        ));
     }
 
     fn path(p: &str, rule: &str, owners: &[&str], ok: &[&str], no: &[&str]) -> PathReview {

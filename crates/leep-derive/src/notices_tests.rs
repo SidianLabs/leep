@@ -1565,3 +1565,34 @@ async fn anonymous_sessions_are_never_marked_stacked() {
     assert_eq!(levels(&upper), ["same_file"]);
     assert!(upper.iter().all(|n| n.stacked.is_none()), "{upper:?}");
 }
+
+/// A land on main ends the lander's session and its next commit revives
+/// it under the same id: it is not told again what it heard before the
+/// land. An abandoned session is marked too, to be forgotten later.
+#[tokio::test]
+async fn a_session_revived_after_its_land_is_not_told_again() {
+    let r = repo();
+    let (seed, _) = commit(&r, "root", "r-0", &[], &["README"]).await;
+    let LandResponse::Landed { landed: base, .. } =
+        r.land_as(seed, "main", Some("root")).await.unwrap()
+    else {
+        panic!()
+    };
+    commit(&r, "ada", "a-1", &[base], &["x/a"]).await;
+    let (theirs, n) = commit(&r, "bo", "b-1", &[base], &["x/a"]).await;
+    assert_eq!(levels(&n), ["same_file"]);
+    let bo = mine_id(&r, "bo").await;
+    let LandResponse::Landed { landed, .. } = r.land_as(theirs, "main", Some("bo")).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(r.note_landed(theirs, landed, Some("bo")).await.unwrap());
+    assert!(r.notices.holds(bo), "kept for a while after the end");
+    let (_, again) = commit(&r, "bo", "b-1", &[landed], &["x/a"]).await;
+    assert_eq!(mine_id(&r, "bo").await, bo, "revived under the same id");
+    assert!(again.iter().all(|n| n.level != "same_file"), "{again:?}");
+    let ada = mine_id(&r, "ada").await;
+    r.notices_for("ada", "a-1", &NoticeAsk::default()).await;
+    r.abandon_session(ada, "ada").await.unwrap();
+    assert!(r.notices.is_ended(ada));
+}

@@ -379,6 +379,14 @@ pub struct Data {
     pub lose_land_answers: usize,
     /// Apply this many more ref swaps but answer them 500.
     pub lose_cas_answers: usize,
+    /// Answer this many more refused ref swaps 500 instead of 409.
+    pub lose_cas_refusals: usize,
+    /// Refuse this many more ref swaps with a 429 of leep-server's own
+    /// (a `leep-` header, a long Retry-After), before doing anything.
+    pub busy_cas: usize,
+    /// Answer this many more ref swaps with a 500 of leep-server's own,
+    /// doing nothing.
+    pub fail_cas_leep: usize,
     /// Run once when a merge is asked for, as another client would that
     /// moves a ref after this one read it.
     pub on_merge: Option<fn(&mut Data)>,
@@ -571,7 +579,8 @@ pub enum BlobFault {
 
 /// Answers [`Data::busy_reads`] reads as busy, and applies
 /// [`Data::blob_faults`] for the blob asked, else [`Data::blob_fault`], to
-/// blob downloads.
+/// blob downloads, and [`Data::busy_cas`] and [`Data::fail_cas_leep`] to ref
+/// swaps.
 async fn blob_faults(
     State(s): State<Shared>,
     req: axum::extract::Request,
@@ -580,6 +589,25 @@ async fn blob_faults(
     use axum::response::IntoResponse;
     use std::time::Duration;
     let path = req.uri().path().to_string();
+    if req.method() == axum::http::Method::POST && path.starts_with("/v1/refs/") {
+        let mut d = s.lock().unwrap();
+        let answer = if d.busy_cas > 0 {
+            d.busy_cas -= 1;
+            Some((StatusCode::TOO_MANY_REQUESTS, "over the rate"))
+        } else if d.fail_cas_leep > 0 {
+            d.fail_cas_leep -= 1;
+            Some((StatusCode::INTERNAL_SERVER_ERROR, "storage failed"))
+        } else {
+            None
+        };
+        if let Some((code, msg)) = answer {
+            let mut r = err(code, msg).into_response();
+            let h = r.headers_mut();
+            h.insert("leep-version", "0.0.1".parse().unwrap());
+            h.insert("retry-after", "3600".parse().unwrap());
+            return r;
+        }
+    }
     if req.method() == axum::http::Method::GET {
         let mut d = s.lock().unwrap();
         let uri = req.uri().to_string();
@@ -1360,6 +1388,10 @@ async fn cas_ref(
     }
     let mut d = s.lock().unwrap();
     let current = d.refs.get(&name).copied();
+    if current != r.expected && d.lose_cas_refusals > 0 {
+        d.lose_cas_refusals -= 1;
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "killed"));
+    }
     if current != r.expected {
         return Ok((
             StatusCode::CONFLICT,

@@ -159,6 +159,9 @@ pub struct Client {
     /// When a request last failed to connect, cleared by any answer;
     /// shared by clones. See [`Client::refused_lately`].
     refused_at: Arc<Mutex<Option<std::time::Instant>>>,
+    /// Whether the server answered a request of this client or a clone: a
+    /// connection it refuses later is then not a wrong address.
+    answered: Arc<std::sync::atomic::AtomicBool>,
     /// Whether something in front of the server refuses `/v1/submit`;
     /// shared by clones.
     submit_path: Arc<Mutex<PathRefused>>,
@@ -818,6 +821,7 @@ impl Client {
             focus: Arc::default(),
             notices_asked: Arc::default(),
             refused_at: Arc::default(),
+            answered: Arc::default(),
             submit_path: Arc::default(),
             until: None,
             notice_stops: false,
@@ -1059,7 +1063,7 @@ impl Client {
     /// `LEEP_INDEX_WAIT` in all.
     fn indexed<T: DeserializeOwned>(&self, make: impl Fn() -> RequestBuilder) -> Result<T> {
         let mut index = self.new_index_wait();
-        self.whole_json(true, || self.indexed_send(&make, &mut index))
+        self.whole_json(true, true, || self.indexed_send(&make, &mut index))
     }
 
     /// The wait for a lagging index that one index-backed read starts with.
@@ -1251,7 +1255,11 @@ impl Client {
     fn heard<T>(&self, r: &std::result::Result<T, reqwest::Error>) {
         let mut at = self.refused_at.lock().unwrap();
         match r {
-            Ok(_) => *at = None,
+            Ok(_) => {
+                *at = None;
+                self.answered
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             Err(e) if e.is_connect() => *at = Some(std::time::Instant::now()),
             Err(_) => {}
         }
@@ -1305,16 +1313,41 @@ impl Client {
     /// One attempt, as built: what callers that read the status themselves
     /// send, still through [`Client::guard`].
     fn send_once(&self, req: RequestBuilder) -> Result<Response> {
+        self.send_read(req, 0)
+    }
+
+    /// [`Client::send_once`], but a GET whose connection was lost is sent
+    /// again up to `resends` times, as [`Client::send`] sends it: for a read
+    /// whose status its caller reads itself and cannot do without.
+    fn send_read(&self, req: RequestBuilder, resends: u32) -> Result<Response> {
         self.usable()?;
         let (http, built) = req.build_split();
         let built = built
             .map_err(|e| CliError::user(leep_core::redact::text(&format!("bad request: {e}"))))?;
-        self.guard(&built)?;
         let limit = built.timeout().copied().unwrap_or(REQUEST_TIMEOUT);
         let read = built.method() == reqwest::Method::GET;
-        let r = http.execute(built);
-        self.heard(&r);
-        r.map_err(|e| self.unreachable(e, limit, read))
+        let mut current = built;
+        let mut drops = 0;
+        loop {
+            self.guard(&current)?;
+            let spare = (read && drops < resends)
+                .then(|| current.try_clone())
+                .flatten();
+            let r = http.execute(current);
+            self.heard(&r);
+            match (r, spare) {
+                (Err(e), Some(next)) if dropped(&e) => {
+                    let pause = jittered(DROPPED_PAUSE * 2u32.pow(drops));
+                    if pause > self.left(pause) {
+                        return Err(self.unreachable(e, limit, read));
+                    }
+                    self.pause(pause);
+                    drops += 1;
+                    current = next;
+                }
+                (r, _) => return r.map_err(|e| self.unreachable(e, limit, read)),
+            }
+        }
     }
 
     fn send(&self, req: RequestBuilder) -> Result<Response> {
@@ -1334,15 +1367,7 @@ impl Client {
             && built.url().path().starts_with("/v1/blobs/"))
             || (built.method() == reqwest::Method::POST
                 && built.url().path().ends_with("/v1/blobs/upload"));
-        // Content-addressed, so a repeat stores what the first one did.
-        // Not with a query: a squash claim (ADR 0129) is sent once.
-        let repeatable = idempotent
-            || blob_upload
-            || (built.method() == reqwest::Method::POST
-                && built.url().query().is_none()
-                && ["/v1/blobs/missing", "/v1/changesets"]
-                    .iter()
-                    .any(|p| built.url().path().ends_with(p)));
+        let repeatable = resendable(&built);
         // The body budget refuses before the handler of any route, so
         // anything may be sent again after it. A land and a submit wait in
         // their callers, which count every refusal of a land together.
@@ -1513,29 +1538,63 @@ impl Client {
         } else {
             ErrorKind::Unreachable
         };
-        let hint = if e.is_timeout() {
-            timeout_hint(e.is_connect(), limit, read)
+        let why = leep_core::redact::text(&e.to_string());
+        // The server's address is right once it took a connection, for this
+        // request or an earlier one: a lost connection is not a wrong URL.
+        let answered = self.answered.load(std::sync::atomic::Ordering::Relaxed);
+        let (message, hint) = if e.is_timeout() {
+            (
+                format!("cannot reach {}: {why}", self.shown),
+                timeout_hint(e.is_connect(), limit, read),
+            )
+        } else if e.is_redirect() {
+            // Only a loop at the same address gets here: a redirect elsewhere
+            // is refused above.
+            (
+                format!(
+                    "{} answered with redirects that did not end: {why}",
+                    self.shown
+                ),
+                "the server, or something in front of it, sends this request round a loop \
+                 of redirects at its own address: check the address (`leep whoami` says \
+                 where it comes from) and the redirects set up in front of the server"
+                    .to_string(),
+            )
+        } else if !e.is_connect() {
+            // The connection may have gone while the request was still being
+            // sent, or after: only that no answer came is known.
+            (
+                format!(
+                    "the connection to {} was lost before its answer came: {why}",
+                    self.shown
+                ),
+                lost_answer_hint(read),
+            )
+        } else if answered {
+            (
+                format!("{} stopped answering: {why}", self.shown),
+                "it answered earlier requests, so its address is right: it may be \
+                 restarting or too busy. This request was not sent; run the same command \
+                 again in a moment"
+                    .to_string(),
+            )
         } else {
-            "check the URL and that leep-server runs there (`curl URL/v1/ready`); \
-             `leep whoami` shows which server is asked and where its URL comes from \
-             (--server, LEEP_SERVER or .leep/config.json)"
-                .to_string()
+            (
+                format!("cannot reach {}: {why}", self.shown),
+                "check the URL and that leep-server runs there (`curl URL/v1/ready`); \
+                 `leep whoami` shows which server is asked and where its URL comes from \
+                 (--server, LEEP_SERVER or .leep/config.json)"
+                    .to_string(),
+            )
         };
-        CliError::new(
-            kind,
-            format!(
-                "cannot reach {}: {}",
-                self.shown,
-                leep_core::redact::text(&e.to_string())
-            ),
-        )
-        .with_hint(hint)
-        .with_request_id(Some(self.request_id()))
-        .with_delivery(if e.is_connect() {
-            Delivery::NotSent
-        } else {
-            Delivery::Unknown
-        })
+        CliError::new(kind, message)
+            .with_hint(hint)
+            .with_request_id(Some(self.request_id()))
+            .with_delivery(if e.is_connect() {
+                Delivery::NotSent
+            } else {
+                Delivery::Unknown
+            })
     }
 
     fn json<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
@@ -1543,44 +1602,74 @@ impl Client {
         let built = built
             .map_err(|e| CliError::user(leep_core::redact::text(&format!("bad request: {e}"))))
             .map_err(unsent)?;
+        let again = resendable(&built);
         let read = built.method() == reqwest::Method::GET;
         let mut once = Some(built);
-        self.whole_json(read, || {
-            // A read has no body to stream, so it can be sent again.
+        self.whole_json(again, read, || {
+            // What is sent again has a body in memory (or none), so it clones.
             let next = match &once {
-                Some(b) if read => b.try_clone(),
+                Some(b) if again => b.try_clone(),
                 _ => once.take(),
             };
-            let next = next.expect("a request is sent once, or is a read");
+            let next = next.expect("a request is sent once, or can be sent again");
             self.send(RequestBuilder::from_parts(http.clone(), next))
         })
     }
 
-    /// The JSON answer to the request `send` sends. A read (`read`) whose
-    /// answer broke off before its end is sent again, as one whose
-    /// connection was lost is: [`DROPPED_RESENDS`] times, after
-    /// [`DROPPED_PAUSE`] doubling; no new try starts after
+    /// The JSON answer to the request `send` sends. One whose answer broke
+    /// off before its end is sent again when it would be after a lost
+    /// connection (`again`, [`resendable`]): [`DROPPED_RESENDS`] times,
+    /// after [`DROPPED_PAUSE`] doubling; no new try starts after
     /// [`Client::until`]. An answer that came whole and does not decode is
-    /// not asked for again: the same bytes would come.
+    /// not asked for again: the same bytes would come. A cut answer given
+    /// up on says so, and for a write (not a `read`) that it may have taken
+    /// effect.
     fn whole_json<T: DeserializeOwned>(
         &self,
+        again: bool,
         read: bool,
         mut send: impl FnMut() -> Result<Response>,
     ) -> Result<T> {
         let mut cuts = 0;
         loop {
             let resp = send()?;
-            let e = match read_bytes(resp, MAX_JSON_ANSWER) {
+            let (e, got) = match read_bytes(resp, MAX_JSON_ANSWER) {
                 Ok(bytes) => return decode_json(&bytes, MAX_JSON_ANSWER),
-                Err(e) => e,
+                Err(cut) => cut,
             };
-            let pause = jittered(DROPPED_PAUSE * 2u32.pow(cuts));
-            if !read || cuts >= DROPPED_RESENDS || !cut_short(&e) || pause > self.left(pause) {
+            if !cut_short(&e) {
                 return Err(bad_answer(e));
+            }
+            let pause = jittered(DROPPED_PAUSE * 2u32.pow(cuts));
+            if !again || cuts >= DROPPED_RESENDS || pause > self.left(pause) {
+                return Err(self.cut_off(e, got, read));
             }
             self.pause(pause);
             cuts += 1;
         }
+    }
+
+    /// An answer's JSON, sent once: one that broke off is told as
+    /// [`Client::cut_off`] says, not as an answer that does not decode.
+    fn answer_json<T: DeserializeOwned>(&self, resp: Response, read: bool) -> Result<T> {
+        match read_bytes(resp, MAX_JSON_ANSWER) {
+            Ok(bytes) => decode_json(&bytes, MAX_JSON_ANSWER),
+            Err((e, got)) if cut_short(&e) => Err(self.cut_off(e, got, read)),
+            Err((e, _)) => Err(bad_answer(e)),
+        }
+    }
+
+    /// The error of an answer that broke off after `got` bytes of its body.
+    fn cut_off(&self, e: std::io::Error, got: usize, read: bool) -> CliError {
+        CliError::server(format!(
+            "the answer from {} was cut off after {got} bytes: {}",
+            self.shown,
+            leep_core::redact::text(&e.to_string())
+        ))
+        .retryable(false)
+        .with_hint(lost_answer_hint(read))
+        .with_request_id(Some(self.request_id()))
+        .with_delivery(Delivery::Unreadable)
     }
 
     /// The features `GET /v1/ready` advertises in a ready document, from a
@@ -1592,7 +1681,23 @@ impl Client {
     /// says anything, so that a client never mistakes an outage, or
     /// something in front of the server, for a server without a feature.
     pub fn server_features(&self) -> Result<Vec<String>> {
-        let resp = self.send_once(self.named(self.http.get(self.url("/v1/ready"))))?;
+        self.features_within(0)
+    }
+
+    /// [`Client::server_features`] for a step that cannot go on without
+    /// them: `GET /v1/ready` is sent again after a lost connection, as any
+    /// other read is. The plain form sends it once: it reads the status
+    /// itself (a 503 there is a ready document, not a refusal to wait out),
+    /// and its other callers only pick a way that is safe either way, or
+    /// have a short time limit of their own.
+    pub fn needed_features(&self) -> Result<Vec<String>> {
+        self.features_within(DROPPED_RESENDS)
+    }
+
+    /// [`Client::server_features`], its `/v1/ready` sent again up to
+    /// `resends` times after a lost connection.
+    fn features_within(&self, resends: u32) -> Result<Vec<String>> {
+        let resp = self.send_read(self.named(self.http.get(self.url("/v1/ready"))), resends)?;
         crate::skew::observe(resp.headers());
         let named = || {
             crate::skew::seen()
@@ -2468,8 +2573,8 @@ impl Client {
             .timeout(wait + NOTICE_TIMEOUT);
         let resp = self.send_once(req)?;
         match resp.status() {
-            StatusCode::OK => Ok(EventsRead::Page(read_json(resp)?)),
-            StatusCode::GONE => Ok(EventsRead::Expired(read_json(resp)?)),
+            StatusCode::OK => Ok(EventsRead::Page(self.answer_json(resp, true)?)),
+            StatusCode::GONE => Ok(EventsRead::Expired(self.answer_json(resp, true)?)),
             _ => Err(self.error_from(resp)),
         }
     }
@@ -2537,7 +2642,7 @@ impl Client {
         if !resp.status().is_success() {
             return Err(self.error_from(resp));
         }
-        read_json(resp)
+        self.answer_json(resp, true)
     }
 
     /// `GET /v1/notes/{id}`.
@@ -2701,7 +2806,7 @@ impl Client {
                 took: sent.elapsed(),
             };
             if resp.status().is_success() || resp.status() == StatusCode::CONFLICT {
-                let r: CasRefResponse = read_json(resp)?;
+                let r: CasRefResponse = self.answer_json(resp, false)?;
                 if r.ok {
                     crate::changes::changed();
                 }
@@ -2941,7 +3046,7 @@ impl Client {
         let params = q.params_for(summary);
         let mut id = None;
         let mut index = self.new_index_wait();
-        let log = self.whole_json(true, || {
+        let log = self.whole_json(true, true, || {
             let make = || {
                 self.http
                     .get(self.url(&format!("/v1/log/{}", enc_segment(head))))
@@ -3216,7 +3321,7 @@ impl Client {
         if !resp.status().is_success() {
             return Err(self.error_from(resp));
         }
-        read_json(resp)
+        self.answer_json(resp, true)
     }
 
     pub fn blame(&self, id: &ChangesetId, path: &str) -> Result<BlameResponse> {
@@ -3696,6 +3801,24 @@ fn unsent(e: CliError) -> CliError {
     e.with_delivery(Delivery::NotSent)
 }
 
+/// Whether `req` is sent again after its connection was lost, or its answer
+/// was cut off: a read, a query sent as a POST, or an upload that is
+/// content-addressed, so a repeat stores what the first one did. Not with
+/// a query: a squash claim (ADR 0129) is sent once.
+fn resendable(req: &reqwest::blocking::Request) -> bool {
+    let (method, path) = (req.method(), req.url().path());
+    let post = method == reqwest::Method::POST;
+    method == reqwest::Method::GET
+        || (post && path.ends_with("/v1/context"))
+        || (method == reqwest::Method::PUT && path.starts_with("/v1/blobs/"))
+        || (post && path.ends_with("/v1/blobs/upload"))
+        || (post
+            && req.url().query().is_none()
+            && ["/v1/blobs/missing", "/v1/changesets"]
+                .iter()
+                .any(|p| path.ends_with(p)))
+}
+
 /// Whether a request was lost with its connection: the server was there, so
 /// the next connection may well work. A refused connection or a timeout is
 /// reported at once: neither passes in a second.
@@ -3959,6 +4082,22 @@ pub(crate) fn jittered(wait: Duration) -> Duration {
     wait.saturating_add((wait / 2).mul_f64(r))
 }
 
+/// The way on after the connection to the server was lost before its
+/// answer came, or its answer was cut off: the address is right, and a write
+/// (not a `read`) may or may not have taken effect.
+fn lost_answer_hint(read: bool) -> String {
+    if read {
+        "the server was reached, so its address is right; the request that failed was a \
+         read, so the command can be run again"
+            .to_string()
+    } else {
+        "the server was reached, so its address is right, but the request may or may not \
+         have taken effect before its answer was lost: see what the command was changing \
+         (`leep status`, `leep log`, `leep refs`) before running it again"
+            .to_string()
+    }
+}
+
 /// What a timeout means and which limit passed: the connection's, after
 /// which nothing was sent, or the request's, after which a write (not a
 /// `read`, which changes nothing) may or may not have taken effect. Either
@@ -4064,16 +4203,19 @@ fn read_json<T: DeserializeOwned>(resp: Response) -> Result<T> {
 
 /// [`read_json`] with the limit `max`.
 fn read_json_within<T: DeserializeOwned>(resp: Response, max: u64) -> Result<T> {
-    decode_json(&read_bytes(resp, max).map_err(bad_answer)?, max)
+    decode_json(&read_bytes(resp, max).map_err(|(e, _)| bad_answer(e))?, max)
 }
 
 /// An answer's bytes, unpacked, up to one past `max`. An error means the
-/// answer broke off, or did not unpack, before its end.
-fn read_bytes(resp: Response, max: u64) -> std::io::Result<Vec<u8>> {
+/// answer broke off, or did not unpack, before its end, after the bytes
+/// it counts.
+fn read_bytes(resp: Response, max: u64) -> std::result::Result<Vec<u8>, (std::io::Error, usize)> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    resp.take(max + 1).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    match resp.take(max + 1).read_to_end(&mut bytes) {
+        Ok(_) => Ok(bytes),
+        Err(e) => Err((e, bytes.len())),
+    }
 }
 
 /// `bytes` decoded as JSON, refused past `max`.
@@ -4881,7 +5023,8 @@ mod tests {
         let e = c
             .json::<serde_json::Value>(c.http.get(c.url("/v1/refs/main")))
             .unwrap_err();
-        assert!(e.to_string().contains("bad response from server"), "{e}");
+        assert!(e.to_string().contains("was cut off after 11 bytes"), "{e}");
+        assert!(e.hint().unwrap().contains("was a read"), "{e:?}");
         assert_eq!(e.delivery(), Delivery::Unreadable);
         assert_eq!(
             seen.load(Ordering::SeqCst),
@@ -4916,7 +5059,142 @@ mod tests {
         let e = c
             .json::<serde_json::Value>(c.http.post(c.url("/v1/notes")).json(&serde_json::json!({})))
             .unwrap_err();
-        assert!(e.to_string().contains("bad response from server"), "{e}");
+        assert!(e.to_string().contains("was cut off after 11 bytes"), "{e}");
+        let hint = e.hint().unwrap();
+        assert!(hint.contains("may or may not have taken effect"), "{hint}");
+        assert!(e.answer_lost());
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    /// A cut answer to an upload that a lost connection sends again is
+    /// sent again too; with a query (a squash claim) it is not.
+    #[test]
+    fn a_cut_answer_is_sent_again_where_a_lost_connection_is() {
+        let (url, seen) = stub(&[CUT, WHOLE]);
+        let c = Client::new(&url);
+        let post = |path: &str| c.http.post(c.url(path)).json(&serde_json::json!({}));
+        let r: serde_json::Value = c.json(post("/v1/changesets")).unwrap();
+        assert_eq!(r["name"], "main");
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        let (url, seen) = stub(&[CUT, WHOLE]);
+        let c = Client::new(&url);
+        let claim = c
+            .http
+            .post(c.url("/v1/changesets?squash_of=x"))
+            .json(&serde_json::json!({}));
+        c.json::<serde_json::Value>(claim).unwrap_err();
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    /// A ref move whose answer broke off is not sent again, and says that
+    /// it may have moved the ref.
+    #[test]
+    fn a_cut_answer_to_a_ref_move_says_it_may_have_moved() {
+        let (url, seen) = stub(&[CUT, WHOLE]);
+        let c = Client::new(&url);
+        let req = CasRefRequest {
+            expected: None,
+            new: None,
+            operation: None,
+            message: None,
+        };
+        let e = c.cas_ref("topic", &req).unwrap_err();
+        assert!(e.to_string().contains("was cut off after 11 bytes"), "{e}");
+        let hint = e.hint().unwrap();
+        assert!(hint.contains("may or may not have taken effect"), "{hint}");
+        assert!(e.answer_lost());
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    /// A connection lost once the request went out is not a wrong address:
+    /// a write may have taken effect, a read can be sent again.
+    #[test]
+    fn a_connection_lost_after_sending_says_what_it_may_have_done() {
+        // The stub reads each request and closes without a byte.
+        let (url, seen) = stub(&[""]);
+        let c = Client::new(&url);
+        let e = c
+            .json::<serde_json::Value>(c.http.post(c.url("/v1/notes")).json(&serde_json::json!({})))
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("was lost before its answer came"), "{msg}");
+        assert!(!msg.contains("check the URL"), "{msg}");
+        let hint = e.hint().unwrap();
+        assert!(hint.contains("may or may not have taken effect"), "{hint}");
+        assert!(e.answer_lost());
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "a note is not sent again");
+        let (url, seen) = stub(&[""]);
+        let c = Client::new(&url);
+        let e = c
+            .json::<serde_json::Value>(c.http.get(c.url("/v1/refs/main")))
+            .unwrap_err();
+        assert!(e.hint().unwrap().contains("was a read"), "{e:?}");
+        assert_eq!(seen.load(Ordering::SeqCst), 1 + DROPPED_RESENDS as usize);
+    }
+
+    /// A loop of redirects at the same address has its own words, not
+    /// those of a lost connection.
+    #[test]
+    fn a_redirect_loop_is_not_told_as_a_lost_connection() {
+        let (url, _) = stub(&[
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: /v1/refs/main\r\n\
+                               content-length: 0\r\nconnection: close\r\n\r\n",
+        ]);
+        let c = Client::new(&url);
+        let e = c
+            .json::<serde_json::Value>(c.http.get(c.url("/v1/refs/main")))
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("redirects that did not end"), "{msg}");
+        assert!(!msg.contains("was lost"), "{msg}");
+    }
+
+    /// A server that answered and then refuses connections is not at a
+    /// wrong address; one that never answered keeps today's words.
+    #[test]
+    fn a_refusal_after_an_answer_says_the_address_is_right() {
+        let (url, _) = serve_bytes(
+            "200 OK",
+            "content-type: application/json\r\n".into(),
+            br#"{"name":"main","target":null}"#.to_vec(),
+        );
+        let c = Client::new(&url);
+        let get = || c.json::<serde_json::Value>(c.http.get(c.url("/v1/refs/main")));
+        get().unwrap();
+        // The one-answer server is gone once its thread ends.
+        let mut e = get().unwrap_err();
+        for _ in 0..50 {
+            if e.delivery() == Delivery::NotSent {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            e = get().unwrap_err();
+        }
+        let msg = e.to_string();
+        assert!(msg.contains("stopped answering"), "{msg}");
+        assert!(e.hint().unwrap().contains("not sent"), "{e:?}");
+        assert!(!e.hint().unwrap().contains("check the URL"), "{e:?}");
+        assert!(!e.answer_lost());
+        let fresh = Client::new(&url);
+        let e = fresh
+            .json::<serde_json::Value>(fresh.http.get(fresh.url("/v1/refs/main")))
+            .unwrap_err();
+        assert!(e.to_string().starts_with("cannot reach"), "{e}");
+        assert!(e.hint().unwrap().contains("check the URL"), "{e:?}");
+    }
+
+    /// `needed_features` sends `/v1/ready` again after a lost connection;
+    /// `server_features` sends it once.
+    #[test]
+    fn needed_features_are_asked_again_after_a_lost_connection() {
+        let ready = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: 47\r\nconnection: close\r\n\r\n\
+                     {\"status\":\"ready\",\"failed\":[],\"features\":[\"x\"]}";
+        let (url, seen) = stub(&["", ready]);
+        assert_eq!(Client::new(&url).needed_features().unwrap(), vec!["x"]);
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        let (url, seen) = stub(&["", ready]);
+        Client::new(&url).server_features().unwrap_err();
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 

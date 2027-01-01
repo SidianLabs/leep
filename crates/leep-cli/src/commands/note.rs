@@ -288,7 +288,8 @@ fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
         .client
         .add_note(&req)
         .map_err(unsupported)
-        .map_err(|e| missing_path_hint(e, a))?;
+        .map_err(|e| missing_path_hint(e, a))
+        .map_err(lost_note_hint)?;
     if r.json {
         return print_json(&n).map(|_| 0);
     }
@@ -306,6 +307,18 @@ fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
     }
     outln!("{line}");
     Ok(0)
+}
+
+/// A note whose answer was lost may have been written: writing it again
+/// makes a second one.
+fn lost_note_hint(e: CliError) -> CliError {
+    if !e.answer_lost() {
+        return e;
+    }
+    e.with_hint(
+        "the note may have been written before its answer was lost: `leep note list --mine` \
+         shows your notes. Writing it again makes a second one",
+    )
 }
 
 /// A path the server found nowhere: if it is in this working copy and
