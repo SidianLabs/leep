@@ -103,6 +103,10 @@ struct Local {
     check_grant: std::sync::Mutex<Vec<String>>,
     /// Every accepted check post, oldest first.
     check_posts: std::sync::Mutex<u32>,
+    /// Answer this many style requests as a server that cannot be reached.
+    style_outages: std::sync::Mutex<u32>,
+    /// Refuse every style request with this text.
+    refuse_style: std::sync::Mutex<Option<String>>,
 }
 
 impl Local {
@@ -132,6 +136,8 @@ impl Local {
             own: Default::default(),
             check_grant: Default::default(),
             check_posts: Default::default(),
+            style_outages: Default::default(),
+            refuse_style: Default::default(),
         }
     }
 
@@ -327,6 +333,20 @@ impl Leep for Local {
     }
 
     fn agree_git_style(&self, style: CommitStyle) -> Result<()> {
+        {
+            let mut n = self.style_outages.lock().unwrap();
+            if *n > 0 {
+                *n -= 1;
+                return Err(leep_cli::error::CliError::new(
+                    leep_cli::error::ErrorKind::Unreachable,
+                    "cannot reach the server: connection refused",
+                )
+                .into());
+            }
+        }
+        if let Some(m) = self.refuse_style.lock().unwrap().clone() {
+            anyhow::bail!(m);
+        }
         match self.on(self.repo.git_style())? {
             Some(have) if have != style => {
                 anyhow::bail!(mirror::style_mismatch(&have.encode(), &style.encode()))
@@ -3388,4 +3408,205 @@ fn a_check_refused_on_one_changeset_is_posted_on_the_others() {
     assert!(m.run_once());
     let posted: Vec<_> = leep.checks.lock().unwrap().keys().cloned().collect();
     assert_eq!(posted, [(r1, "github.lint".to_string())]);
+}
+
+/// A remote hook: an executable script in the bare repository.
+#[cfg(unix)]
+fn hook(f: &Fixture, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let p = f.remote.join("hooks").join(name);
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn failures(m: &mirror::Mirror, leep_ref: &str) -> u32 {
+    let s = m.status.lock().unwrap();
+    s.refs
+        .iter()
+        .find(|r| r.leep_ref == leep_ref)
+        .unwrap()
+        .failures
+}
+
+/// Lands on a ref the remote refuses count one failure per backoff step,
+/// not one each, so the wait does not grow while Leep keeps moving; a poke
+/// tries again at once once the refusal is gone.
+#[cfg(unix)]
+#[test]
+fn refusals_while_leep_moves_count_once_per_step_and_a_poke_tries_again() {
+    let f = fixture();
+    let flag = f.remote.join("refuse");
+    std::fs::write(&flag, "").unwrap();
+    hook(
+        &f,
+        "pre-receive",
+        &format!(
+            "[ -e '{}' ] && {{ echo refused by policy; exit 1; }}; exit 0",
+            flag.display()
+        ),
+    );
+    let leep = Local::new();
+    let mut tip = leep.native(vec![], "one", vec![leep.file("a", "0\n", FileKind::Regular)]);
+    leep.set_ref("main", tip);
+    let mut cfg = config(&f, false);
+    cfg.max_backoff = Duration::from_secs(600);
+    let mut m = mirror::Mirror::open(cfg, &leep).unwrap();
+    m.cycle();
+    m.cycle();
+    assert_eq!(failures(&m, "main"), 2);
+    assert!(state(&m, "main").1.contains("rejected"), "{:?}", state(&m, "main"));
+    for n in 1..6 {
+        tip = leep.native(
+            vec![tip],
+            &format!("land {n}"),
+            vec![leep.file("a", &format!("{n}\n"), FileKind::Regular)],
+        );
+        leep.set_ref("main", tip);
+        m.cycle();
+    }
+    // Each land was tried (a land may go at once), none counted.
+    assert_eq!(failures(&m, "main"), 2);
+    assert!(m.status.lock().unwrap().refs[0].pushes.rejected >= 7);
+
+    // The refusal is gone; the backoff step has minutes to run.
+    std::fs::remove_file(&flag).unwrap();
+    m.cycle();
+    assert_ne!(state(&m, "main").0, RefState::InSync);
+    m.poked();
+    m.cycle();
+    assert_eq!(state(&m, "main").0, RefState::InSync, "{:?}", state(&m, "main"));
+    assert_eq!(failures(&m, "main"), 0);
+    assert!(remote_head(&f, "refs/heads/main").is_some());
+}
+
+/// A lock file on the remote is no refusal: its own message, no failure
+/// counted, and a new try on the git-poll clock.
+#[cfg(unix)]
+#[test]
+fn a_ref_the_remote_cannot_lock_is_tried_again_on_the_git_poll_clock() {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(vec![], "one", vec![leep.file("a", "1\n", FileKind::Regular)]);
+    leep.set_ref("main", c1);
+    let mut cfg = config(&f, false);
+    cfg.git_poll = Duration::from_millis(300);
+    cfg.max_backoff = Duration::from_secs(600);
+    let mut m = mirror::Mirror::open(cfg, &leep).unwrap();
+    assert!(m.run_once());
+    let lock = f.remote.join("refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    let c2 = leep.native(vec![c1], "two", vec![leep.file("a", "2\n", FileKind::Regular)]);
+    leep.set_ref("main", c2);
+    for _ in 0..4 {
+        m.cycle();
+    }
+    let (st, detail) = state(&m, "main");
+    assert_eq!(st, RefState::Error);
+    assert!(detail.contains("could not update refs/heads/main"), "{detail}");
+    assert!(!detail.contains("rejected the push"), "{detail}");
+    assert_eq!(failures(&m, "main"), 0);
+
+    std::fs::remove_file(&lock).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    m.cycle();
+    assert_eq!(state(&m, "main").0, RefState::InSync, "{:?}", state(&m, "main"));
+    assert_eq!(
+        git(&f.remote, &["log", "-1", "--format=%s", "main"]),
+        "two"
+    );
+}
+
+/// The remote took the push and the answer was lost: the ref reads the
+/// pushed commit, so it is a push done, not a failure.
+#[cfg(unix)]
+#[test]
+fn a_push_the_remote_took_with_the_answer_lost_is_no_failure() {
+    let f = fixture();
+    // The receiving git dies after the ref moved, before it answers.
+    hook(&f, "post-receive", "kill -9 $PPID");
+    let leep = Local::new();
+    let c1 = leep.native(vec![], "one", vec![leep.file("a", "1\n", FileKind::Regular)]);
+    leep.set_ref("main", c1);
+    let mut m = mirror::Mirror::open(config(&f, false), &leep).unwrap();
+    m.cycle();
+    assert_eq!(state(&m, "main").0, RefState::InSync, "{:?}", state(&m, "main"));
+    let s = m.status.lock().unwrap();
+    assert_eq!(s.refs[0].failures, 0);
+    assert_eq!(s.refs[0].pushes.failed, 0);
+    assert_eq!(s.refs[0].pushes.ok, 1);
+    drop(s);
+    assert!(remote_head(&f, "refs/heads/main").is_some());
+}
+
+/// A push that failed with the remote ref elsewhere stays an error.
+#[cfg(unix)]
+#[test]
+fn a_failed_push_the_remote_does_not_have_stays_an_error() {
+    let f = fixture();
+    hook(&f, "pre-receive", "kill -9 $PPID");
+    let leep = Local::new();
+    let c1 = leep.native(vec![], "one", vec![leep.file("a", "1\n", FileKind::Regular)]);
+    leep.set_ref("main", c1);
+    let mut m = mirror::Mirror::open(config(&f, false), &leep).unwrap();
+    m.cycle();
+    assert_eq!(state(&m, "main").0, RefState::Error, "{:?}", state(&m, "main"));
+    let s = m.status.lock().unwrap();
+    assert_eq!(s.refs[0].failures, 1);
+    assert_eq!(s.refs[0].pushes.failed, 1);
+    drop(s);
+    assert!(remote_head(&f, "refs/heads/main").is_none());
+}
+
+/// At start-up a server that cannot be reached yet is waited for, with
+/// `waiting` in the status; a bound gives up with that said; a refusal
+/// ends it at once.
+#[test]
+fn start_up_waits_for_a_server_that_cannot_be_reached_and_not_for_a_refusal() {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(vec![], "one", vec![leep.file("a", "1\n", FileKind::Regular)]);
+    leep.set_ref("main", c1);
+
+    // Without a wait (what tests and `open` use) an outage ends it at once.
+    *leep.style_outages.lock().unwrap() = 1;
+    let e = mirror::Mirror::open(config(&f, false), &leep).err().unwrap();
+    assert!(format!("{e:#}").contains("connection refused"), "{e:#}");
+
+    // Two outages, then an answer: the mirror goes on.
+    *leep.style_outages.lock().unwrap() = 2;
+    {
+        let mut m = mirror::Mirror::prepare(config(&f, false), &leep).unwrap();
+        m.agree_git_style(None).unwrap();
+        assert!(m.status.lock().unwrap().waiting.is_none());
+        assert!(m.run_once());
+    }
+
+    // Still down at the bound: it says so, and the status said it waited.
+    *leep.style_outages.lock().unwrap() = 1000;
+    {
+        let mut m = mirror::Mirror::prepare(config(&f, false), &leep).unwrap();
+        let started = std::time::Instant::now();
+        let e = m.agree_git_style(Some(Duration::from_secs(2))).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let text = format!("{e:#}");
+        assert!(text.contains("did not answer within 2s"), "{text}");
+        let s = mirror::status::read_status(&f.work.join("status.json")).unwrap();
+        let waiting = s.waiting.clone().expect("waiting in status.json");
+        assert!(waiting.contains("connection refused"), "{waiting}");
+        let (healthy, problems) = mirror::status_healthy(&s, mirror::status::now());
+        assert!(!healthy);
+        assert!(
+            problems.iter().any(|p| p.contains("waiting for the server")),
+            "{problems:?}"
+        );
+    }
+
+    // A refusal (a bad token, a wrong setting) is not waited for.
+    *leep.style_outages.lock().unwrap() = 0;
+    *leep.refuse_style.lock().unwrap() = Some("401: unknown token".into());
+    let mut m = mirror::Mirror::prepare(config(&f, false), &leep).unwrap();
+    let started = std::time::Instant::now();
+    let e = m.agree_git_style(None).unwrap_err();
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(format!("{e:#}").contains("unknown token"), "{e:#}");
 }

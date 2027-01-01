@@ -25,7 +25,20 @@ pub fn redact(text: &str) -> String {
 pub enum PushOutcome {
     Ok,
     Rejected(String),
+    /// The remote took the push but could not update the ref: a lock file
+    /// or a file system problem there, not a refusal ([`not_updated`]).
+    NotUpdated(String),
     Failed(String),
+}
+
+/// Whether a rejection's reason is the remote failing to update the ref
+/// rather than refusing it: git's own words for a ref it could not lock or
+/// write. Matched narrowly, so a hook or a protected branch (`... hook
+/// declined`) and every other policy refusal stays a refusal.
+pub fn not_updated(reason: &str) -> bool {
+    let r = reason.trim();
+    let r = r.strip_prefix("[remote rejected]").unwrap_or(r).trim();
+    matches!(r, "(failed to update ref)" | "(failed to lock)") || r.starts_with("(cannot lock ref ")
 }
 
 /// The mirror's local bare repository and the remote it pushes to.
@@ -201,11 +214,17 @@ impl Remote {
         Ok(match line {
             Some(l) if l.starts_with('!') => {
                 let why = l.split('\t').nth(2).unwrap_or("rejected").to_string();
-                PushOutcome::Rejected(if err.is_empty() {
+                let lock = not_updated(&why);
+                let why = if err.is_empty() {
                     why
                 } else {
                     format!("{why}: {}", last_line(&err))
-                })
+                };
+                if lock {
+                    PushOutcome::NotUpdated(why)
+                } else {
+                    PushOutcome::Rejected(why)
+                }
             }
             Some(_) if ok => PushOutcome::Ok,
             _ if ok => PushOutcome::Ok,
@@ -321,6 +340,28 @@ mod tests {
 
     /// An annotated tag counts as the commit it names; a lightweight tag and
     /// a branch as listed; refs not asked for are left out.
+    #[test]
+    fn only_a_ref_the_remote_could_not_write_is_not_updated() {
+        for r in [
+            "[remote rejected] (failed to update ref)",
+            "[remote rejected] (failed to lock)",
+            "[remote rejected] (cannot lock ref 'refs/heads/main': Unable to create lock)",
+        ] {
+            assert!(not_updated(r), "{r}");
+        }
+        for r in [
+            "[remote rejected] (pre-receive hook declined)",
+            "[remote rejected] (protected branch hook declined)",
+            "[remote rejected] (hook declined)",
+            "[rejected] (non-fast-forward)",
+            "[rejected] (stale info)",
+            "[remote rejected] (failed to update ref because a hook said no)",
+            "rejected",
+        ] {
+            assert!(!not_updated(r), "{r}");
+        }
+    }
+
     #[test]
     fn ls_remote_peels_annotated_tags() {
         let (tag, commit, light, branch) = (
