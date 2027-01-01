@@ -1298,7 +1298,7 @@ leep-git mirror run \
 | `--git-poll` | `15s` | How often to `ls-remote` the remote. `POST /poke` polls at once. |
 | `--reconcile` | `60s` | Re-read every Leep ref even if the ref log is quiet. |
 | `--git-timeout` | `10m` | Kill a git command that runs longer. |
-| `--max-backoff` | `5m` | Longest wait between retries of a failing ref. |
+| `--max-backoff` | `5m` | Longest wait between retries of a failing ref, and between tries to reach the server at start. Refusals while Leep keeps moving count one failure per backoff step, so new lands do not lengthen the wait; each land is still tried at once. |
 | `--allow-rewind NAME` | – | Push Leep undos of this ref with a lease. Never `main` or a tag. |
 | `--diverged-prefix` | `leep-diverged/` | The branch prefix the mirror owns. |
 | `--on-divergence` | `report` | When both sides moved: `report` stops the ref for a merge in git; `merge` (needs `--import`) asks the server for a merge and lands it when it is clean and the land policy allows, and reports otherwise. |
@@ -1317,7 +1317,7 @@ leep-git mirror run \
 | `--github-api-url` | `https://api.github.com` | A GitHub Enterprise server's API root. |
 | `--provenance-trailers`, `--no-changeset-trailer` | off | Change commit messages, and so commit ids. Choose once, before the first push: the first start records them as the store's git commit style (ADR 0090), and a mirror started later with other flags refuses to start. |
 | `--listen ADDR` | off | Serve `GET /metrics`, `GET /status`, `GET /health` and `POST /poke`. |
-| `--once` | off | Run until nothing changes, then exit 0 if healthy and 1 if not (for cron or a check). |
+| `--once` | off | Run until nothing changes, then exit 0 if healthy and 1 if not (for cron or a check). Waits at most 60 seconds for a server it cannot reach at start, then exits 1 saying so. |
 
 **First start against an existing remote.** If the remote is the repository
 Leep was first imported from (`leep-git import`), the mirror's first run
@@ -1351,7 +1351,31 @@ refs to report `diverged`.
 **Webhooks.** To skip the `--git-poll` delay, point a push webhook from
 GitHub or GitLab at `POST http://<mirror>/poke`, through a proxy that only
 forwards that path. The poke carries no data and needs no secret: at worst
-a forged one makes the mirror poll sooner.
+a forged one makes the mirror poll sooner. A poke also tries a ref in
+`error` or backing off again at once, so after fixing a hook or branch
+protection, `curl -X POST http://<mirror>/poke` instead of waiting out
+`--max-backoff`; a refusal again counts no new failure.
+
+**A server that is away at start.** The mirror's first request to the
+server agrees the commit style. While the server cannot be reached or
+answers 502, 503 or 504 (starting, restarting, its database away), the
+mirror tries again with the loop's backoff, up to `--max-backoff`, and logs
+`cannot reach the server yet` once per try. Meanwhile `GET /health` answers
+`ok` (the process is alive), and `status.json`, `GET /status` and `mirror
+status` show `waiting` with the first failure's time and the last error;
+`mirror status` exits 1. Any other answer, such as a refused token, an
+unknown repository or a style that does not match, exits at once with its
+message.
+
+**What a push failure means.** A push the remote refuses (a hook, branch
+protection) is `the remote rejected the push` and is retried with backoff.
+A remote that could not write the ref (`failed to lock` or `cannot lock
+ref`: a left-behind `.lock` file, a full disk on the remote) is `the remote
+could not update`, counts no failure and is tried again every `--git-poll`;
+its log line is written once while it lasts. After a push that failed
+without an answer, the mirror reads the remote ref: if it holds exactly the
+pushed commit the push is counted done, logged as `the answer was lost; the
+remote has it`; otherwise it is an `error` as before.
 
 ### Mirror states
 
@@ -1373,7 +1397,7 @@ when there is no status file.
 | `refused` | Leep's land policy refused a push from git (unsigned, unreviewed, OWNERS), or refused a git-primary replay (a ref under `--protect-ref`). The detail quotes the server. | Approve the changesets with `leep review`, or revert the push in git. For a protected git-primary ref, protect the branch on the remote and drop `--protect-ref` for it. Checked again every minute. |
 | `deleted-in-leep` | The Leep ref of a `--ref` is gone. The remote branch is left alone. (A prefix ref's branch is deleted instead.) | Delete the remote branch by hand if that is intended. |
 | `deleted-on-remote` | The branch of a two-way prefix ref was deleted on the remote while its work is landed on no mirrored `--ref`. The Leep ref is kept and the branch is not pushed again until the ref moves. (Had the work been landed, the Leep ref would have been deleted too.) | Land the work, after which the mirror deletes the ref, or delete the ref in Leep. |
-| `error` | The last attempt failed: server, remote, credentials, or the remote rejecting pushes. Retried with backoff. | Read the detail and the log ([LeepMirrorLagging](RUNBOOKS.md#leepmirrorlagging)). |
+| `error` | The last attempt failed: server, remote, credentials, or the remote rejecting pushes. Retried with backoff; a remote that could not update the ref (a lock file) is tried again every `--git-poll`. `POST /poke` tries again at once. | Read the detail and the log ([LeepMirrorLagging](RUNBOOKS.md#leepmirrorlagging)). |
 
 ### Mirror metrics
 
