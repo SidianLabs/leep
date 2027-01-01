@@ -164,6 +164,13 @@ enum Place {
     Resumed(Mark),
 }
 
+/// Whether a `leep init --keep-files` run was cut off in `root`, as its
+/// marker in `.leep` says. The damaged-copy hint then names the run that
+/// finishes it first.
+pub fn cut_off_in(root: &Path) -> bool {
+    matches!(place(root), Ok(Place::Resumed(_)))
+}
+
 fn place(root: &Path) -> Result<Place> {
     let leep = root.join(DIR);
     let Ok(md) = fs::symlink_metadata(&leep) else {

@@ -811,6 +811,8 @@ impl Plan {
             .and_then(|entries| {
                 let n = next_number(&saved)?;
                 fs::rename(&tmp, saved.join(n.to_string()))?;
+                crate::changes::changed();
+                crate::changes::passed("saved");
                 sync_dir(&saved);
                 write_last(&saved, n);
                 Ok((n, entries))

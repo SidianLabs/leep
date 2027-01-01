@@ -225,6 +225,30 @@ fn taken_fields(t: Option<&Taken>, doc: &mut serde_json::Value) {
     map.insert("taken_ids".into(), serde_json::json!(t.ids));
 }
 
+/// The ref a finished restack copied from, when `branch` is what it made
+/// and this run asks for it again: the working copy was moved to it by
+/// that restack, `--as` names it, no `--after` is given, and its copies
+/// still sit right on the target's head (`base == head`). Anything less
+/// is not certain, and the usual checks go on.
+fn finished_here(
+    ctx: &Ctx,
+    args: &RestackArgs,
+    branch: &str,
+    base: ChangesetId,
+    head: ChangesetId,
+) -> Option<String> {
+    let r = ctx.wc.state.restacked_from.as_ref()?;
+    let asked = args.name.as_deref() == Some(branch) && args.after.is_none();
+    if !(asked && r.branch == branch && base == head) {
+        return None;
+    }
+    // The source got commits since (or its tip is not known): they are not
+    // in the copies, so the usual checks go on.
+    let tip = r.tip?;
+    let now = ctx.client.get_ref(&r.from).ok()?.target;
+    (now == Some(tip)).then(|| r.from.clone())
+}
+
 fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
     ctx.require_clean()?;
     let client = &ctx.client;
@@ -251,6 +275,22 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
             one_line(&target)
         ))
     })?;
+    // The same restack run again after the first finished (or was cut off
+    // just after it made the ref and moved here): said, when certain, in
+    // place of asking which commits the target holds.
+    if let Some(from) = finished_here(ctx, args, &branch, base, head) {
+        return Err(CliError::nothing_to_do(format!(
+            "{} is already the restack of {} onto {}: its copies sit right on {}'s head {}, \
+             and this working copy is on it, at {}; nothing changed",
+            one_line(&branch),
+            one_line(&from),
+            one_line(&target),
+            one_line(&target),
+            short(head),
+            short(tip)
+        ))
+        .with_hint(format!("`leep log {}` lists the copies", one_line(&branch))));
+    }
     if base == tip {
         return Err(CliError::nothing_to_do(format!(
             "{} already holds all of {}; nothing to restack",

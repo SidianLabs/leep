@@ -633,7 +633,10 @@ checkout, so, without `--server`
     carried over. While this runs, `.leep/keep-files.json` names the folder
     and the step: a run cut off part-way, or ended by a kill, is finished
     by the next `leep init --keep-files`, which never deletes a config.json
-    or state.json it finds but moves them in with the old records. A marker
+    or state.json it finds but moves them in with the old records. Until
+    then, the damaged-copy message of every other command starts by saying
+    that a `leep init --keep-files` here was cut off and that running it
+    again finishes it (or says why it cannot), before the manual steps. A marker
     is followed only to a real `replaced-N` folder in `.leep`, or, while
     the old records are still moving, to one not made yet; one naming
     anything else (a link, say) is not followed, and one left in a copy
@@ -762,7 +765,10 @@ a note says so.
 
 `leep switch -c NAME` creates the branch at the working copy's base and
 moves no file, so uncommitted changes come along, as in git; stderr says how
-many. The same holds for `leep switch -c NAME REV` when `REV` is the base.
+many. When NAME exists it refuses, says where NAME is and that `leep switch
+NAME` goes there, and says so when NAME is already at the commit this run
+would have made it at, as a run cut off after making the branch leaves it;
+`leep branch NAME` says the same, without the switch. The same holds for `leep switch -c NAME REV` when `REV` is the base.
 Without `REV`, from a working copy on a ref other than `main`, the new
 branch starts on that ref's work, so stderr says it is stacked there:
 `note: NAME starts at this working copy's base, on REF, so it is stacked on
@@ -2315,8 +2321,14 @@ hold B's commits and none of A's, so a commit of B that undoes part of A
 keeps doing so.
 
 Before anything is written it checks the working copy (no uncommitted
-changes, no merge or pick in progress, B's tip is the ref's head) and finds
-H, the last commit of A that REV holds:
+changes, no merge or pick in progress, B's tip is the ref's head). The same
+restack run again once it has finished (or was cut off just after it made
+NAME and moved the copy there) says so and where the copies are, with exit
+6 and nothing changed: that is when the copy is on NAME as the restack left
+it, `--as NAME` is given, there is no `--after`, NAME's copies still sit
+right on REV's head, and B's head is still the tip the restack copied (a
+commit on B since is not in the copies). Otherwise it finds H, the last commit of A that REV
+holds:
 
 - `--after ID` names it. ID must be one of B's commits since its merge base
   with REV. When the server's squash rows or an equal tree (below) show
@@ -3890,8 +3902,25 @@ brought nothing starts no further batches; the rest go one by one, on the
 clock. A try that failed after some of its blob came, and any other 5xx,
 is the blob's own: it is tried four times and the error names the blob.
 
-A full disk names the file and whether it was the cache or the working
-copy. When both are on one disk a checkout needs room for each file twice;
+A write that fails, on a full disk or past a file size limit (`ulimit -f`)
+or for any other reason, names the file and whether it was in the cache or
+the working copy. The commands whose writes have all been checked
+(`commit`, `amend`, `switch`, `checkout`, `sync`, `merge`, `rebase`,
+`restack`, `cherry-pick`, `revert`, `stash`, `reset` and `land`) then say
+whether they had changed anything before it: `nothing was changed` when
+they had not made or removed a file or folder of the working copy, saved a
+record of their own, kept a copy in `.leep/saved`, or sent a request that
+may change something on the server; `leep had already changed something before
+that; `leep status` shows where this working copy stands` when one of those
+is certain. A request with no good answer (one lost, say) may or may not
+have been carried out, so after one they say neither, unless something
+else was certainly changed. Requests that only read and uploads of blobs
+do not count: a blob is stored under its hash alone and nobody sees it
+until a changeset names it. Creating a changeset, merging, rebasing and
+landed copies count, since the server also records who made them and what
+a squash holds. Every other command says neither. A
+file past a size limit says which limits it can be. When both are on one
+disk a checkout needs room for each file twice;
 `leep cache prune --all` or `LEEP_CACHE_DIR` on another disk makes room,
 and running the same command again keeps what it downloaded unless the
 cache was emptied. A command that only shows file contents (`leep diff`,

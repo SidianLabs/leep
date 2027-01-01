@@ -270,6 +270,27 @@ pub fn main(checkout: Option<&str>) -> ExitCode {
     };
     let json = cli.json;
     term::init(cli.color);
+    // Checked: every write these make goes through the points `changes`
+    // hears of, so an error of theirs from a failed write may say whether
+    // anything was changed. Every other command says neither.
+    if matches!(
+        cli.command,
+        Command::Commit(_)
+            | Command::Amend(_)
+            | Command::Switch(_)
+            | Command::Checkout(_)
+            | Command::Sync(_)
+            | Command::Merge(_)
+            | Command::Rebase(_)
+            | Command::CherryPick(_)
+            | Command::Revert(_)
+            | Command::Stash(_)
+            | Command::Reset(_)
+            | Command::Land(_)
+            | Command::Restack(_)
+    ) {
+        crate::changes::claims();
+    }
     let result = run(cli);
     // After the output and its pager, once.
     if let Some(note) = term::escaped_note().filter(|_| !json) {
@@ -279,7 +300,9 @@ pub fn main(checkout: Option<&str>) -> ExitCode {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
             // A command that kept a copy and then failed names the copy.
-            let e = e.with_saved(crate::saved::kept_this_run());
+            let e = e
+                .with_saved(crate::saved::kept_this_run())
+                .with_what_changed();
             e.report(json);
             ExitCode::from(e.exit_code() as u8)
         }

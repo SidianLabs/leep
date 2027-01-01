@@ -141,6 +141,10 @@ pub struct CliError {
     /// An io error that said the disk (or the quota) is full, which
     /// [`CliError::writing`] names a file and a place for.
     disk_full: bool,
+    /// An io error that said the file grew past a size limit (EFBIG).
+    too_large: bool,
+    /// Set by [`CliError::writing`]: the error is a failed write, named.
+    write_failed: bool,
     /// Set by [`CliError::writing`] for a write to the cache.
     cache_write: bool,
     /// Paths whose uncommitted content a command threw away before it
@@ -182,6 +186,12 @@ pub fn disk_full(e: &std::io::Error) -> bool {
 /// The way out of a full disk, whatever was being written.
 const DISK_FULL_HINT: &str = "the disk is full. Free some space (`leep cache prune --all` \
      empties leep's cache, which may be on the same disk), then run the same command again";
+
+/// The way out of a write past a file size limit: the shell's (`ulimit
+/// -f`) or the file system's largest file.
+const TOO_LARGE_HINT: &str = "the file grew past a size limit: the shell's (`ulimit -f` shows \
+     it) or the largest file this file system takes. Raise the limit or free the room, then \
+     run the same command again";
 
 /// The way out of a full disk while files went to the cache or the
 /// working copy, which a command that downloads files writes both.
@@ -278,6 +288,8 @@ impl CliError {
             guidance: None,
             left_partly: false,
             disk_full: false,
+            too_large: false,
+            write_failed: false,
             cache_write: false,
             discarded: None,
             delivery: Delivery::Unknown,
@@ -414,14 +426,18 @@ impl CliError {
         Self::new(ErrorKind::NothingToDo, msg)
     }
 
-    /// Name the file a failed write was writing and where it was: a full
-    /// disk otherwise says nothing of either. Other errors keep their words;
-    /// one in the cache is marked ([`CliError::is_cache_write`]).
+    /// Name the file a failed write was writing and where it was: an io
+    /// error alone ("File too large", "no space left") says nothing of
+    /// either. The first naming stands. A full disk, or a file past a size
+    /// limit, also gets the way out; one in the cache is marked
+    /// ([`CliError::is_cache_write`]). [`CliError::with_what_changed`] adds,
+    /// at the end, whether the command had changed anything.
     pub fn writing(mut self, path: &std::path::Path, to: WriteTo) -> Self {
-        self.cache_write = to == WriteTo::Cache;
-        if !self.disk_full {
+        if self.write_failed {
             return self;
         }
+        self.cache_write = to == WriteTo::Cache;
+        self.write_failed = true;
         let place = match to {
             WriteTo::Cache => " in the cache",
             WriteTo::WorkingCopy => " in the working copy",
@@ -429,8 +445,31 @@ impl CliError {
         };
         let out = self.map_message(|m| format!("{m}, writing {}{place}", path.display()));
         match to {
+            _ if out.too_large => out.with_hint(TOO_LARGE_HINT),
+            _ if !out.disk_full => out,
             WriteTo::Cache | WriteTo::WorkingCopy => out.with_hint(FILES_FULL_HINT),
             WriteTo::Own => out,
+        }
+    }
+
+    /// For a failed write ([`CliError::writing`]) whose message does not
+    /// say it already: whether the command had changed anything lasting
+    /// before it ([`crate::changes`]), where that is known.
+    pub fn with_what_changed(self) -> Self {
+        let said = [
+            "nothing was ",
+            "nothing of it was",
+            "nothing changed",
+            "changed none",
+        ]
+        .iter()
+        .any(|w| self.message.contains(w));
+        if !self.write_failed || said {
+            return self;
+        }
+        match crate::changes::words() {
+            Some(w) => self.map_message(|m| format!("{m}; {w}")),
+            None => self,
         }
     }
 
@@ -743,7 +782,9 @@ impl std::error::Error for CliError {}
 impl From<std::io::Error> for CliError {
     fn from(e: std::io::Error) -> Self {
         let full = disk_full(&e);
+        let too_large = e.kind() == std::io::ErrorKind::FileTooLarge;
         let mut out = CliError::user(format!("io error: {e}"));
+        out.too_large = too_large;
         if full {
             out.disk_full = true;
             out = out.with_hint(DISK_FULL_HINT);
@@ -925,11 +966,21 @@ mod tests {
         }
         let e = full().writing(path, WriteTo::Own);
         assert!(e.message().ends_with(", writing /c/ab/cdef"), "{e}");
-        // Any other error passes as it was.
+        // Any other error names the file too, without the disk's hint;
+        // named once.
         let e = CliError::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-            .writing(path, WriteTo::Cache);
-        assert!(!e.message().contains("/c/ab"), "{e}");
+            .writing(path, WriteTo::Cache)
+            .writing(std::path::Path::new("/other"), WriteTo::Own);
+        assert!(
+            e.message().ends_with(", writing /c/ab/cdef in the cache"),
+            "{e}"
+        );
         assert!(e.hint().is_none());
+        // A file past a size limit says which limit.
+        let e = CliError::from(std::io::Error::from(std::io::ErrorKind::FileTooLarge))
+            .writing(path, WriteTo::WorkingCopy);
+        assert!(e.message().ends_with("in the working copy"), "{e}");
+        assert!(e.hint().unwrap().contains("ulimit -f"), "{e:?}");
     }
 
     #[test]

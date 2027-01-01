@@ -1288,7 +1288,10 @@ fn save_aside_in(
             to.with_file_name(alt)
         };
         match stage(&at, data, kind) {
-            Ok(()) => return Ok(at),
+            Ok(()) => {
+                crate::changes::changed();
+                return Ok(at);
+            }
             Err(_) if fs::symlink_metadata(&at).is_ok() => continue,
             Err(e) => return Err(e),
         }
