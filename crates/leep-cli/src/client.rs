@@ -268,6 +268,16 @@ pub enum EventsRead {
 /// `LEEP_INDEX_WAIT` (seconds) says otherwise.
 const INDEX_WAIT: Duration = Duration::from_secs(60);
 
+/// What is left of one index-backed read's wait for a lagging index
+/// (`LEEP_INDEX_WAIT`, or [`Client::with_index_retries`]): shared by every
+/// try of the read, so that one sent again after a cut answer does not
+/// start the wait afresh.
+struct IndexWait {
+    started: std::time::Instant,
+    limit: Duration,
+    retries: u32,
+}
+
 fn index_wait() -> Duration {
     std::env::var("LEEP_INDEX_WAIT")
         .ok()
@@ -1048,29 +1058,43 @@ impl Client {
     /// the server answers that its index is behind, for at most
     /// `LEEP_INDEX_WAIT` in all.
     fn indexed<T: DeserializeOwned>(&self, make: impl Fn() -> RequestBuilder) -> Result<T> {
-        self.whole_json(true, || self.indexed_send(&make))
+        let mut index = self.new_index_wait();
+        self.whole_json(true, || self.indexed_send(&make, &mut index))
     }
 
-    /// [`Client::indexed`], answering the response itself, for callers
-    /// that also read its headers.
-    fn indexed_send(&self, make: impl Fn() -> RequestBuilder) -> Result<Response> {
+    /// The wait for a lagging index that one index-backed read starts with.
+    fn new_index_wait(&self) -> IndexWait {
+        let (limit, retries) = self.index_retry.unwrap_or((index_wait(), u32::MAX));
+        IndexWait {
+            started: std::time::Instant::now(),
+            limit,
+            retries,
+        }
+    }
+
+    /// One try of [`Client::indexed`], answering the response itself, for
+    /// callers that also read its headers. It waits for the index out of
+    /// `index`, which every try of the read shares.
+    fn indexed_send(
+        &self,
+        make: impl Fn() -> RequestBuilder,
+        index: &mut IndexWait,
+    ) -> Result<Response> {
         let value = if self.stale_ok {
             INDEXING_STALE_OK
         } else {
             INDEXING_RETRY
         };
-        let started = std::time::Instant::now();
-        let (limit, mut retries) = self.index_retry.unwrap_or((index_wait(), u32::MAX));
         loop {
             match self.send(make().header(INDEXING_HEADER, value)) {
                 Err(e) if e.kind() == ErrorKind::Indexing => {
                     let wait = Duration::from_millis(e.retry_after_ms().unwrap_or(1000))
                         .clamp(Duration::from_millis(100), MAX_RETRY_WAIT)
-                        .min(limit.saturating_sub(started.elapsed()));
-                    if retries == 0 || wait.is_zero() {
+                        .min(index.limit.saturating_sub(index.started.elapsed()));
+                    if index.retries == 0 || wait.is_zero() {
                         return Err(e);
                     }
-                    retries -= 1;
+                    index.retries -= 1;
                     eprintln!(
                         "{}, retrying in {}s",
                         e.message(),
@@ -1533,9 +1557,9 @@ impl Client {
     /// The JSON answer to the request `send` sends. A read (`read`) whose
     /// answer broke off before its end is sent again, as one whose
     /// connection was lost is: [`DROPPED_RESENDS`] times, after
-    /// [`DROPPED_PAUSE`] doubling, and not past [`Client::until`]. An
-    /// answer that came whole and does not decode is not asked for again:
-    /// the same bytes would come.
+    /// [`DROPPED_PAUSE`] doubling; no new try starts after
+    /// [`Client::until`]. An answer that came whole and does not decode is
+    /// not asked for again: the same bytes would come.
     fn whole_json<T: DeserializeOwned>(
         &self,
         read: bool,
@@ -2894,12 +2918,14 @@ impl Client {
         }
         let params = q.params_for(summary);
         let mut id = None;
+        let mut index = self.new_index_wait();
         let log = self.whole_json(true, || {
-            let resp = self.indexed_send(|| {
+            let make = || {
                 self.http
                     .get(self.url(&format!("/v1/log/{}", enc_segment(head))))
                     .query(&params)
-            })?;
+            };
+            let resp = self.indexed_send(make, &mut index)?;
             id = resolved_of(&resp);
             Ok(resp)
         })?;
@@ -5062,6 +5088,34 @@ mod tests {
             .log(&id, &LogQuery::default())
             .unwrap();
         assert!(heads.lock().unwrap()[0].contains("leep-indexing: stale-ok"));
+    }
+
+    /// A read sent again after a cut answer goes on with the wait for the
+    /// index it began: its count of retries and its time limit are the
+    /// read's, not each try's.
+    #[test]
+    fn a_cut_answer_does_not_start_the_index_wait_again() {
+        let id = ChangesetId(Hash::of_blob(b"x"));
+        let ok = reply("200 OK", "", r#"{"entries":[]}"#);
+        let answers = || vec![indexing_503(), CUT.to_string(), indexing_503(), ok.clone()];
+        // One retry for the whole read, through `indexed` and the log read.
+        let (url, heads) = recording_stub(answers());
+        let c = Client::new(&url).with_index_retries(Duration::from_secs(5), 1);
+        let e = c.blame(&id, "f").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Indexing, "{e}");
+        assert_eq!(heads.lock().unwrap().len(), 3);
+        let (url, heads) = recording_stub(answers());
+        let c = Client::new(&url).with_index_retries(Duration::from_secs(5), 1);
+        let e = c.log(&id, &LogQuery::default()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Indexing, "{e}");
+        assert_eq!(heads.lock().unwrap().len(), 3);
+        // A time limit the first wait and the pause after the cut (at
+        // least 200 ms) use up.
+        let (url, heads) = recording_stub(answers());
+        let c = Client::new(&url).with_index_retries(Duration::from_millis(250), u32::MAX);
+        let e = c.log(&id, &LogQuery::default()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Indexing, "{e}");
+        assert_eq!(heads.lock().unwrap().len(), 3);
     }
 
     #[test]
