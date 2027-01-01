@@ -134,10 +134,12 @@ level said), the landed changeset or the crowded path, for 30 minutes. A
 notice already said is not said again; another session is said again
 only when it comes back at a higher level. The ones past the cap of 3
 come on a later answer. Only the 64 best-ranked overlaps are considered,
-and a said entry is never dropped before it expires, so a session with
+and a said entry is never dropped before it expires (or its session ends
+here and stays away, below), so a session with
 more overlaps than that hears the first 64 once, never in a loop.
 Sessions told nothing keep no entry, and the memory is purged of expired
-entries every 5 minutes. At 100,000 sessions it is purged at most once a
+entries every 5 minutes, when notices are asked for: on a server nobody
+asks, expired entries stay until the next answer. At 100,000 sessions it is purged at most once a
 minute, and while it stays full nothing new is said. With several servers a notice can be said once
 per server.
 
@@ -651,24 +653,31 @@ No stored format or `/v1` answer changes.
 ### An ended session's notices are forgotten (2027-01-01)
 
 "Each server keeps, per session, the notices it has said ... for 30
-minutes" (decision 2) now ends sooner for a session that ends: when this
-server ends a session, by a land or an abandon, it forgets what it said to
-that session and the `landed` walk it kept for it, and
-`leep_notices_remembered_bytes` goes down by as much. An ended session
-asks nothing more. Kept until they expired, ended sessions' entries made
-the memory follow the rate of sessions, and the sessions left open made
-each new one hear of more. A
-session expired by the sweep was silent for 24 hours, far longer than an
-entry lives, so what it was said has expired already; another server
-forgets its entries when they expire, as before.
+minutes" (decision 2) ends sooner for a session that ends here and does
+not come back. When this server ends a session, by a land or an abandon,
+it marks what it remembers of the session as ended, with the time. The
+first purge 5 minutes or more after the end (`ENDED_KEPT_SECS`) forgets
+what the session was said and the `landed` walk kept for it, and
+`leep_notices_remembered_bytes`, set at that purge, goes down by as much.
+If the session is said something or asks again before that, the mark goes
+and nothing is forgotten: a land on the default ref ends a session that
+the agent's next commit revives under the same id, and that agent must
+not hear again what it heard before its land.
 
-- A request of the session still running when it ends may remember what
-  it says after the end; that expires after 30 minutes like any entry.
-- A session revived under the same id after its end may be told again
-  what it was told before.
-- The `landed` walks, which had been kept until the ref or the session's
-  head moved, or the 10,000-walk cache was full, are now also dropped at
-  the purge once they were not asked for in 30 minutes.
-- The gauge is set at each purge and at each end, from counts kept as the
-  memory changes.
+- Ended sessions' entries had stayed for their 30 minutes, so the memory
+  followed the rate at which sessions came and went.
+- A session the sweep expires was silent for 24 hours, far longer than an
+  entry lives; it is not marked. Another server forgets its entries when
+  they expire, as before.
+- A request of the session still running at its end may say something
+  after it; the mark then goes, and what it said expires after 30 minutes
+  like any entry.
+- A `landed` walk, kept until the ref or the session's head moved, or the
+  10,000-walk cache was full, now also goes at the purge once it was not
+  asked for in 30 minutes.
+- The purge runs only when notices are asked for (at most every 5
+  minutes), so on a server nobody asks, what expired or ended stays until
+  the next answer: the 30 minutes and the 5 are the least an entry is
+  kept, not the most.
+
 No setting, stored format or `/v1` answer changes.
