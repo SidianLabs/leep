@@ -10,5 +10,8 @@
   and no limit is counted. `leep note add` says the note was already
   written. After a note that may have been written, its hint now says
   that the same command again within 10 minutes is answered with that
-  note, not that it makes a second one. Two such writes at the very same
-  moment can still make two notes (ADR 0098, section 13).
+  note, not that it makes a second one; with `--supersedes` it says that
+  the same command again is refused if the first was written, as the old
+  note is then closed, so that refusal means it most likely worked. Two
+  such writes at the very same moment can still make two notes (ADR 0098,
+  section 13).
