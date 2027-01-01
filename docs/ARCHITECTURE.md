@@ -2734,7 +2734,8 @@ a second kind of mutable state beside refs, behind its own trait,
   `(repo_id, path)`, claims and exact rows first). Each other session is
   one notice at its highest level (a possible duplicate that also claims or
   edits one of my files is two: the duplicate and that), said once per
-  session for 30 minutes (per server) unless it comes back higher; a
+  session for 30 minutes (per server, forgotten when the server ends the
+  session) unless it comes back higher; a
   crowded path of theirs is one count. `Leep-Notices` picks the lowest level
   (default `same_file`) or `off`; `Leep-Notice-Stops: all` (sent by
   `leep-mcp`) adds every notice that stops a land of the request's own

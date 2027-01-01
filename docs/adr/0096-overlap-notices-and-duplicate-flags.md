@@ -647,3 +647,28 @@ client that writes it back lands the file unchanged; the notes on a cut
 file, a link and a binary file come in items after it, and `_meta`
 repeats them for programs. The structured `notices` list is unchanged.
 No stored format or `/v1` answer changes.
+
+### An ended session's notices are forgotten (2027-01-01)
+
+"Each server keeps, per session, the notices it has said ... for 30
+minutes" (decision 2) now ends sooner for a session that ends: when this
+server ends a session, by a land or an abandon, it forgets what it said to
+that session and the `landed` walk it kept for it, and
+`leep_notices_remembered_bytes` goes down by as much. An ended session
+asks nothing more. Kept until they expired, ended sessions' entries made
+the memory follow the rate of sessions, and the sessions left open made
+each new one hear of more. A
+session expired by the sweep was silent for 24 hours, far longer than an
+entry lives, so what it was said has expired already; another server
+forgets its entries when they expire, as before.
+
+- A request of the session still running when it ends may remember what
+  it says after the end; that expires after 30 minutes like any entry.
+- A session revived under the same id after its end may be told again
+  what it was told before.
+- The `landed` walks, which had been kept until the ref or the session's
+  head moved, or the 10,000-walk cache was full, are now also dropped at
+  the purge once they were not asked for in 30 minutes.
+- The gauge is set at each purge and at each end, from counts kept as the
+  memory changes.
+No setting, stored format or `/v1` answer changes.

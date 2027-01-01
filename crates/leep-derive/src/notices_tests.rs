@@ -1565,3 +1565,33 @@ async fn anonymous_sessions_are_never_marked_stacked() {
     assert_eq!(levels(&upper), ["same_file"]);
     assert!(upper.iter().all(|n| n.stacked.is_none()), "{upper:?}");
 }
+
+/// A session ended by a land, or abandoned, leaves nothing it was said in
+/// the server's memory of notices.
+#[tokio::test]
+async fn ended_sessions_are_forgotten() {
+    let r = repo();
+    let (seed, _) = commit(&r, "root", "r-0", &[], &["README"]).await;
+    let LandResponse::Landed { landed: base, .. } =
+        r.land_as(seed, "main", Some("root")).await.unwrap()
+    else {
+        panic!()
+    };
+    commit(&r, "ada", "a-1", &[base], &["x/a"]).await;
+    let (theirs, n) = commit(&r, "bo", "b-1", &[base], &["x/a"]).await;
+    assert_eq!(levels(&n), ["same_file"]);
+    let a = r.notices_for("ada", "a-1", &NoticeAsk::default()).await;
+    assert_eq!(levels(&a), ["same_file"]);
+    let (ada, bo) = (mine_id(&r, "ada").await, mine_id(&r, "bo").await);
+    assert!(r.notices.holds(ada) && r.notices.holds(bo));
+    let before = r.notices.remembered_for_test();
+    let LandResponse::Landed { landed, .. } = r.land_as(theirs, "main", Some("bo")).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(r.note_landed(theirs, landed, Some("bo")).await.unwrap());
+    assert!(!r.notices.holds(bo));
+    assert!(r.notices.remembered_for_test() < before);
+    r.abandon_session(ada, "ada").await.unwrap();
+    assert!(!r.notices.holds(ada));
+}

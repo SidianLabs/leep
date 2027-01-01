@@ -890,6 +890,10 @@ impl Repo {
         landed_as: Option<leep_core::ChangesetId>,
     ) {
         self.events.paths_seen.lock().unwrap().remove(&s.id);
+        // Every end this server makes passes here (a land, an abandon). A
+        // session expired by the sweep was silent for far longer than the
+        // notices are remembered, so what it was said has expired already.
+        self.notices.forget(s.id);
         let facts = EventFacts {
             state: Some(state.as_str().to_string()),
             landed_as,
