@@ -1,6 +1,7 @@
 //! A ref write whose answer is lost is never sent again: the ref is read
-//! once, and the command goes on only when the ref is certainly where the
-//! write asked; otherwise it says the write may or may not have been done.
+//! once. A create goes on only when the ref stands at the id asked for and
+//! was seen absent just before the write; a delete goes on when the ref is
+//! gone, and says only that. Otherwise the command says what is known.
 
 mod common;
 
@@ -92,8 +93,17 @@ fn a_branch_deleted_though_its_answer_was_lost_is_done() {
     let wc = Wc::new();
     wc.ok(&["branch", "delme"]);
     wc.lose_next_answer();
-    let err = wc.ok(&["branch", "-D", "delme"]);
-    assert!(err.contains("it is gone, as asked"), "{err}");
+    let out = wc.run(&["branch", "-D", "delme"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("branch delme is gone now, so this goes on"),
+        "{err}"
+    );
+    assert!(
+        text(&out.stdout).contains("Branch delme is gone (was "),
+        "{err}"
+    );
     assert_eq!(wc.ref_at("delme"), None);
 }
 
@@ -118,7 +128,8 @@ fn a_lost_answer_the_ref_cannot_be_checked_after_says_so() {
     {
         let mut d = wc.mock.data.lock().unwrap();
         d.lose_cas_answers = 1;
-        d.busy_on.push(("/v1/refs/topic".into(), 1, 3600));
+        // The look before the write and the one after it.
+        d.busy_on.push(("/v1/refs/topic".into(), 2, 3600));
     }
     let out = wc.run(&["switch", "-c", "topic"]);
     let err = text(&out.stderr);
@@ -128,7 +139,7 @@ fn a_lost_answer_the_ref_cannot_be_checked_after_says_so() {
         "{err}"
     );
     assert!(
-        err.contains("`leep refs` shows whether topic is there"),
+        err.contains("the answer was lost; `leep refs` shows whether topic is there"),
         "{err}"
     );
     assert!(!err.contains(NOTE), "{err}");
@@ -163,4 +174,124 @@ fn a_ref_found_elsewhere_after_a_lost_answer_is_not_taken() {
     assert!(!out.status.success(), "{err}");
     assert!(!err.contains(NOTE), "{err}");
     assert_eq!(wc.ref_at("topic"), Some(other));
+}
+
+/// A branch someone made earlier at the very id this would make it at:
+/// seen before the write, refused with nothing sent.
+#[test]
+fn a_branch_made_earlier_at_the_same_id_is_refused_before_the_write() {
+    let wc = Wc::new();
+    wc.mock
+        .data
+        .lock()
+        .unwrap()
+        .refs
+        .insert("topic".into(), wc.base);
+    for args in [&["branch", "topic"][..], &["switch", "-c", "topic"]] {
+        let out = wc.run(args);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(
+            err.contains("where this would have made it"),
+            "{args:?}: {err}"
+        );
+        assert!(!err.contains("-D"), "{args:?}: {err}");
+    }
+    assert_eq!(wc.posts_to("topic"), 0, "a write was sent");
+}
+
+/// The same, with the look before the write failing and the refusal lost:
+/// the ref stands where this would have made it, but leep cannot tell who
+/// made it, so it gives the answer a run again gives, says the answer was
+/// lost, names no command that deletes it, and stays where it was.
+#[test]
+fn a_branch_made_earlier_whose_refusal_was_lost_is_not_taken() {
+    for (args, switching) in [
+        (&["branch", "topic"][..], false),
+        (&["switch", "-c", "topic"], true),
+    ] {
+        let wc = Wc::new();
+        {
+            let mut d = wc.mock.data.lock().unwrap();
+            d.refs.insert("topic".into(), wc.base);
+            d.lose_cas_refusals = 1;
+            d.busy_on.push(("/v1/refs/topic".into(), 1, 3600));
+        }
+        let out = wc.run(args);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(
+            err.contains("where this would have made it"),
+            "{args:?}: {err}"
+        );
+        assert!(
+            err.contains("the answer to this run's write was lost"),
+            "{args:?}: {err}"
+        );
+        assert_eq!(
+            err.contains("`leep switch topic` goes there"),
+            switching,
+            "{err}"
+        );
+        assert!(!err.contains("Created branch"), "{args:?}: {err}");
+        assert!(!err.contains("-D"), "{args:?}: {err}");
+        assert!(!err.contains(NOTE), "{args:?}: {err}");
+        assert_eq!(wc.posts_to("topic"), 1, "{args:?}");
+        let out = wc.run(&["--json", "status"]);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["target_ref"], "main", "{args:?}: {v}");
+    }
+}
+
+/// A refusal given before any work (a 429 of leep-server's own) is not a
+/// lost answer: it is said as it is, and nothing was made.
+#[test]
+fn a_refusal_before_any_work_is_said_as_it_is() {
+    let wc = Wc::new();
+    wc.mock.data.lock().unwrap().busy_cas = 1;
+    let out = wc.run(&["branch", "topic"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(!err.contains("may or may not"), "{err}");
+    assert!(!err.contains("was lost"), "{err}");
+    assert_eq!(wc.ref_at("topic"), None);
+}
+
+/// A 500 of leep-server's own: not lost, so it says the server reported an
+/// error and that the write may or may not have been done.
+#[test]
+fn a_server_error_says_the_server_reported_it() {
+    let wc = Wc::new();
+    {
+        let mut d = wc.mock.data.lock().unwrap();
+        d.fail_cas_leep = 1;
+        // The look after the write cannot tell either.
+        d.busy_on.push(("/v1/refs/topic".into(), 2, 3600));
+    }
+    let out = wc.run(&["branch", "topic"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("making branch topic may or may not have been done"),
+        "{err}"
+    );
+    assert!(err.contains("the server reported an error"), "{err}");
+    assert!(!err.contains("was lost"), "{err}");
+}
+
+/// A tag deleted though the answer was lost is named as a tag.
+#[test]
+fn a_tag_deleted_though_its_answer_was_lost_is_named_as_a_tag() {
+    let wc = Wc::new();
+    wc.ok(&["tag", "v1"]);
+    wc.lose_next_answer();
+    let out = wc.run(&["tag", "-d", "v1"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("the answer to deleting tag v1 was lost; tag v1 is gone now"),
+        "{err}"
+    );
+    assert!(!err.contains("refs/tags"), "{err}");
+    assert!(text(&out.stdout).contains("Tag v1 is gone (was "), "{err}");
 }

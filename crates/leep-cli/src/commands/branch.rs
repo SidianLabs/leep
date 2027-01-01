@@ -1098,11 +1098,17 @@ pub fn tag(ctx: &Ctx, args: &TagArgs) -> Result<i32> {
             .get_ref(&full)?
             .target
             .ok_or_else(|| CliError::not_found(format!("tag {short_name} does not exist")))?;
-        swap(ctx, &full, Some(head), None, || {
-            format!("tag {short_name} changed while deleting it (409 conflict); run `leep tag` and retry")
-        })?;
+        let label = format!("tag {}", one_line(short_name));
+        let gone = matches!(
+            swap(ctx, &full, &label, Some(head), None, || {
+                format!("tag {short_name} changed while deleting it (409 conflict); run `leep tag` and retry")
+            })?,
+            Swapped::Gone
+        );
         if ctx.json {
             print_json(&serde_json::json!({ "name": short_name, "deleted": head }))?;
+        } else if gone {
+            outln!("Tag {short_name} is gone (was {})", short(head));
         } else {
             outln!("Deleted tag {short_name} (was {})", short(head));
         }
@@ -1110,12 +1116,20 @@ pub fn tag(ctx: &Ctx, args: &TagArgs) -> Result<i32> {
     }
     let id = target_rev(ctx, args.rev.as_deref())?;
     refname::validate(&full)?;
-    swap(ctx, &full, None, Some(id), || {
+    let label = format!("tag {}", one_line(short_name));
+    let swapped = swap(ctx, &full, &label, None, Some(id), || {
         format!(
             "tag {short_name} already exists; tags never move, delete it with \
              `leep tag -d {short_name}` first"
         )
     })?;
+    if let Swapped::MaybeEarlier = swapped {
+        return Err(CliError::user(format!(
+            "{label} already exists, at {}, where this would have made it; the answer to this \
+             run's write was lost, so whether this run made it is not known",
+            short(id)
+        )));
+    }
     if ctx.json {
         print_json(&serde_json::json!({ "name": short_name, "target": id }))?;
     } else {
@@ -1197,10 +1211,20 @@ fn create_branch(ctx: &Ctx, name: &str, id: ChangesetId, switching: bool) -> Res
         )));
     }
     refname::validate(name)?;
-    swap(ctx, name, None, Some(id), || {
+    let label = format!("branch {}", one_line(name));
+    let swapped = swap(ctx, name, &label, None, Some(id), || {
         let at = ctx.client.get_ref(name).ok().and_then(|r| r.target);
         exists_line(name, id, at, switching)
     })?;
+    if let Swapped::MaybeEarlier = swapped {
+        // Where it would have been made, but perhaps made by someone else
+        // before: the answer a run again gives, never taken as this run's.
+        return Err(CliError::user(format!(
+            "{}; the answer to this run's write was lost, so whether this run made it is not \
+             known",
+            exists_line(name, id, Some(id), switching)
+        )));
+    }
     Ok(id)
 }
 
@@ -1266,9 +1290,15 @@ fn delete_branch(ctx: &mut Ctx, name: &str, force: bool) -> Result<i32> {
             }
         }
     }
-    swap(ctx, name, Some(head), None, || {
-        format!("branch {name} moved while deleting it (409 conflict); run `leep branch` and retry")
-    })?;
+    let label = format!("branch {}", one_line(name));
+    let gone = matches!(
+        swap(ctx, name, &label, Some(head), None, || {
+            format!(
+                "branch {name} moved while deleting it (409 conflict); run `leep branch` and retry"
+            )
+        })?,
+        Swapped::Gone
+    );
     forget_restack(ctx, name);
     if ctx.json {
         let mut v = serde_json::json!({ "name": name, "deleted": head });
@@ -1277,14 +1307,19 @@ fn delete_branch(ctx: &mut Ctx, name: &str, force: bool) -> Result<i32> {
         }
         print_json(&v)?;
     } else {
+        let deleted = if gone {
+            format!("Branch {name} is gone")
+        } else {
+            format!("Deleted branch {name}")
+        };
         match squash {
             Some(s) => outln!(
-                "Deleted branch {name} (was {}); {} holds it as squash {}",
+                "{deleted} (was {}); {} holds it as squash {}",
                 short(head),
                 one_line(target),
                 short(s)
             ),
-            None => outln!("Deleted branch {name} (was {})", short(head)),
+            None => outln!("{deleted} (was {})", short(head)),
         }
         eprintln!("{}", deleted_note(name, head));
     }
@@ -1343,101 +1378,173 @@ fn target_rev(ctx: &Ctx, rev: Option<&str>) -> Result<ChangesetId> {
     }
 }
 
-/// How long the one look at a ref after a lost answer may take.
+/// How long each look at a ref around a write may take.
 const LOOK: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What a ref write with no answer came to ([`cas_or_look`]).
+pub(crate) enum Wrote {
+    /// The server's answer.
+    Answer(CasRefResponse),
+    /// No answer, and the ref was found where the write asked, with the
+    /// write known to be this run's.
+    Found,
+    /// No answer; the ref stands where the write asked, but it may have
+    /// stood there before this run sent anything.
+    MaybeEarlier,
+    /// No answer that says what came of it; the write may or may not have
+    /// been carried out.
+    Unsure(CliError, Why),
+}
+
+/// Why a ref write may or may not have been carried out.
+#[derive(Clone, Copy)]
+pub(crate) enum Why {
+    /// The answer was lost or cut.
+    Lost,
+    /// leep-server answered that it failed (a 5xx).
+    ServerError,
+}
+
 /// One compare-and-swap whose answer may be lost. The write is never sent
-/// again; the ref is read once instead. `Ok(Ok(answer))`: the server's
-/// answer, or the ref found certainly where the write asked. `Ok(Err(e))`:
-/// the write may or may not have been carried out, `e` being its error.
+/// again; the ref is read once instead. `absent_seen`, for a create: the
+/// ref was seen absent just before this write, so a ref found at the id
+/// asked for was made after that look. A delete found gone says only that
+/// the ref is gone now.
 pub(crate) fn cas_or_look(
     ctx: &Ctx,
     name: &str,
     req: &CasRefRequest,
-) -> Result<std::result::Result<CasRefResponse, CliError>> {
-    let e = match ctx.client.cas_ref(name, req) {
-        Ok(r) => return Ok(Ok(r)),
-        Err(e) if maybe_done(&e) => e,
-        Err(e) => return Err(e),
+    absent_seen: bool,
+) -> Result<Wrote> {
+    let (e, why) = match ctx.client.cas_ref(name, req) {
+        Ok(r) => return Ok(Wrote::Answer(r)),
+        Err(e) => match why_unsure(&e) {
+            Some(why) => (e, why),
+            None => return Err(e),
+        },
     };
-    // The swap is done only where it held: the ref stood at `expected`
-    // (absent for a create). Found at `new` now, it is certainly where
-    // this run asked. Another client may have made the same swap at the
-    // same moment, its write winning and this one's losing; going on is
-    // harmless then: the ref stands exactly where it would if this write
-    // had won, nothing here moves it again, and the other client's own
-    // answer tells it what it did.
     match ctx.client.get_ref_once(name, LOOK) {
         Ok(r) if r.target == req.new => {
             crate::changes::changed();
-            let at = match req.new {
-                Some(id) => format!("stands at {}", short(id)),
-                None => "is gone".to_string(),
-            };
-            eprintln!(
-                "note: the answer to the write of ref {} was lost; it {at}, as asked, so this \
-                 goes on",
-                one_line(name)
-            );
-            Ok(Ok(CasRefResponse {
-                ok: true,
-                current: req.new,
-            }))
+            // A create found at its id after the ref was seen absent: made
+            // by this write, or by another client's create of the same ref
+            // at the same id between that look and this write. Going on is
+            // harmless then: the ref stands exactly where it would if this
+            // write had won, nothing here moves it again, and the other
+            // client's own answer tells it what it did.
+            if req.new.is_some() && !absent_seen {
+                Ok(Wrote::MaybeEarlier)
+            } else {
+                Ok(Wrote::Found)
+            }
         }
-        _ => Ok(Err(e)),
+        _ => Ok(Wrote::Unsure(e, why)),
     }
 }
 
-/// Whether a failed ref write may have been carried out: anything but a
-/// request never sent, or leep-server's own answer that it was not done.
-fn maybe_done(e: &CliError) -> bool {
+/// Why a failed ref write may have been carried out, or `None` where it
+/// certainly was not: a request never sent, a 429 or a refusal before any
+/// work (`Leep-Refused`), or leep-server's own answer that is not a 5xx.
+fn why_unsure(e: &CliError) -> Option<Why> {
+    if e.http_status() == Some(429) || e.refused().is_some() {
+        return None;
+    }
     match e.delivery() {
-        Delivery::NotSent => false,
-        Delivery::Leep => e.is_retryable(),
-        Delivery::Unknown | Delivery::Unreadable | Delivery::Lost | Delivery::Foreign => true,
+        Delivery::NotSent => None,
+        Delivery::Leep => (e.http_status().unwrap_or(0) >= 500).then_some(Why::ServerError),
+        Delivery::Unknown | Delivery::Unreadable | Delivery::Lost | Delivery::Foreign => {
+            Some(Why::Lost)
+        }
     }
 }
 
-/// The error for a ref write that may or may not have been carried out.
-fn unsure(e: CliError, what: &str, next: &str) -> CliError {
+/// The error for a ref write that may or may not have been carried out:
+/// `what` is what it did ("making branch X"), `shown` the ref as `leep
+/// refs` lists it, `next` what finishes or shows it.
+pub(crate) fn unsure(e: CliError, why: Why, what: &str, next: &str) -> CliError {
+    let said = match why {
+        Why::Lost => "the answer was lost",
+        Why::ServerError => "the server reported an error",
+    };
     e.map_message(|m| format!("{what} may or may not have been done: {m}"))
-        .with_hint(next.to_string())
+        .with_hint(format!("{said}; {next}"))
+}
+
+/// What a swap came to, for its caller's output.
+enum Swapped {
+    /// Answered, or found done with the write known to be this run's (a
+    /// note said so).
+    Done,
+    /// A delete whose answer was lost, the ref found gone (a note said so).
+    Gone,
+    /// A create whose answer was lost, the ref found at the id asked for
+    /// but perhaps there before.
+    MaybeEarlier,
 }
 
 /// One compare-and-swap; `lost` explains a lost race: the ref already exists
-/// (create) or moved (delete).
+/// (create) or moved (delete). `label` names the ref in words ("branch X",
+/// "tag v1"). A create first looks at the ref: one there is refused with
+/// `lost`, before anything is sent.
 fn swap(
     ctx: &Ctx,
     name: &str,
+    label: &str,
     expected: Option<ChangesetId>,
     new: Option<ChangesetId>,
     lost: impl FnOnce() -> String,
-) -> Result<()> {
+) -> Result<Swapped> {
+    let mut absent_seen = false;
+    if expected.is_none() {
+        match ctx.client.get_ref_once(name, LOOK) {
+            Ok(r) if r.target.is_some() => return Err(CliError::user(lost())),
+            Ok(_) => absent_seen = true,
+            Err(_) => {}
+        }
+    }
     let req = CasRefRequest {
         expected,
         new,
         ..CasRefRequest::default()
     };
-    let resp = match cas_or_look(ctx, name, &req)? {
-        Ok(r) => r,
-        Err(e) => {
-            let (what, w) = (one_line(name), shell_word(name));
+    let resp = match cas_or_look(ctx, name, &req, absent_seen)? {
+        Wrote::Answer(r) => r,
+        Wrote::Found => {
+            match new {
+                Some(id) => eprintln!(
+                    "note: the answer to making {label} was lost; it stands at {}, where this \
+                     asked, and was not there when this run looked just before, so this goes on",
+                    short(id)
+                ),
+                None => eprintln!(
+                    "note: the answer to deleting {label} was lost; {label} is gone now, so this \
+                     goes on"
+                ),
+            }
+            return Ok(match new {
+                Some(_) => Swapped::Done,
+                None => Swapped::Gone,
+            });
+        }
+        Wrote::MaybeEarlier => return Ok(Swapped::MaybeEarlier),
+        Wrote::Unsure(e, why) => {
+            let w = shell_word(name);
             let what = match new {
-                Some(_) => format!("making branch {what}"),
-                None => format!("deleting branch {what}"),
+                Some(_) => format!("making {label}"),
+                None => format!("deleting {label}"),
             };
             return Err(unsure(
                 e,
+                why,
                 &what,
                 &format!(
-                    "the answer was lost; `leep refs` shows whether {w} is there and where, \
-                     once the server answers"
+                    "`leep refs` shows whether {w} is there and where, once the server answers"
                 ),
             ));
         }
     };
     if resp.ok {
-        Ok(())
+        Ok(Swapped::Done)
     } else if expected.is_none() {
         // A create loses only to a ref that exists: a state, not a race.
         Err(CliError::user(lost()))

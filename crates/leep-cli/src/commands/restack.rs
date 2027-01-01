@@ -1339,18 +1339,34 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
         new: Some(tip),
         ..CasRefRequest::default()
     };
-    let made = super::branch::cas_or_look(ctx, &j.name, &req)?.map_err(|e| {
-        e.map_message(|m| {
-            format!(
-                "every copy is made, and making ref {} may or may not have been done: {m}",
-                one_line(&j.name)
-            )
-        })
-        .with_hint(
-            "the answer was lost; `leep restack --continue` finishes it once the server \
-             answers: it looks at the ref and makes it only if it is not there",
-        )
-    })?;
+    // Its ref is made at a copy this restack made, which nobody else has:
+    // found there, it is this restack's own (this run's, or an earlier
+    // run's cut off after it).
+    use super::branch::Wrote;
+    let made = match super::branch::cas_or_look(ctx, &j.name, &req, true)? {
+        Wrote::Answer(r) => r,
+        Wrote::Found | Wrote::MaybeEarlier => {
+            eprintln!(
+                "note: the answer to making ref {} was lost; it stands at {}, a copy this \
+                 restack made, so this goes on",
+                one_line(&j.name),
+                short(tip)
+            );
+            leep_core::api::CasRefResponse {
+                ok: true,
+                current: Some(tip),
+            }
+        }
+        Wrote::Unsure(e, why) => {
+            return Err(super::branch::unsure(
+                e,
+                why,
+                &format!("every copy is made, and making ref {}", one_line(&j.name)),
+                "`leep restack --continue` finishes it once the server answers: it looks at the \
+                 ref and makes it only if it is not there",
+            ));
+        }
+    };
     if !made.ok {
         // Made by this restack before it was cut off, or by someone else.
         match ctx.client.get_ref(&j.name)?.target {
