@@ -377,6 +377,53 @@ fn a_repeated_note_is_told_as_the_first() {
     assert_eq!(mock.data.lock().unwrap().notes.len(), 1);
 }
 
+/// A 500, a 503 without `Leep-Refused` or a 408 may follow a note written,
+/// and says so; a 503 with the header did nothing, and says nothing of it.
+#[test]
+fn a_server_error_on_a_note_says_it_may_have_been_written() {
+    const ERROR: &str =
+        "the server reported an error, and the note may or may not have been written";
+    const TIMED_OUT: &str = "the server stopped the request at its time limit, and the note may \
+         or may not have been written";
+    for (code, header, said) in [
+        (500, None, Some(ERROR)),
+        (503, None, Some(ERROR)),
+        (408, None, Some(TIMED_OUT)),
+        (503, Some("admission"), None),
+    ] {
+        let mock = Mock::start();
+        {
+            let mut d = mock.data.lock().unwrap();
+            d.feature_headers = true;
+            d.refuse_notes = Some(code);
+            d.refused_header = header;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_leep"))
+            .current_dir(dir.path())
+            .env("LEEP_SERVER", &mock.url)
+            .env_remove("LEEP_TOKEN")
+            .args(["note", "add", "--changeset", &"a".repeat(64), "-t", "x"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{code} {header:?}: {err}");
+        if let Some(said) = said {
+            assert!(err.contains(said), "{code} {header:?}: {err}");
+            assert!(
+                err.contains("The same command again within 10 minutes is answered with that note"),
+                "{code} {header:?}: {err}"
+            );
+        }
+        assert_eq!(
+            err.contains("may or may not"),
+            said.is_some(),
+            "{code} {header:?}: {err}"
+        );
+        assert!(!err.contains("answer was lost"), "{code} {header:?}: {err}");
+    }
+}
+
 /// A mistake in `note add` shows a usage line with the anchor choices and
 /// the title as the only other thing needed: `--at` and the rest are
 /// optional and say so.

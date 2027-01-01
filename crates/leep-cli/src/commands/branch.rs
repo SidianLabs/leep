@@ -15,7 +15,7 @@ use leep_core::ChangesetId;
 
 use super::log_lines::shell_word;
 use super::{print_json, Ctx};
-use crate::error::{CliError, Delivery, ErrorKind, Result};
+use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, prose_line, short};
 use crate::materialize::{materialize, Stats};
 use crate::snapshot::now_secs;
@@ -1397,13 +1397,7 @@ pub(crate) enum Wrote {
 }
 
 /// Why a ref write may or may not have been carried out.
-#[derive(Clone, Copy)]
-pub(crate) enum Why {
-    /// The answer was lost or cut.
-    Lost,
-    /// leep-server answered that it failed (a 5xx).
-    ServerError,
-}
+pub(crate) use crate::error::Unsure as Why;
 
 /// One compare-and-swap whose answer may be lost. The write is never sent
 /// again; the ref is read once instead. `absent_seen`, for a create: the
@@ -1443,19 +1437,9 @@ pub(crate) fn cas_or_look(
 }
 
 /// Why a failed ref write may have been carried out, or `None` where it
-/// certainly was not: a request never sent, a 429 or a refusal before any
-/// work (`Leep-Refused`), or leep-server's own answer that is not a 5xx.
+/// certainly was not ([`CliError::unsure`]).
 fn why_unsure(e: &CliError) -> Option<Why> {
-    if e.http_status() == Some(429) || e.refused().is_some() {
-        return None;
-    }
-    match e.delivery() {
-        Delivery::NotSent => None,
-        Delivery::Leep => (e.http_status().unwrap_or(0) >= 500).then_some(Why::ServerError),
-        Delivery::Unknown | Delivery::Unreadable | Delivery::Lost | Delivery::Foreign => {
-            Some(Why::Lost)
-        }
-    }
+    e.unsure()
 }
 
 /// The error for a ref write that may or may not have been carried out:
@@ -1465,6 +1449,7 @@ pub(crate) fn unsure(e: CliError, why: Why, what: &str, next: &str) -> CliError 
     let said = match why {
         Why::Lost => "the answer was lost",
         Why::ServerError => "the server reported an error",
+        Why::TimedOut => "the server stopped the request at its time limit",
     };
     e.map_message(|m| format!("{what} may or may not have been done: {m}"))
         .with_hint(format!("{said}; {next}"))
