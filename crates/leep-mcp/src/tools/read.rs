@@ -287,6 +287,9 @@ impl Server {
             changes.push(json!({ "status": status, "path": e.path.to_string() }));
         }
         let mut v = summary(&info);
+        // What it changes from its first parent: a file recorded as the
+        // parent had it is no change.
+        v["files_changed"] = json!(diff.entries.len());
         v["changes"] = Value::Array(changes);
         if diff.entries.len() > MAX_LISTED {
             v["changes_truncated"] = json!(true);
@@ -320,29 +323,43 @@ impl Server {
         // Cut or binary, the file was still served at this version: a land
         // without `base` is checked against it (`known`).
         self.served(&a.path, id, leep_core::Hash::of_blob(&bytes));
+        let link = kind == Some(FileKind::Symlink);
+        let size = bytes.len();
+        // The first item is the file's text and nothing else, byte for
+        // byte, so that it can be written back as it is; every word of
+        // ours goes in an item after it, and in `_meta` for programs.
         let Some(text) = as_text(&bytes) else {
-            return Ok(ToolOutput::text(format!(
-                "{} is a binary file ({} bytes); its content is not returned.",
-                a.path,
-                bytes.len()
+            let out = ToolOutput::text("").with_item(Some(format!(
+                "[binary: {} is a binary file ({size} bytes); its content is not returned, and \
+                 the empty text above is not its content.]",
+                a.path
             )));
+            return Ok(out.with_meta(file_meta(link, true, size, 0)));
         };
         let (shown, cut) = truncate(text, MAX_TEXT_BYTES);
-        let item = super::hidden::notice(&super::hidden::scan_text(shown));
-        let mut out = shown.to_string();
-        if kind == Some(FileKind::Symlink) {
-            out = format!("[symlink to] {out}");
-        }
+        let mut out = ToolOutput::text(shown);
         if cut {
-            let _ = write!(
-                out,
-                "\n\n[truncated: showed the first {} of {} bytes; the cap is {} KiB]",
+            out = out.with_item(Some(format!(
+                "[truncated: the text above is only the first {} of the {size} bytes of {} (the \
+                 cap is {} KiB). Sent back as the file's content it would drop the last {} \
+                 bytes: do not write it back whole. Change a file this large in a working copy \
+                 with the leep CLI instead.]",
                 shown.len(),
-                bytes.len(),
-                MAX_TEXT_BYTES / 1024
-            );
+                a.path,
+                MAX_TEXT_BYTES / 1024,
+                size - shown.len()
+            )));
         }
-        Ok(ToolOutput::text(out).with_item(item))
+        if link {
+            out = out.with_item(Some(format!(
+                "[symlink: {} is a symbolic link; the text above is the path it points to.]",
+                a.path
+            )));
+        }
+        let hidden = super::hidden::notice(&super::hidden::scan_text(shown));
+        Ok(out
+            .with_item(hidden)
+            .with_meta(file_meta(link, false, size, shown.len())))
     }
 
     pub(super) fn diff(&self, args: Value) -> ToolResult {
@@ -582,6 +599,7 @@ impl Server {
             structured: Some(v),
             is_error: false,
             items: Vec::new(),
+            meta: None,
         })
     }
 
@@ -944,6 +962,22 @@ fn review_next_step(
              approve {id}`."
         )
     })
+}
+
+/// `leep_read_file`'s `_meta`: what the first content item is, for a
+/// program that writes a file back.
+fn file_meta(link: bool, binary: bool, size: usize, shown: usize) -> Value {
+    let kind = match (link, binary) {
+        (true, _) => "symlink",
+        (false, true) => "binary",
+        (false, false) => "text",
+    };
+    json!({ "leep_file": {
+        "kind": kind,
+        "size": size,
+        "shown_bytes": shown,
+        "truncated": !binary && shown < size,
+    } })
 }
 
 #[cfg(test)]

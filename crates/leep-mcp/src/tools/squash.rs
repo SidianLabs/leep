@@ -50,6 +50,15 @@ fn squash_request(tip: &ChangesetId, target: &str) -> String {
     format!("squash:{tip}:{target}")
 }
 
+/// How a squash on the target is known to be this call's.
+enum Made {
+    /// It records the `request_id` this call gave.
+    ThisRequest,
+    /// It records the id made from the review ref's head, which every call
+    /// without a `request_id` for that head makes.
+    ThisHead,
+}
+
 impl Server {
     pub(super) fn land_squash(&self, args: Value) -> ToolResult {
         let a: Args = parse_args(args)?;
@@ -101,6 +110,9 @@ impl Server {
             exact: a.exact,
             against_old_base: false,
         };
+        let request = non_empty(a.request_id.as_deref())
+            .map(str::to_string)
+            .unwrap_or_else(|| squash_request(&tip, target));
         let plan = match squash_plan::plan_why(&r, &say, &want) {
             Ok(Plan::Squash(p)) => *p,
             Ok(Plan::Already { head, why }) => {
@@ -108,6 +120,39 @@ impl Server {
                     Already::InHistory => ("in_history", None),
                     Already::HasFiles(id) => ("has_files", id),
                 };
+                // The target got the files from a squash of this head: a
+                // repeat after an answer that was lost.
+                let given = non_empty(a.request_id.as_deref());
+                let made =
+                    landed_as.and_then(|id| Some((id, self.made_by(&id, given, &tip, target)?)));
+                if let Some((id, made)) = made {
+                    let mut out = ToolOutput::json(json!({
+                        "status": "already_landed",
+                        "landed_as": id.to_string(),
+                        "ref": branch,
+                        "head": tip.to_string(),
+                        "target_ref": target,
+                        "target_head": head.to_string(),
+                        "request_id": request,
+                    }));
+                    // Without a request_id given, the squash's id is the one
+                    // any call for this head makes: who sent it is not known.
+                    let by = match made {
+                        Made::ThisRequest => format!(
+                            ", made by this request (request_id `{request}`), which an earlier \
+                             call sent"
+                        ),
+                        Made::ThisHead => String::new(),
+                    };
+                    out.text = format!(
+                        "ALREADY LANDED: {branch} at {} landed on {target} earlier as the squash \
+                         {id}{by}. This call made and landed nothing more; {target} is at {}.\n{}",
+                        short(&tip),
+                        short(&head),
+                        out.text
+                    );
+                    return Ok(out);
+                }
                 return Ok(ToolOutput::json(json!({
                     "status": "nothing_to_land",
                     "reason": reason,
@@ -128,9 +173,6 @@ impl Server {
                 return plan_refused(why, &error, branch, tip, target, &also);
             }
         };
-        let request = non_empty(a.request_id.as_deref())
-            .map(str::to_string)
-            .unwrap_or_else(|| squash_request(&tip, target));
         // An earlier call of this request may have sent a land that was not
         // answered.
         let told = |e: CliError| match self.unanswered_request(target, &request) {
@@ -426,6 +468,27 @@ impl Server {
     fn same_files(&self, landed: ChangesetId, tip: ChangesetId) -> Option<bool> {
         let tree = |id: &ChangesetId| self.client.get_changeset(id).ok().map(|i| i.root_tree);
         Some(tree(&landed)? == tree(&tip)?)
+    }
+
+    /// Whether `id` is a squash of `tip` made under a request: the
+    /// `request_id` given, or the id any call without one makes for `tip`.
+    /// `None` for another squash, or one that cannot be read.
+    fn made_by(
+        &self,
+        id: &ChangesetId,
+        given: Option<&str>,
+        tip: &ChangesetId,
+        target: &str,
+    ) -> Option<Made> {
+        let info = self.client.get_changeset(id).ok()?;
+        let made = info.changeset.extra.get(EXTRA_AGENT_REQUEST_ID)?;
+        if given == Some(made.as_str()) {
+            Some(Made::ThisRequest)
+        } else if *made == squash_request(tip, target) {
+            Some(Made::ThisHead)
+        } else {
+            None
+        }
     }
 
     /// The `agent.*` metadata of a squash this server makes.

@@ -299,14 +299,12 @@ impl Server {
             Some(Ok(o)) => o,
             Some(Err(e)) => ToolOutput::error(e.0),
         };
-        // Notices of other agents' work ride on every tool result.
-        let mut out = self.with_notices(name, out);
-        // So does, once a day, word that this build is older than the
-        // server (ADR 0120).
-        if let Some(note) = leep_cli::skew::notice("leep-mcp") {
-            out.text.push_str("\n\n");
-            out.text.push_str(&note);
-        }
+        // Notices of other agents' work ride on every tool result, and once
+        // a day word that this build is older than the server (ADR 0120),
+        // each in a content item after the answer's own text.
+        let out = self
+            .with_notices(name, out)
+            .with_item(leep_cli::skew::notice("leep-mcp"));
         Ok(out.into_json())
     }
 }

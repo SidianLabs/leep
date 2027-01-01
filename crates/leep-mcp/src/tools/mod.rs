@@ -142,6 +142,9 @@ pub struct ToolOutput {
     /// must not be read as part of it (the hidden character notice), so a
     /// file or patch copied from `text` carries none of them.
     pub items: Vec<String>,
+    /// The result's `_meta`: facts for programs that the model need not
+    /// read, such as whether `leep_read_file` cut the file.
+    pub meta: Option<Value>,
 }
 
 impl ToolOutput {
@@ -151,6 +154,7 @@ impl ToolOutput {
             structured: None,
             is_error: false,
             items: Vec::new(),
+            meta: None,
         }
     }
 
@@ -160,12 +164,19 @@ impl ToolOutput {
             structured: None,
             is_error: true,
             items: Vec::new(),
+            meta: None,
         }
     }
 
     /// `self` with `item`, if any, as a content item after the text.
     pub fn with_item(mut self, item: Option<String>) -> Self {
         self.items.extend(item);
+        self
+    }
+
+    /// `self` with `meta` as the result's `_meta`.
+    pub fn with_meta(mut self, meta: Value) -> Self {
+        self.meta = Some(meta);
         self
     }
 
@@ -177,6 +188,7 @@ impl ToolOutput {
             structured: Some(v),
             is_error: false,
             items: Vec::new(),
+            meta: None,
         }
     }
 
@@ -190,6 +202,9 @@ impl ToolOutput {
         let mut v = json!({ "content": content, "isError": self.is_error });
         if let Some(s) = self.structured {
             v["structuredContent"] = s;
+        }
+        if let Some(m) = self.meta {
+            v["_meta"] = m;
         }
         v
     }
@@ -334,20 +349,25 @@ impl Server {
              blocked)"
         };
         notices.extend(overlaps);
-        if let Some(text) = session::notices_text(heading, &notices) {
-            out.text.push_str("\n\n");
-            out.text.push_str(&text);
+        // An item of their own, never in `text`: a file read and written
+        // back whole must not carry them (ADR 0096 amendment of 2027-01-01).
+        let mut item = session::notices_text(heading, &notices);
+        if item.is_some() {
             if let Some(Value::Object(m)) = &mut out.structured {
                 m.insert("notices".into(), json!(notices));
             }
         }
         if more > 0 {
-            out.text.push_str(&format!(
-                "\n{more} more for you: leep_review_inbox lists your review requests, \
-                 leep_notes the notes on your paths."
-            ));
+            let line = format!(
+                "{more} more for you: leep_review_inbox lists your review requests, leep_notes \
+                 the notes on your paths."
+            );
+            item = Some(match item {
+                Some(t) => format!("{t}\n{line}"),
+                None => line,
+            });
         }
-        out
+        out.with_item(item)
     }
 
     /// Resolve a ref name, full id or short id (4 or more hex digits, ADR
@@ -471,7 +491,8 @@ pub fn definitions() -> Vec<Value> {
             "leep_show",
             "Show a changeset",
             "Show one changeset: author, message, parents, agent metadata, and the paths it changed \
-             (A added, M modified, D deleted) relative to its first parent.",
+             (A added, M modified, D deleted) relative to its first parent; `files_changed` \
+             counts those paths.",
             json!({
                 "type": "object",
                 "properties": { "rev": { "type": "string", "description": "Changeset id or ref name (required)." } },
@@ -498,8 +519,12 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "leep_read_file",
             "Read a file",
-            "Read a text file at a revision. Output is capped at 256 KiB (a note says when it was \
-             cut); binary files are reported, not returned.",
+            "Read a text file at a revision. The first content item is the file's text alone, \
+             byte for byte, so it can be written back as it is; notes come in items after it. \
+             Output is capped at 256 KiB: a `[truncated: ...]` note then says so, and that text \
+             written back would drop the rest of the file. A link gives the path it points to, \
+             with a `[symlink: ...]` note; a binary file gives empty text and a `[binary: ...]` \
+             note.",
             json!({
                 "type": "object",
                 "properties": {
@@ -742,7 +767,8 @@ pub fn definitions() -> Vec<Value> {
              another process, are not known here: read them with leep_read_file first, or give \
              base. On conflict NOTHING is landed and the result lists each conflicting path with base/ours/theirs text and a `conflict_id`; \
              finish it with leep_resolve_and_land, sending only the conflicting files. Landing onto a ref that does not exist needs create_ref:true. Text \
-             files only. If a call fails without an answer (timeout, lost connection), it may \
+             files only. A land whose files were all as the ref had them says \
+             nothing_changed:true. If a call fails without an answer (timeout, lost connection), it may \
              have landed: call again with `changeset` set to the id the error names, or with \
              the same `request_id`; that never lands the change twice. PRE-FLIGHT: before \
              landing, the tool checks the notices its commit got; when one says another agent \
@@ -845,8 +871,9 @@ pub fn definitions() -> Vec<Value> {
              target); once every changeset of the review ref is approved, repeat the same call, \
              which lands that squash and makes no new one while this MCP server runs (after a \
              restart it makes a new squash, which the same approvals carry). When an answer is \
-             lost, repeat the same call: it lands at most once, and answers `landed_earlier` \
-             when an earlier call landed the squash and the target has changed its files since. \
+             lost, repeat the same call: it lands at most once, answers `already_landed` (with \
+             `landed_as`) when the target has the squash it made, and `landed_earlier` when an \
+             earlier call landed the squash and the target has changed its files since. \
              Private review refs (`private/`) are refused.",
             json!({
                 "type": "object",

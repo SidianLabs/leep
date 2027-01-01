@@ -142,7 +142,7 @@ moves") from the CLI. `leep_reflog` shows the moves.
 |---|---|---|
 | `leep_refs` | none | refs and their changeset ids; tags are the names under `tags/` |
 | `leep_log` | `rev?`, `path?`, `follow?`, `limit?` (default 20, max 200), `author?`, `agent_model?`, `agent_session?` (filters combine with AND), `cursor?`, `full?` | entries with author, the message's first line (`leep_show` has the whole message), `files_changed`, `agent` metadata, and `next` when more history follows (call again with the same arguments, `rev` set to the result's `from` and `cursor` set to `next`); with `follow` (needs a file `path`) history continues under the file's old name across renames, and entries carry `path_at` and, where the rename happened, `renamed {from, to, similarity, exact}`; `full: true` gives each entry the whole message and its non-agent metadata as `extra`, as before summaries |
-| `leep_show` | `rev` | one changeset and its changed paths (A/M/D) |
+| `leep_show` | `rev` | one changeset and its changed paths (A/M/D); `files_changed` counts the files it changes from its first parent, so a file recorded as the parent had it is not counted (`leep_log` counts the files the changeset records) |
 | `leep_list_files` | `rev?`, `prefix?` | recursive file list with sizes |
 | `leep_read_file` | `rev?`, `path` | text content; capped at 256 KiB; binary is reported, not returned |
 | `leep_diff` | `from?`, `to`, `prefix?`, `renames?`, `rename_threshold?` (0 to 100, default 50) | the patch `leep diff FROM TO` prints, git's format (docs/CLI.md, "The diff format"; ADR 0142); `from` defaults to the first parent of `to`. With `renames` (default false) a moved file shows once, with `similarity index` / `rename from` / `rename to` lines and hunks only if it changed (ADR 0016). A binary file is `Binary files ... differ`: the patch is then complete as text but cannot be applied. A file over 1 MiB a side is left out, so is one whose reading would take the call past 16 MiB read (both sides counted, from the listed sizes, before any download), and the answer stops at 256 KiB, a block cut at a line; each says so on a line starting `[leep_diff:`, and a first such line says the patch is not complete and must not be applied as it is |
@@ -224,8 +224,11 @@ leep_notes for note N`), and stale agents' notes are left out. The
 anchor, title, body and covered paths are fenced rows keyed by `note:N`.
 
 **Notices** ([ADR 0096](adr/0096-overlap-notices-and-duplicate-flags.md)).
-Every tool result, error results included, ends with the notices of other
-agents' work near this agent's session that the call's answers carried:
+Every tool result, error results included, carries the notices of other
+agents' work near this agent's session that the call's answers carried,
+in a content item of its own after the answer's text (never in it, so a
+file read and written back whole holds none of them; ADR 0096 amendment
+of 2027-01-01):
 at most three per answer, each said once, highest level first (`landed`,
 `possible_duplicate`, `claimed`, `same_file`; `in_scope`, a path only in
 a directory another session scoped, and `near` only with
@@ -268,7 +271,28 @@ of a pair hears of the second too) or by similar wording (when a session
 is declared) only.
 
 Data tools return JSON as text and as `structuredContent`; file and diff
-tools return plain text. Failures (bad arguments, 401, 403, 404, unreachable
+tools return plain text.
+
+**The file's text is the first content item, and nothing else.**
+`leep_read_file` answers with the file's text alone, byte for byte, in its
+first content item, so that a client can write that item back and land the
+file unchanged. Every word of ours comes in an item after it: for a file
+cut at the 256 KiB cap, `[truncated: ...]`, which says how much is shown
+and that the text written back would drop the rest (change such a file in
+a working copy); for a link, `[symlink: ...]`, the text being the path it
+points to; for a binary file the first item is empty and `[binary: ...]`
+says why; then the note on characters most viewers do not show (below),
+the notices, and the word that this build is older than the server. The
+result's `_meta.leep_file` says the same for programs, without the text:
+`{kind: "text" | "symlink" | "binary", size, shown_bytes, truncated}`.
+`leep_read_file` has no `structuredContent`, so a client that reads only
+that is not left without the file. A conflict report gives each side's
+text in a JSON field of its own, with `truncated` beside it, and
+`merged_with_markers` holds only the server's merge. `leep_diff` adds its
+own lines only to a patch it could not give whole: the first line then
+says `[leep_diff: this patch is not complete ...; do not apply it as it
+is]`, and lines starting `[leep_diff:` say what was left out or cut,
+there on purpose, so that it is not applied as if it were complete. Failures (bad arguments, 401, 403, 404, unreachable
 server) come back as results with `isError: true`. A failure from a server
 request ends with `(server request id: ID)`, after the server's stable error code as
 `[code: CODE]` when it sent one (`not_found`, `ref_missing`,
@@ -320,11 +344,11 @@ and the direction marks are kept as ordinary text.
 When `leep_read_file`, `leep_diff` or `leep_blame` return text that holds
 any of them, or a conflict report from `leep_commit_and_land` or
 `leep_resolve_and_land` does in a side or in `merged_with_markers`, the
-result has a second content item after the text. For a conflict report it
+result has a content item after the text (after the note on a cut file
+or a link, when there is one). For a conflict report it
 covers only the text returned: when some was left out (`text_left_out`) it
 ends saying so, and `leep_read_file` of a side gives that side's own note. It is a note, never part
-of the text, and the text itself is unchanged; a truncation note that is
-inside the text today stays there. Words like the note's inside the text
+of the text, and the text itself is unchanged. Words like the note's inside the text
 belong to the file. The note names each line in the file's own numbering
 (`line 12`; in a patch `src/a.rs:12`, `src/a.rs:12 (old)` for a removed
 line, a deleted file by its old path and a new one by its new path, or
@@ -505,7 +529,14 @@ and the refusal are in the JSON object at the end, as for
 
 A squash lands under a request id made from the review ref's head and
 the target (or the `request_id` given), so after a lost answer the way on
-is to repeat the same call: it lands at most once. The status is
+is to repeat the same call: it lands at most once. When the target
+already has the review ref's files from the squash this request made (it
+records the request id, or, for a call without `request_id`, the one that
+names the review ref's head), the repeat answers `status:
+"already_landed"` with `landed_as`, the squash on the target, and text
+that starts `ALREADY LANDED`. `nothing_to_land` (reason `has_files`, and
+`landed_as` when found) is kept for a target that has the files for
+another reason. The status is
 `landed_earlier`, with that land, in two cases; either way this call
 landed nothing, and the target has changed or undone the review ref's
 files since. One: the land answered with a changeset that the target's
@@ -531,6 +562,13 @@ which lands on the same approvals. Private
 review refs are refused by name, as `ref` or `target_ref`.
 
 ### Writing: `leep_commit_and_land`
+
+A land answer's `files_changed` is what the landed changeset changes from
+its first parent: a file sent as the target already had it changes
+nothing. When no file changed, the answer has `nothing_changed: true` and
+text that starts `LANDED, BUT NOTHING CHANGED`; the changeset still
+landed. When that count cannot be read, `files_changed` is the number of
+files sent.
 
 `changes` is a list of `{path, content}` (entire new text of the file),
 `{path, delete: true}`, with optional `executable: true|false` (omit it to keep an existing file's executable bit or symlink kind). `base` is the
