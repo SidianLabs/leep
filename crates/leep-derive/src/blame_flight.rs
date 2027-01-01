@@ -143,6 +143,7 @@ fn again(e: &Error) -> Error {
         },
         Error::Encoding(m) => Error::Encoding(m.clone()),
         Error::Storage(m) => Error::Storage(m.clone()),
+        Error::DatabaseUnavailable(m) => Error::DatabaseUnavailable(m.clone()),
         other => Error::Other(other.to_string()),
     }
 }

@@ -77,6 +77,15 @@ pub enum Error {
     /// `Leep-Refused`, which would promise that nothing was done.
     #[error("{}", crate::api::UNANSWERED_FORWARD)]
     Unanswered { retry_after_ms: u64 },
+    /// The metadata database could not be reached or gave no connection: a
+    /// pool timeout, a refused or reset connection, a database starting up
+    /// or shutting down, or one out of connections. Usually short. It can
+    /// come after a statement or a `COMMIT` took effect, so unlike
+    /// [`Error::Refused`] it never says that nothing was done. Maps to HTTP
+    /// 503, code `unavailable`, with `Retry-After` and without
+    /// `Leep-Refused`; the text (the driver's) stays in the server's log.
+    #[error("database unavailable: {0}")]
+    DatabaseUnavailable(String),
     #[error("encoding error: {0}")]
     Encoding(String),
     #[error("storage error: {0}")]

@@ -36,7 +36,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool};
 
 use crate::sqlite::begin_immediate;
 use crate::transaction::begin;
-use crate::{storage, to_id};
+use crate::{pg_storage, storage, to_id};
 
 /// The schema version that added the tables.
 pub(crate) const SESSIONS_SCHEMA_VERSION: i64 = 9;
@@ -569,7 +569,7 @@ async fn note_lock(tx: &mut sqlx::Transaction<'_, Postgres>, principal: &str) ->
     )))
     .execute(&mut **tx)
     .await
-    .map_err(storage)?;
+    .map_err(pg_storage)?;
     sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
         .bind(NOTES_LOCK)
         .bind(principal)
@@ -579,7 +579,7 @@ async fn note_lock(tx: &mut sqlx::Transaction<'_, Postgres>, principal: &str) ->
             if lock_timed_out(&e) {
                 note_refused("another note write of this principal is in progress")
             } else {
-                storage(e)
+                pg_storage(e)
             }
         })?;
     Ok(())
@@ -609,7 +609,7 @@ fn note_err(e: sqlx::Error) -> Error {
     if lock_timed_out(&e) {
         note_refused("another write holds this note")
     } else {
-        storage(e)
+        pg_storage(e)
     }
 }
 
@@ -628,7 +628,7 @@ async fn events_lock(tx: &mut sqlx::Transaction<'_, Postgres>, func: &str) -> Re
     )))
     .execute(&mut **tx)
     .await
-    .map_err(storage)?;
+    .map_err(pg_storage)?;
     sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {func}($1, 1)")))
         .bind(EVENTS_LOCK)
         .execute(&mut **tx)
@@ -649,7 +649,7 @@ fn events_err(e: sqlx::Error, why: &str) -> Error {
             message: format!("{why}; nothing was written or read, try again"),
         }
     } else {
-        storage(e)
+        pg_storage(e)
     }
 }
 
@@ -669,7 +669,7 @@ async fn pg_paths(conn: &mut sqlx::PgConnection, sessions: Vec<Session>) -> Resu
     .bind(ids)
     .fetch_all(conn)
     .await
-    .map_err(storage)?;
+    .map_err(pg_storage)?;
     attach(sessions, rows)
 }
 
@@ -677,7 +677,9 @@ async fn pg_paths(conn: &mut sqlx::PgConnection, sessions: Vec<Session>) -> Resu
 impl CoordStore for PgCoordStore {
     async fn upsert_session(&self, u: &SessionUpdate) -> Result<(Session, bool)> {
         u.check()?;
-        let mut tx = begin(self.pool("session_upsert")).await.map_err(storage)?;
+        let mut tx = begin(self.pool("session_upsert"))
+            .await
+            .map_err(pg_storage)?;
         let lock = format!(
             "SELECT {COLUMNS} {FROM} WHERE s.repo_id = 1 AND s.principal = $1 \
              AND s.agent_session = $2 FOR UPDATE OF s"
@@ -690,7 +692,7 @@ impl CoordStore for PgCoordStore {
                 .bind(&u.agent_session)
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(storage)?;
+                .map_err(pg_storage)?;
             if let Some(row) = row {
                 let old = pg_paths(&mut tx, vec![row.session()?]).await?.remove(0);
                 let id = old.id;
@@ -709,11 +711,11 @@ impl CoordStore for PgCoordStore {
             .bind(u.at)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(storage)?;
+            .map_err(pg_storage)?;
             match id {
                 Some(id) => break (None, to_u64(id)?),
                 None if tries < 3 => continue,
-                None => return Err(storage("session row neither found nor inserted")),
+                None => return Err(pg_storage("session row neither found nor inserted")),
             }
         };
         let starting = old.as_ref().is_none_or(|s| s.state.is_ended());
@@ -727,7 +729,7 @@ impl CoordStore for PgCoordStore {
             .bind(to_i64(u.max_active as u64))
             .fetch_one(&mut *tx)
             .await
-            .map_err(storage)?;
+            .map_err(pg_storage)?;
             if active as usize >= u.max_active {
                 // Dropping the transaction rolls back the bare row.
                 return Err(too_many(&u.principal, u.max_active));
@@ -754,14 +756,14 @@ impl CoordStore for PgCoordStore {
         .bind(to_i64(id))
         .execute(&mut *tx)
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         for (kind, paths) in changed_paths(old.as_ref(), &s) {
             sqlx::query("DELETE FROM session_paths WHERE session_id = $1 AND kind = $2")
                 .bind(to_i64(id))
                 .bind(kind.as_str())
                 .execute(&mut *tx)
                 .await
-                .map_err(storage)?;
+                .map_err(pg_storage)?;
             if !paths.is_empty() {
                 let mut q = QueryBuilder::<Postgres>::new(
                     "INSERT INTO session_paths (session_id, kind, path) ",
@@ -771,7 +773,7 @@ impl CoordStore for PgCoordStore {
                         .push_bind(kind.as_str())
                         .push_bind(p);
                 });
-                q.build().execute(&mut *tx).await.map_err(storage)?;
+                q.build().execute(&mut *tx).await.map_err(pg_storage)?;
             }
         }
         sqlx::query(
@@ -782,20 +784,24 @@ impl CoordStore for PgCoordStore {
         .bind(s.last_seen)
         .execute(&mut *tx)
         .await
-        .map_err(storage)?;
-        tx.commit().await.map_err(storage)?;
+        .map_err(pg_storage)?;
+        tx.commit().await.map_err(pg_storage)?;
         Ok((s, starting))
     }
 
     async fn get_session(&self, id: u64) -> Result<Option<Session>> {
-        let mut conn = self.pool("session_get").acquire().await.map_err(storage)?;
+        let mut conn = self
+            .pool("session_get")
+            .acquire()
+            .await
+            .map_err(pg_storage)?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} {FROM} WHERE s.id = $1 AND s.repo_id = 1"
         )))
         .bind(to_i64(id))
         .fetch_optional(&mut *conn)
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         let Some(row) = row else { return Ok(None) };
         Ok(pg_paths(&mut conn, vec![row.session()?]).await?.pop())
     }
@@ -846,8 +852,12 @@ impl CoordStore for PgCoordStore {
         }
         q.push(" ORDER BY s.id DESC LIMIT ")
             .push_bind(to_i64(f.limit as u64));
-        let mut conn = self.pool("session_list").acquire().await.map_err(storage)?;
-        let rows = q.build().fetch_all(&mut *conn).await.map_err(storage)?;
+        let mut conn = self
+            .pool("session_list")
+            .acquire()
+            .await
+            .map_err(pg_storage)?;
+        let rows = q.build().fetch_all(&mut *conn).await.map_err(pg_storage)?;
         let sessions = rows
             .iter()
             .map(SessionRow::session)
@@ -873,7 +883,7 @@ impl CoordStore for PgCoordStore {
         .bind(bytes(end.if_head))
         .execute(self.pool("session_end"))
         .await
-        .map_err(storage)?
+        .map_err(pg_storage)?
         .rows_affected();
         Ok(n == 1)
     }
@@ -888,7 +898,7 @@ impl CoordStore for PgCoordStore {
         .bind(bytes(Some(from)))
         .execute(self.pool("session_head"))
         .await
-        .map_err(storage)?
+        .map_err(pg_storage)?
         .rows_affected();
         Ok(n == 1)
     }
@@ -918,7 +928,7 @@ impl CoordStore for PgCoordStore {
         .bind(ats)
         .execute(self.pool("session_beat"))
         .await
-        .map_err(storage)?
+        .map_err(pg_storage)?
         .rows_affected();
         Ok(n)
     }
@@ -938,7 +948,7 @@ impl CoordStore for PgCoordStore {
         .bind(limit)
         .execute(self.pool("session_sweep"))
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         // Expiry reads the beats index: old beats are only those of live
         // sessions and of sessions that ended within a day.
         let expired = sqlx::query(
@@ -951,7 +961,7 @@ impl CoordStore for PgCoordStore {
         .bind(limit)
         .execute(self.pool("session_sweep"))
         .await
-        .map_err(storage)?
+        .map_err(pg_storage)?
         .rows_affected();
         let paths_deleted = sqlx::query(
             "DELETE FROM session_paths WHERE (session_id, kind, path) IN \
@@ -963,7 +973,7 @@ impl CoordStore for PgCoordStore {
         .bind(limit)
         .execute(self.pool("session_sweep"))
         .await
-        .map_err(storage)?
+        .map_err(pg_storage)?
         .rows_affected();
         let beats_deleted = sqlx::query(
             "DELETE FROM session_beats WHERE session_id IN \
@@ -974,7 +984,7 @@ impl CoordStore for PgCoordStore {
         .bind(limit)
         .execute(self.pool("session_sweep"))
         .await
-        .map_err(storage)?
+        .map_err(pg_storage)?
         .rows_affected();
         // One statement: the delete re-checks `ended` on each row it
         // locks, so a session revived since the scan is kept.
@@ -990,7 +1000,7 @@ impl CoordStore for PgCoordStore {
         .bind(limit)
         .fetch_one(self.pool("session_sweep"))
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         Ok(SweepReport {
             expired,
             paths_deleted,
@@ -1007,7 +1017,7 @@ impl CoordStore for PgCoordStore {
         .bind(to_i64(cap as u64))
         .fetch_one(self.pool("session_count"))
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         Ok(n as u64)
     }
 
@@ -1056,7 +1066,7 @@ impl CoordStore for PgCoordStore {
             .bind(to_i64(q.limit as u64))
             .fetch_all(self.pool("session_near"))
             .await
-            .map_err(storage)?;
+            .map_err(pg_storage)?;
         let mut out = near_rows(&rows)?;
         NearQuery::order(&order_exact, &mut out);
         Ok(out)
@@ -1068,7 +1078,7 @@ impl CoordStore for PgCoordStore {
         }
         n.check()?;
         check_anchor_schema(n, self.note_anchors)?;
-        let mut tx = begin(self.pool("note_add")).await.map_err(storage)?;
+        let mut tx = begin(self.pool("note_add")).await.map_err(pg_storage)?;
         note_lock(&mut tx, &n.principal).await?;
         if let Some(old) = n.supersedes {
             let row: Option<(String, String)> = sqlx::query_as(
@@ -1079,7 +1089,7 @@ impl CoordStore for PgCoordStore {
             .await
             .map_err(note_err)?;
             let found = match &row {
-                Some((p, s)) => Some((p.as_str(), NoteState::parse(s).map_err(storage)?)),
+                Some((p, s)) => Some((p.as_str(), NoteState::parse(s).map_err(pg_storage)?)),
                 None => None,
             };
             check_supersede(old, found, &n.principal)?;
@@ -1155,7 +1165,7 @@ impl CoordStore for PgCoordStore {
         .bind(to_i64(id))
         .fetch_optional(self.pool("note_get"))
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         row.as_ref().map(NoteRow::note).transpose()
     }
 
@@ -1171,7 +1181,7 @@ impl CoordStore for PgCoordStore {
             .build()
             .fetch_all(self.pool("note_list"))
             .await
-            .map_err(storage)?;
+            .map_err(pg_storage)?;
         rows.iter().map(NoteRow::note).collect()
     }
 
@@ -1187,7 +1197,7 @@ impl CoordStore for PgCoordStore {
             .build()
             .fetch_all(self.pool("note_at"))
             .await
-            .map_err(storage)?;
+            .map_err(pg_storage)?;
         rows.iter().map(NoteRow::note).collect()
     }
 
@@ -1203,13 +1213,13 @@ impl CoordStore for PgCoordStore {
                 .build()
                 .execute(self.pool("note_change"))
                 .await
-                .map_err(storage)?
+                .map_err(pg_storage)?
                 .rows_affected();
             return Ok(n == 1);
         };
         // A report counts the reporter's hidden notes in the same
         // transaction as it hides one, so the cap holds.
-        let mut tx = begin(self.pool("note_change")).await.map_err(storage)?;
+        let mut tx = begin(self.pool("note_change")).await.map_err(pg_storage)?;
         note_lock(&mut tx, by).await?;
         let hid: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM (SELECT 1 FROM notes WHERE reported_by = $1 AND reported_at > $2 LIMIT $3) t",
@@ -1246,7 +1256,7 @@ impl CoordStore for PgCoordStore {
         .bind(principal)
         .execute(self.pool("note_revoke"))
         .await
-        .map_err(storage)?
+        .map_err(pg_storage)?
         .rows_affected())
     }
 
@@ -1267,7 +1277,7 @@ impl CoordStore for PgCoordStore {
         .bind(ENDORSED_NOTE_TTL_SECS)
         .execute(self.pool("note_unreport"))
         .await
-        .map_err(storage)?
+        .map_err(pg_storage)?
         .rows_affected())
     }
 
@@ -1287,7 +1297,7 @@ impl CoordStore for PgCoordStore {
         .bind(endorser)
         .execute(self.pool("note_unendorse"))
         .await
-        .map_err(storage)?
+        .map_err(pg_storage)?
         .rows_affected())
     }
 
@@ -1308,7 +1318,7 @@ impl CoordStore for PgCoordStore {
             .bind(to_i64(limit as u64))
             .execute(self.pool("note_sweep"))
             .await
-            .map_err(storage)?
+            .map_err(pg_storage)?
             .rows_affected();
         }
         Ok(r)
@@ -1324,7 +1334,9 @@ impl CoordStore for PgCoordStore {
         // The lock makes the transactions that hand out `seq` commit one at
         // a time, in that order: a reader that has seen `seq` N has seen
         // every committed event below it, and none below it commits later.
-        let mut tx = begin(self.pool("events_append")).await.map_err(storage)?;
+        let mut tx = begin(self.pool("events_append"))
+            .await
+            .map_err(pg_storage)?;
         events_lock(&mut tx, "pg_advisory_xact_lock").await?;
         let mut top = 0;
         for chunk in events.chunks(PG_EVENTS_PER_INSERT) {
@@ -1350,7 +1362,7 @@ impl CoordStore for PgCoordStore {
         .bind(to_i64(limit as u64))
         .fetch_all(self.pool("events_after"))
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         rows.iter().map(EventRow::event).collect()
     }
 
@@ -1360,7 +1372,9 @@ impl CoordStore for PgCoordStore {
         }
         // Shared, so it waits for an append in flight: the sequence's value
         // read after it is committed, never a `seq` still to commit.
-        let mut tx = begin(self.pool("events_bounds")).await.map_err(storage)?;
+        let mut tx = begin(self.pool("events_bounds"))
+            .await
+            .map_err(pg_storage)?;
         events_lock(&mut tx, "pg_advisory_xact_lock_shared").await?;
         let (oldest, newest, epoch): (Option<i64>, i64, String) = sqlx::query_as(
             "SELECT (SELECT MIN(seq) FROM events), \
@@ -1387,7 +1401,7 @@ impl CoordStore for PgCoordStore {
                 .bind(to_i64(limit as u64))
                 .fetch_all(self.pool("events_sweep"))
                 .await
-                .map_err(storage)?;
+                .map_err(pg_storage)?;
         let Some((_, last)) = sweep_prefix(&rows, cutoff) else {
             return Ok(0);
         };
@@ -1395,7 +1409,7 @@ impl CoordStore for PgCoordStore {
             .bind(last)
             .execute(self.pool("events_sweep"))
             .await
-            .map_err(storage)?
+            .map_err(pg_storage)?
             .rows_affected())
     }
 }
@@ -1410,7 +1424,7 @@ fn near_rows<R: SessionRow>(rows: &[R]) -> Result<Vec<NearRow>> {
         if seen.insert((session.id, kind.clone(), path.clone())) {
             out.push(NearRow {
                 session,
-                kind: PathKind::parse(&kind).map_err(storage)?,
+                kind: PathKind::parse(&kind).map_err(pg_storage)?,
                 path,
             });
         }
