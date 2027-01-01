@@ -10,11 +10,14 @@ use std::time::{Duration, Instant};
 
 use common::Mock;
 use leep_cli::cache::Cache;
+use leep_cli::client::new_land_id;
 use leep_cli::commands::commit::{self, CommitArgs};
 use leep_cli::commands::init::{self, InitArgs};
 use leep_cli::commands::land::{self, LandArgs};
 use leep_cli::commands::Ctx;
+use leep_cli::error::CliError;
 use leep_cli::fmt::short;
+use leep_cli::state::PendingLand;
 use leep_core::stdout::capture;
 use leep_core::{ChangesetId, FileKind};
 use serde_json::{json, Value};
@@ -184,6 +187,100 @@ fn a_stuck_lookup_after_the_land_does_not_hold_it_up() {
                 "{text}"
             );
         }
+    }
+}
+
+/// How the mock fails the ref reads around a land.
+#[derive(Clone, Copy, Debug)]
+enum RefFault {
+    Status(u16),
+    Cut,
+}
+
+impl Wc {
+    fn fail_ref_reads(&self, fault: RefFault) {
+        let mut d = self.mock.data.lock().unwrap();
+        d.feature_headers = true;
+        d.land_ids = true;
+        match fault {
+            RefFault::Status(s) => d.ref_reads_fail = Some(s),
+            RefFault::Cut => d.ref_reads_cut = true,
+        }
+    }
+
+    fn land_err(&mut self, target: &str, create: bool) -> CliError {
+        let args = LandArgs {
+            target_ref: Some(target.into()),
+            create,
+            check: false,
+        };
+        let (r, _) = capture::output(|| land::run(&mut self.ctx, &args));
+        r.unwrap_err()
+    }
+
+    fn lands_sent(&self) -> usize {
+        let d = self.mock.data.lock().unwrap();
+        d.requests.iter().filter(|r| *r == "POST /v1/land").count()
+    }
+}
+
+const MAY_HAVE: [&str; 3] = [
+    "may have been carried out",
+    "may or may not have been carried out",
+    "land id is kept",
+];
+
+/// The ref read before a land with `--create` is not the land: whatever
+/// its error, nothing of this run was carried out, so the error is said as
+/// it is and no land id is kept.
+#[test]
+fn a_failed_read_before_a_create_is_not_a_lost_land() {
+    for fault in [RefFault::Status(503), RefFault::Status(500), RefFault::Cut] {
+        let mut w = wc(1);
+        w.fail_ref_reads(fault);
+        let e = w.land_err("topic", true);
+        assert_eq!(w.lands_sent(), 0, "{fault:?}");
+        let said = format!("{e} {}", e.hint().unwrap_or_default());
+        assert_absent(&said, &MAY_HAVE);
+        assert!(w.ctx.wc.state.pending_land.is_none(), "{fault:?}: {said}");
+    }
+}
+
+/// The same for the refs read after a land refused for a missing `main`:
+/// the land was refused, so nothing was done.
+#[test]
+fn a_failed_read_after_a_missing_ref_is_not_a_lost_land() {
+    for fault in [RefFault::Status(503), RefFault::Cut] {
+        let mut w = wc(1);
+        w.mock.data.lock().unwrap().refs.remove("main");
+        w.fail_ref_reads(fault);
+        let e = w.land_err("main", false);
+        assert_eq!(w.lands_sent(), 1, "{fault:?}");
+        let said = format!("{e} {}", e.hint().unwrap_or_default());
+        assert_absent(&said, &MAY_HAVE);
+        assert!(w.ctx.wc.state.pending_land.is_none(), "{fault:?}: {said}");
+    }
+}
+
+/// An id an earlier run left stays through such a read's error, and the
+/// hint says so: only the server can say what came of that run's land.
+#[test]
+fn a_failed_read_keeps_an_id_an_earlier_run_left() {
+    for fault in [RefFault::Status(503), RefFault::Cut] {
+        let mut w = wc(1);
+        let pending = PendingLand {
+            changeset: *w.stack.last().unwrap(),
+            target_ref: "topic".into(),
+            land_id: new_land_id(),
+        };
+        w.ctx.wc.state.pending_land = Some(pending.clone());
+        w.ctx.wc.save_state().unwrap();
+        w.fail_ref_reads(fault);
+        let e = w.land_err("topic", true);
+        assert_eq!(w.lands_sent(), 0, "{fault:?}");
+        let hint = e.hint().unwrap_or_default().to_string();
+        assert!(hint.contains("land id is kept"), "{fault:?}: {hint}");
+        assert_eq!(w.ctx.wc.state.pending_land, Some(pending), "{fault:?}");
     }
 }
 

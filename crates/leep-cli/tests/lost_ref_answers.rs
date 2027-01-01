@@ -314,7 +314,7 @@ fn a_timed_out_write_may_have_been_done() {
         "{err}"
     );
     assert!(
-        err.contains("the server stopped the request at its time limit"),
+        err.contains("the request was stopped at a time limit (the server's, or that of"),
         "{err}"
     );
     assert!(!err.contains("was lost"), "{err}");

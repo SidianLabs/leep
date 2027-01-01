@@ -1033,7 +1033,7 @@ was refused before anything was done, takes the key back out: a 4xx but
 a 408, a 429 or 503 with `Leep-Refused`, or an answer from something in
 front of the server below 500 (a gateway's 401, 403 or 404, or its
 redirect to a login page). After a 500 or more without that header, or a
-408 (the server stops a request at its time limit wherever it is), the
+408 (a time limit of the server's, or of something in front of it), the
 session may have been written, so the key stays and the hint says so. If
 the working copy cannot be saved without the key after a refusal, the
 refusal is shown with a hint that the key is still kept. `leep session end`
@@ -4331,18 +4331,24 @@ that ends on a 409 (`conflict`, retryable) says the same: with several
 servers the 409 speaks for the last try only, and the id is kept. A land
 that never reached the server (the connection was refused) says only that.
 
-leep-server's own 5xx or 408 to a land is said as what it is: the server
-reported an error, or stopped the request at its time limit, and the land
-may or may not have been carried out. The id is kept the same way, and the
-same `leep land` again settles it.
+leep-server's own 5xx to a land, or a 408 from it or from something in
+front of it, is said as what it is: the server reported an error, or the
+request was stopped at a time limit (the server's, or that of something in
+front of it), and the land may or may not have been carried out. The id is
+kept the same way, and the same `leep land` again settles it. A read that
+is not the land fails as it is, with no such words and no id kept: the ref
+read before a land with `--create`, or the refs read after a land refused
+for a missing ref. Nothing of that run was carried out; an id an earlier
+run left stays.
 
 A read (a GET) that leep-server answers 503 with a `Retry-After` and without
-`Leep-Refused` (code `unavailable`: it cannot reach its database) waits the
-stated time, at most 10 s, says so on stderr without `--json` (`the server
-is unavailable for now (often its database); trying again in 2.1s`) and is
-sent once more; a second such answer is the error. A write is not sent again, and neither is a
-read of a client that must not wait (the MCP server, and the reads that only
-add to a command's output).
+`Leep-Refused` (code `unavailable`: it cannot reach its database) waits
+about the stated time (that and up to half again, so that many clients do
+not come back at once; at most 10 s), says so on stderr without `--json`
+(`the server is unavailable for now (often its database); trying again in
+2.1s`) and is sent once more; a second such answer is the error. A write is
+not sent again, and neither is a read of a client that must not wait (the
+MCP server, and the reads that only add to a command's output).
 
 Once a land is known to be done, `leep land` says so on stderr (`landed
 <id> on main; now bringing the working copy to it`) before it moves the
@@ -4351,7 +4357,8 @@ that only add to its report (the head a rebased land was replayed onto, the
 revert lookup for members left out, whether the land ended a session) share
 10 s. What they could not read is said (`note: the land is done, but the
 server did not answer in time ...`), and the land exits 0. `--json` prints
-the same one document.
+the same one document; a field that needs such a read
+(`skipped_reverted_by`) is then absent.
 
 `code` values are stable; new ones may be added. `retryable` says whether
 running the same command again can succeed. Commands that finish with

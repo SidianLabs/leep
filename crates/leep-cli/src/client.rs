@@ -1371,8 +1371,16 @@ impl Client {
             .map_err(unsent)?;
         let mut limit = limit_of(&mut built);
         // A client with a time limit for all its requests ([`Client::until`]).
+        // With none of it left the request is not sent: a timeout of zero
+        // must not read as no limit.
         if self.until.is_some() {
             limit = self.left(limit);
+            if limit.is_zero() {
+                return Err(unsent(CliError::new(
+                    ErrorKind::Timeout,
+                    "not sent: the time allowed for it was already spent",
+                )));
+            }
             *built.timeout_mut() = Some(limit);
         }
         let read = built.method() == reqwest::Method::GET;
@@ -8072,19 +8080,41 @@ mod tests {
 
     /// [`Client::until`] cuts off an ordinary request too, not only a
     /// download: a land's report must not wait on a server that is stuck.
+    /// With nothing left of it, the request is not sent at all.
     #[test]
     fn a_time_limit_cuts_off_a_request_that_gets_no_answer() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let conns = Arc::new(AtomicUsize::new(0));
+        let seen = conns.clone();
         std::thread::spawn(move || {
             let mut held = Vec::new();
             for conn in listener.incoming() {
+                seen.fetch_add(1, Ordering::SeqCst);
                 held.push(conn);
             }
         });
+        let id = ChangesetId(Hash::of_blob(b"x"));
+        let past = std::time::Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        let e = Client::new(&url)
+            .until(past)
+            .get_changeset(&id)
+            .unwrap_err();
+        assert!(
+            past.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            past.elapsed()
+        );
+        assert_eq!(
+            (e.kind(), e.delivery()),
+            (ErrorKind::Timeout, Delivery::NotSent)
+        );
+        assert_eq!(e.unsure(), None);
+        assert_eq!(conns.load(Ordering::SeqCst), 0);
+
         let started = std::time::Instant::now();
         let c = Client::new(&url).until(started + Duration::from_millis(300));
-        let id = ChangesetId(Hash::of_blob(b"x"));
         c.get_changeset(&id).unwrap_err();
         assert!(
             started.elapsed() < Duration::from_secs(20),

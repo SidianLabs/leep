@@ -1099,7 +1099,20 @@ pub(super) fn land_creating(
         });
         r.map_err(|e| hint_policy(e, target_ref))
     };
-    let result = land_creating_with(ctx, target_ref, create, land);
+    let result = match land_creating_with(ctx, target_ref, create, land) {
+        Ok(r) => Ok(r),
+        Err(LandFailed::Land(e)) => Err(e),
+        // Nothing of this run may have been carried out: as when nothing
+        // was sent, only an id an earlier run left stays.
+        Err(LandFailed::Read(e)) => {
+            if !kept {
+                ctx.wc.state.pending_land = None;
+                ctx.wc.save_state()?;
+                return Err(e);
+            }
+            return Err(still_kept_hint(e, base, target_ref, squash));
+        }
+    };
     // An answer ends this land. An error keeps its id whenever the land may
     // have been carried out, so the next `leep land` resends it under it.
     if !result.as_ref().is_err_and(|e| outcome_unknown(e, kept)) {
@@ -1132,8 +1145,9 @@ fn outcome_unknown(e: &CliError, kept: bool) -> bool {
 /// A land that may have been carried out though its answer was lost (a
 /// timeout, a dropped connection, a 5xx, also from a gateway in front, or
 /// an answer cut short) says so, and when running it again is safe; after
-/// leep-server's own 5xx or 408 it says that the server reported an error
-/// or stopped the request, not that the answer was lost. Not when no
+/// leep-server's own 5xx, or a 408 from it or from something in front, it
+/// says that the server reported an error or that the request was stopped
+/// at a time limit, not that the answer was lost. Not when no
 /// attempt was sent (every connection refused): then the error's own
 /// hint, to check the URL, stands. The id stays in this working copy
 /// for this commit and ref ([`pending_land_id`]): a server that records
@@ -1195,7 +1209,8 @@ fn answer_lost(
             Some(Unsure::ServerError) => "the server reported an error, and the land may or \
                                           may not have been carried out"
                 .into(),
-            Some(Unsure::TimedOut) => "the server stopped the request at its time limit, and \
+            Some(Unsure::TimedOut) => "the request was stopped at a time limit (the \
+                                       server's, or that of something in front of it), and \
                                        the land may or may not have been carried out"
                 .into(),
             Some(Unsure::Lost) | None => {
@@ -1331,10 +1346,14 @@ pub(super) fn land_creating_with(
     target_ref: &str,
     create: bool,
     land: impl Fn(bool) -> Result<LandReply>,
-) -> Result<(LandReply, bool)> {
+) -> std::result::Result<(LandReply, bool), LandFailed> {
     // Whether `--create` will create or just land: asked only when it may.
     let existed = if create {
-        ctx.client.get_ref(target_ref)?.target.is_some()
+        ctx.client
+            .get_ref(target_ref)
+            .map_err(LandFailed::Read)?
+            .target
+            .is_some()
     } else {
         true
     };
@@ -1345,22 +1364,39 @@ pub(super) fn land_creating_with(
         }
         Err(e) if missing_ref(&e) => {
             if target_ref == "main" {
-                let refs = ctx.client.refs()?.refs;
+                let refs = ctx.client.refs().map_err(LandFailed::Read)?.refs;
                 if refs.is_empty() {
-                    let resp = land(true)?;
+                    let resp = land(true).map_err(LandFailed::Land)?;
                     let created = landed(&resp.answer);
                     return Ok((resp, created));
                 }
                 // Another client's first land got there in between.
                 if refs.contains_key("main") {
-                    return Ok((land(false)?, false));
+                    return Ok((land(false).map_err(LandFailed::Land)?, false));
                 }
             }
-            Err(e.with_hint(format!(
+            Err(LandFailed::Land(e.with_hint(format!(
                 "`leep land --ref {target_ref} --create` creates it; `leep branch` lists branches"
-            )))
+            ))))
         }
-        Err(e) => Err(e),
+        Err(e) => Err(LandFailed::Land(e)),
+    }
+}
+
+/// How [`land_creating_with`] failed: on the land itself, or on a read that
+/// is not the land (the ref before a land with `--create`, the refs after
+/// a land refused for a missing ref). After such a read this run has
+/// carried out nothing, whatever the read's error.
+pub(super) enum LandFailed {
+    Land(CliError),
+    Read(CliError),
+}
+
+impl LandFailed {
+    pub(super) fn error(self) -> CliError {
+        match self {
+            LandFailed::Land(e) | LandFailed::Read(e) => e,
+        }
     }
 }
 
@@ -2151,7 +2187,10 @@ mod tests {
         for (status, words) in [
             (500, "the server reported an error"),
             (503, "the server reported an error"),
-            (408, "the server stopped the request at its time limit"),
+            (
+                408,
+                "the request was stopped at a time limit (the server's, or that of",
+            ),
         ] {
             let e = CliError::server("unavailable")
                 .with_http_status(status)

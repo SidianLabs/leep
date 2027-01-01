@@ -170,8 +170,8 @@ fn a_timed_out_start_keeps_the_key() {
     let key = env.kept().expect("kept after a 408");
     assert!(
         err.contains(
-            "the server stopped the request at its time limit, and the session may or may not \
-             have been started"
+            "the request was stopped at a time limit (the server's, or that of something in \
+             front of it), and the session may or may not have been started"
         ),
         "{err}"
     );

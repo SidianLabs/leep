@@ -342,6 +342,10 @@ pub struct Data {
     pub busy_retry_after: Option<u64>,
     /// Pauses of [`BlobFault::StallOnce`] answers that are over.
     pub stalls_ended: usize,
+    /// Answer `GET /v1/refs` and `GET /v1/refs/{name}` with this status.
+    pub ref_reads_fail: Option<u16>,
+    /// Cut the answers of those reads halfway, like a lost connection.
+    pub ref_reads_cut: bool,
     /// Advertise `land-id`, and answer a land whose id was seen with that
     /// land's result (ADR 0057).
     pub land_ids: bool,
@@ -1010,6 +1014,15 @@ fn status_err(status: u16) -> (StatusCode, Json<ErrorResponse>) {
     (code, Json(body))
 }
 
+/// A failed ref read, as a server that cannot reach its database answers
+/// (without `Retry-After`, so a client asks once).
+fn ref_read_failure(status: u16) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut body = ErrorResponse::new("the database is unavailable");
+    body.code = Some("unavailable".into());
+    (StatusCode::from_u16(status).unwrap(), Json(body)).into_response()
+}
+
 fn status_answer(status: u16) -> axum::response::Response {
     use axum::response::IntoResponse;
     status_err(status).into_response()
@@ -1370,6 +1383,21 @@ async fn get_ref(State(s): State<Shared>, Path(name): Path<String>) -> axum::res
     if let (Some(d), true) = (overlaps_delay, name.ends_with("/overlaps")) {
         tokio::time::sleep(d).await;
     }
+    let (fail, cut) = {
+        let d = s.lock().unwrap();
+        (d.ref_reads_fail, d.ref_reads_cut)
+    };
+    if let Some(status) = fail {
+        return ref_read_failure(status);
+    }
+    if cut {
+        let whole = Json(RefResponse {
+            name: name.clone(),
+            target: None,
+        })
+        .into_response();
+        return cut_body(whole).await;
+    }
     let d = s.lock().unwrap();
     if let (Some(base), Some(notices)) = (name.strip_suffix("/overlaps"), &d.review_overlaps) {
         if let Some(head) = d.refs.get(base).copied() {
@@ -1385,14 +1413,27 @@ async fn get_ref(State(s): State<Shared>, Path(name): Path<String>) -> axum::res
     Json(RefResponse { name, target }).into_response()
 }
 
-async fn list_refs(State(s): State<Shared>) -> Json<RefsResponse> {
+async fn list_refs(State(s): State<Shared>) -> axum::response::Response {
+    use axum::response::IntoResponse;
     let delay = s.lock().unwrap().refs_delay;
     if let Some(t) = delay {
         tokio::time::sleep(t).await;
     }
-    Json(RefsResponse {
+    let (fail, cut) = {
+        let d = s.lock().unwrap();
+        (d.ref_reads_fail, d.ref_reads_cut)
+    };
+    if let Some(status) = fail {
+        return ref_read_failure(status);
+    }
+    let whole = Json(RefsResponse {
         refs: s.lock().unwrap().refs.clone(),
     })
+    .into_response();
+    if cut {
+        return cut_body(whole).await;
+    }
+    whole
 }
 
 /// Mirrors the server's ref rules: valid names, and tags never move.

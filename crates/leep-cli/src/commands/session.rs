@@ -310,8 +310,9 @@ pub fn declare_session(
                          been started"
                     }
                     Some(Unsure::TimedOut) => {
-                        "the server stopped the request at its time limit, and the session may \
-                         or may not have been started"
+                        "the request was stopped at a time limit (the server's, or that of \
+                         something in front of it), and the session may or may not have been \
+                         started"
                     }
                     // Certainly not started: the key names nothing.
                     None => {

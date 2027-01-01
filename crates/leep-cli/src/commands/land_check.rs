@@ -238,7 +238,7 @@ pub fn plain(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         })
     };
     let (reply, created) = land::land_creating_with(ctx, &target_ref, args.create, check)
-        .map_err(|e| refused(ctx, e, &target_ref, None))?;
+        .map_err(|e| refused(ctx, e.error(), &target_ref, None))?;
     if ctx.json {
         let mut v = check_json(&reply, &target_ref)?;
         if created {
