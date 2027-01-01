@@ -424,7 +424,7 @@ fn run_mirror(cmd: MirrorCmd) -> Result<i32> {
             let client = leep_cli::client::Client::with_token(&a.server, token.as_deref());
             let mut m = mirror::Mirror::prepare(cfg, &client)?;
             if a.once {
-                m.agree_git_style(Some(mirror::ONCE_WAIT))?;
+                m.agree_git_style(Some(mirror::ONCE_WAIT), &mirror::status::Wake::default())?;
                 return Ok(if m.run_once() { 0 } else { 1 });
             }
             let wake = std::sync::Arc::new(mirror::status::Wake::default());
@@ -434,7 +434,7 @@ fn run_mirror(cmd: MirrorCmd) -> Result<i32> {
                 eprintln!("leep-git mirror: serving /metrics, /status and /poke on {local}");
             }
             // Served while it waits for the server, so /status says why.
-            m.agree_git_style(None)?;
+            m.agree_git_style(None, &wake)?;
             m.run(&wake)
         }
     }

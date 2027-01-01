@@ -25,20 +25,30 @@ pub fn redact(text: &str) -> String {
 pub enum PushOutcome {
     Ok,
     Rejected(String),
-    /// The remote took the push but could not update the ref: a lock file
-    /// or a file system problem there, not a refusal ([`not_updated`]).
+    /// The remote could not lock the ref: a lock file was left there, not a
+    /// refusal ([`lock_left_behind`]). Holds the remote's own line.
     NotUpdated(String),
     Failed(String),
 }
 
-/// Whether a rejection's reason is the remote failing to update the ref
-/// rather than refusing it: git's own words for a ref it could not lock or
-/// write. Matched narrowly, so a hook or a protected branch (`... hook
-/// declined`) and every other policy refusal stays a refusal.
-pub fn not_updated(reason: &str) -> bool {
-    let r = reason.trim();
-    let r = r.strip_prefix("[remote rejected]").unwrap_or(r).trim();
-    matches!(r, "(failed to update ref)" | "(failed to lock)") || r.starts_with("(cannot lock ref ")
+/// The remote's own line when it could not write `git_ref` because a lock
+/// file was left there (a git process that crashed, or one still running).
+/// git's status line says `(failed to update ref)` for that and for races
+/// alike (the ref moved or appeared during the push, "is at X but expected
+/// Y", "reference already exists") and for a name clash; only the remote's
+/// `cannot lock ref` line tells them apart, so only a lock file counts.
+pub fn lock_left_behind(status: &str, stderr: &str, git_ref: &str) -> Option<String> {
+    let s = status.trim();
+    let s = s.strip_prefix("[remote rejected]").unwrap_or(s).trim();
+    if !matches!(s, "(failed to update ref)" | "(failed to lock)") {
+        return None;
+    }
+    let want = format!("cannot lock ref '{git_ref}': Unable to create '");
+    stderr
+        .lines()
+        .map(|l| l.trim().trim_start_matches("remote:").trim())
+        .find(|l| l.contains(&want) && l.ends_with(".lock': File exists."))
+        .map(String::from)
 }
 
 /// The mirror's local bare repository and the remote it pushes to.
@@ -214,16 +224,10 @@ impl Remote {
         Ok(match line {
             Some(l) if l.starts_with('!') => {
                 let why = l.split('\t').nth(2).unwrap_or("rejected").to_string();
-                let lock = not_updated(&why);
-                let why = if err.is_empty() {
-                    why
-                } else {
-                    format!("{why}: {}", last_line(&err))
-                };
-                if lock {
-                    PushOutcome::NotUpdated(why)
-                } else {
-                    PushOutcome::Rejected(why)
+                match lock_left_behind(&why, &err, git_ref) {
+                    Some(line) => PushOutcome::NotUpdated(line),
+                    None if err.is_empty() => PushOutcome::Rejected(why),
+                    None => PushOutcome::Rejected(format!("{why}: {}", last_line(&err))),
                 }
             }
             Some(_) if ok => PushOutcome::Ok,
@@ -338,30 +342,57 @@ fn parse_ls_remote(
 mod tests {
     use super::*;
 
-    /// An annotated tag counts as the commit it names; a lightweight tag and
-    /// a branch as listed; refs not asked for are left out.
+    /// git 2.39's words: a lock file left on the remote, and the races and
+    /// the name clash that get the same status line.
     #[test]
-    fn only_a_ref_the_remote_could_not_write_is_not_updated() {
-        for r in [
-            "[remote rejected] (failed to update ref)",
-            "[remote rejected] (failed to lock)",
-            "[remote rejected] (cannot lock ref 'refs/heads/main': Unable to create lock)",
+    fn only_a_lock_file_left_on_the_remote_is_not_updated() {
+        let status = "[remote rejected] (failed to update ref)";
+        let lock = "remote: error: cannot lock ref 'refs/heads/main': Unable to create \
+                    '/srv/r.git/./refs/heads/main.lock': File exists.        \n\
+                    remote: \n\
+                    remote: Another git process seems to be running in this repository, e.g.\n\
+                    error: failed to push some refs to '/srv/r.git'\n";
+        assert_eq!(
+            lock_left_behind(status, lock, "refs/heads/main").as_deref(),
+            Some(
+                "error: cannot lock ref 'refs/heads/main': Unable to create \
+                 '/srv/r.git/./refs/heads/main.lock': File exists."
+            )
+        );
+        // Another ref's lock is not this ref's.
+        assert_eq!(lock_left_behind(status, lock, "refs/heads/ma"), None);
+        for err in [
+            "remote: error: cannot lock ref 'refs/heads/main': is at \
+             683d5af02e2b437e781c6f00ce838dea55a6af7c but expected \
+             71e71c7f5cf2288ac0bea70d7adbdc98dbcbaa47        \n",
+            "remote: error: cannot lock ref 'refs/heads/main': reference already exists        \n",
+            "remote: error: cannot lock ref 'refs/heads/main': 'refs/heads/main/x' exists; \
+             cannot create 'refs/heads/main'        \n",
+            "",
         ] {
-            assert!(not_updated(r), "{r}");
+            assert_eq!(
+                lock_left_behind(status, err, "refs/heads/main"),
+                None,
+                "{err}"
+            );
         }
-        for r in [
+        for status in [
             "[remote rejected] (pre-receive hook declined)",
             "[remote rejected] (protected branch hook declined)",
-            "[remote rejected] (hook declined)",
             "[rejected] (non-fast-forward)",
             "[rejected] (stale info)",
             "[remote rejected] (failed to update ref because a hook said no)",
-            "rejected",
         ] {
-            assert!(!not_updated(r), "{r}");
+            assert_eq!(
+                lock_left_behind(status, lock, "refs/heads/main"),
+                None,
+                "{status}"
+            );
         }
     }
 
+    /// An annotated tag counts as the commit it names; a lightweight tag and
+    /// a branch as listed; refs not asked for are left out.
     #[test]
     fn ls_remote_peels_annotated_tags() {
         let (tag, commit, light, branch) = (

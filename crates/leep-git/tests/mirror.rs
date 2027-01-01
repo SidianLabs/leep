@@ -3609,10 +3609,12 @@ fn a_failed_push_the_remote_does_not_have_stays_an_error() {
 }
 
 /// At start-up a server that cannot be reached yet is waited for, with
-/// `waiting` in the status; a bound gives up with that said; a refusal
-/// ends it at once.
+/// `waiting` in the status; a bound gives up with that said, after a last
+/// try at the deadline; a poke ends a pause; a refusal ends it at once and
+/// clears `waiting`.
 #[test]
 fn start_up_waits_for_a_server_that_cannot_be_reached_and_not_for_a_refusal() {
+    use mirror::status::Wake;
     let f = fixture();
     let leep = Local::new();
     let c1 = leep.native(
@@ -3621,6 +3623,13 @@ fn start_up_waits_for_a_server_that_cannot_be_reached_and_not_for_a_refusal() {
         vec![leep.file("a", "1\n", FileKind::Regular)],
     );
     leep.set_ref("main", c1);
+    let status_file = f.work.join("status.json");
+    let waiting = || {
+        mirror::status::read_status(&status_file)
+            .ok()
+            .and_then(|s| s.waiting)
+    };
+    let outages_left = || leep.style_outages.lock().unwrap().len();
 
     // Without a wait (what tests and `open` use) an outage ends it at once.
     *leep.style_outages.lock().unwrap() = vec![0];
@@ -3628,29 +3637,42 @@ fn start_up_waits_for_a_server_that_cannot_be_reached_and_not_for_a_refusal() {
         .err()
         .unwrap();
     assert!(format!("{e:#}").contains("connection refused"), "{e:#}");
+    assert_eq!(waiting(), None);
 
     // A refused connection, then a 503 (the server's database is away),
-    // then an answer: the mirror goes on.
+    // then an answer: the mirror goes on and `waiting` is cleared.
     *leep.style_outages.lock().unwrap() = vec![503, 0];
     {
         let mut m = mirror::Mirror::prepare(config(&f, false), &leep).unwrap();
-        m.agree_git_style(None).unwrap();
+        m.agree_git_style(None, &Wake::default()).unwrap();
+        assert_eq!(outages_left(), 0);
         assert!(m.status.lock().unwrap().waiting.is_none());
+        assert_eq!(waiting(), None);
         assert!(m.run_once());
     }
 
-    // Still down at the bound: it says so, and the status said it waited.
+    // Still down at the bound: a last try at the deadline, then it says so,
+    // and the status said it waited and for which server. Pauses of 1, 2
+    // and 4s: tries at 0, 1, 3 and (cut short) 4s.
     *leep.style_outages.lock().unwrap() = vec![0; 1000];
     {
-        let mut m = mirror::Mirror::prepare(config(&f, false), &leep).unwrap();
+        let mut cfg = config(&f, false);
+        cfg.max_backoff = Duration::from_secs(300);
+        let mut m = mirror::Mirror::prepare(cfg, &leep).unwrap();
         let started = std::time::Instant::now();
-        let e = m.agree_git_style(Some(Duration::from_secs(2))).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(5));
+        let e = m
+            .agree_git_style(Some(Duration::from_secs(4)), &Wake::default())
+            .unwrap_err();
+        assert!(started.elapsed() >= Duration::from_millis(3900));
+        assert!(started.elapsed() < Duration::from_secs(12));
+        assert_eq!(1000 - outages_left(), 4);
         let text = format!("{e:#}");
-        assert!(text.contains("did not answer within 2s"), "{text}");
-        let s = mirror::status::read_status(&f.work.join("status.json")).unwrap();
-        let waiting = s.waiting.clone().expect("waiting in status.json");
-        assert!(waiting.contains("connection refused"), "{waiting}");
+        assert!(text.contains("did not answer within 4s"), "{text}");
+        assert!(text.contains("check --server"), "{text}");
+        let s = mirror::status::read_status(&status_file).unwrap();
+        let w = s.waiting.clone().expect("waiting in status.json");
+        assert!(w.contains("connection refused"), "{w}");
+        assert!(w.contains("the server at memory"), "{w}");
         let (healthy, problems) = mirror::status_healthy(&s, mirror::status::now());
         assert!(!healthy);
         assert!(
@@ -3661,20 +3683,174 @@ fn start_up_waits_for_a_server_that_cannot_be_reached_and_not_for_a_refusal() {
         );
     }
 
-    // A refusal (a bad token, a wrong setting) is not waited for.
-    leep.style_outages.lock().unwrap().clear();
+    // A poke ends a pause: six outages would take 1+2+4+8+15+15s.
+    *leep.style_outages.lock().unwrap() = vec![0; 6];
+    {
+        let mut cfg = config(&f, false);
+        cfg.max_backoff = Duration::from_secs(300);
+        let mut m = mirror::Mirror::prepare(cfg, &leep).unwrap();
+        let wake = std::sync::Arc::new(Wake::default());
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let poker = {
+            let (wake, done) = (wake.clone(), done.clone());
+            std::thread::spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    wake.poke();
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        m.agree_git_style(None, &wake).unwrap();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        poker.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    // A --max-backoff of 0 still pauses 1s between tries.
+    *leep.style_outages.lock().unwrap() = vec![0; 2];
+    {
+        let mut cfg = config(&f, false);
+        cfg.max_backoff = Duration::ZERO;
+        let mut m = mirror::Mirror::prepare(cfg, &leep).unwrap();
+        let started = std::time::Instant::now();
+        m.agree_git_style(None, &Wake::default()).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(1900));
+    }
+
+    // A refusal (a bad token, a wrong setting) is not waited for, and ends a
+    // wait with `waiting` cleared in the file.
+    *leep.style_outages.lock().unwrap() = vec![0];
     *leep.refuse_style.lock().unwrap() = Some("401: unknown token".into());
     let mut m = mirror::Mirror::prepare(config(&f, false), &leep).unwrap();
-    let started = std::time::Instant::now();
-    let e = m.agree_git_style(None).unwrap_err();
-    assert!(started.elapsed() < Duration::from_millis(500));
+    let e = m.agree_git_style(None, &Wake::default()).unwrap_err();
     assert!(format!("{e:#}").contains("unknown token"), "{e:#}");
+    assert_eq!(outages_left(), 0);
+    assert_eq!(waiting(), None);
+    assert!(m.status.lock().unwrap().waiting.is_none());
+
+    // At once: nothing was waited for, so nothing says so.
+    let e = m.agree_git_style(None, &Wake::default()).unwrap_err();
+    assert!(format!("{e:#}").contains("unknown token"), "{e:#}");
+    assert_eq!(waiting(), None);
 
     // Nor is a server failing the request itself.
     *leep.refuse_style.lock().unwrap() = None;
     *leep.style_outages.lock().unwrap() = vec![500];
-    let started = std::time::Instant::now();
-    let e = m.agree_git_style(None).unwrap_err();
-    assert!(started.elapsed() < Duration::from_millis(500));
+    let e = m.agree_git_style(None, &Wake::default()).unwrap_err();
     assert!(format!("{e:#}").contains("(500)"), "{e:#}");
+    assert_eq!(waiting(), None);
+}
+
+/// A lock file on the remote for a ref's diverged branch: the branch is
+/// pushed, and later deleted, on the git-poll clock once the lock is gone,
+/// not every interval and not after the pause for a ref a person must clear.
+#[test]
+fn a_locked_diverged_branch_is_tried_again_on_the_git_poll_clock() {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(
+        vec![],
+        "one",
+        vec![leep.file("a", "1\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", c1);
+    let mut cfg = config(&f, true);
+    cfg.git_poll = Duration::from_millis(700);
+    cfg.max_backoff = Duration::from_secs(600);
+    let mut m = mirror::Mirror::open(cfg, &leep).unwrap();
+    assert!(m.run_once());
+    clone_human(&f);
+
+    // Both sides move while the diverged branch is locked on the remote.
+    let lock = f.remote.join("refs/heads/leep-diverged/main.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    let agent = leep.native(
+        vec![c1],
+        "agent change",
+        vec![leep.file("agent.txt", "agent\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", agent);
+    write(&f.human, "human.txt", "from git\n");
+    commit(&f.human, "human change");
+    git(&f.human, &["push", "-q", "origin", "main"]);
+    m.cycle();
+    m.cycle();
+    assert_eq!(state(&m, "main").0, RefState::Diverged);
+    assert_eq!(remote_head(&f, "refs/heads/leep-diverged/main"), None);
+
+    std::fs::remove_file(&lock).unwrap();
+    m.cycle();
+    assert_eq!(remote_head(&f, "refs/heads/leep-diverged/main"), None);
+    std::thread::sleep(Duration::from_millis(800));
+    m.cycle();
+    assert!(
+        remote_head(&f, "refs/heads/leep-diverged/main").is_some(),
+        "{:?}",
+        state(&m, "main")
+    );
+
+    // The person merges it while the branch is locked again: the merge
+    // lands, and the branch goes once the lock does, on the same clock.
+    git(&f.human, &["fetch", "-q", "origin"]);
+    git(
+        &f.human,
+        &["merge", "-q", "--no-edit", "origin/leep-diverged/main"],
+    );
+    git(&f.human, &["push", "-q", "origin", "main"]);
+    std::fs::write(&lock, "").unwrap();
+    assert!(m.run_once(), "{:?}", state(&m, "main"));
+    assert!(remote_head(&f, "refs/heads/leep-diverged/main").is_some());
+    std::fs::remove_file(&lock).unwrap();
+    m.cycle();
+    assert!(remote_head(&f, "refs/heads/leep-diverged/main").is_some());
+    std::thread::sleep(Duration::from_millis(800));
+    m.cycle();
+    assert_eq!(remote_head(&f, "refs/heads/leep-diverged/main"), None);
+}
+
+/// A land branch the remote cannot delete for a lock file: plain words in
+/// its status, and deleted on the git-poll clock once the lock is gone.
+#[test]
+fn a_locked_land_branch_is_deleted_on_the_git_poll_clock() {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(
+        vec![],
+        "one",
+        vec![leep.file("a", "1\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", c1);
+    let mut cfg = merge_config(&f);
+    cfg.git_poll = Duration::from_millis(700);
+    cfg.max_backoff = Duration::from_secs(600);
+    let mut m = mirror::Mirror::open(cfg, &leep).unwrap();
+    assert!(m.run_once());
+    clone_human(&f);
+    write(&f.human, "ff.txt", "ff\n");
+    commit(&f.human, "fast-forward land");
+    git(
+        &f.human,
+        &["push", "-q", "origin", "HEAD:refs/heads/leep-land/main/ff"],
+    );
+    let lock = f.remote.join("refs/heads/leep-land/main/ff.lock");
+    std::fs::write(&lock, "").unwrap();
+    m.run_once();
+    let b = land_branch(&m, "leep-land/main/ff").expect("still listed");
+    assert!(b.detail.contains("could not update"), "{}", b.detail);
+    assert!(!b.detail.contains("NotUpdated"), "{}", b.detail);
+    assert!(remote_head(&f, "refs/heads/leep-land/main/ff").is_some());
+
+    std::fs::remove_file(&lock).unwrap();
+    m.cycle();
+    assert!(remote_head(&f, "refs/heads/leep-land/main/ff").is_some());
+    std::thread::sleep(Duration::from_millis(800));
+    m.cycle();
+    assert_eq!(remote_head(&f, "refs/heads/leep-land/main/ff"), None);
+    assert!(land_branch(&m, "leep-land/main/ff").is_none());
 }

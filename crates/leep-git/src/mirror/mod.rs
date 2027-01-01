@@ -77,6 +77,12 @@ pub use status::{read_status, LandBranchStatus, LandState, RefState, RefStatus, 
 pub const CAS_OPERATION: &str = "git-mirror";
 /// How long `--once` waits for an unreachable server at start before it
 /// gives up ([`Mirror::agree_git_style`]); `run` waits as long as it takes.
+/// Longest pause between tries to reach the server at start: a supervisor
+/// used to restart a mirror that exited within seconds, and the running
+/// loop asks again every `--interval`.
+pub const START_PAUSE_MAX: Duration = Duration::from_secs(15);
+
+/// How long `--once` waits for a server it cannot reach at start.
 pub const ONCE_WAIT: Duration = Duration::from_secs(60);
 
 /// Test hook: the mirror aborts, as a SIGKILL would stop it, when it reaches
@@ -828,6 +834,16 @@ struct Tracked {
     /// (a new land, a poke) that is refused again counts no new failure, so
     /// lands coming fast do not drive the backoff to its cap.
     backoff_until: Option<Instant>,
+    /// When to look again at a ref whose diverged branch the remote could
+    /// not write (a lock file), instead of the usual pause for a ref a
+    /// person must clear: the git-poll clock.
+    retry_at: Option<Instant>,
+    /// No try to delete the diverged branch before this (a lock file on the
+    /// remote), so an in-sync ref does not push every interval.
+    side_retry: Option<Instant>,
+    /// What was last logged about the diverged branch, logged again only
+    /// when it changes.
+    side_note: Option<String>,
     /// Set from configuration, or discovered (`--tags`, `--ref-prefix`).
     configured: bool,
     /// The `--ref-prefix` it was discovered under: push-only, and deleted on
@@ -880,6 +896,9 @@ impl Tracked {
             local: None,
             next_try: Instant::now(),
             backoff_until: None,
+            retry_at: None,
+            side_retry: None,
+            side_note: None,
             configured,
             prefix: None,
             pushed: None,
@@ -979,19 +998,24 @@ impl<'a> Mirror<'a> {
     /// once: an unreachable server is an error here.
     pub fn open(cfg: Config, leep: &'a dyn Leep) -> Result<Mirror<'a>> {
         let mut m = Mirror::prepare(cfg, leep)?;
-        m.agree_git_style(Some(Duration::ZERO))?;
+        m.agree_git_style(Some(Duration::ZERO), &status::Wake::default())?;
         Ok(m)
     }
 
     /// Agree the commit style with the server, its first request. While the
-    /// server cannot be reached or answers 502, 503 or 504 (it is starting
-    /// or restarting), try again with the loop's backoff, a log line for
-    /// each failure, and `waiting` in the status; give up after `wait`
-    /// (`None`: never). Any other answer, such as a refused token or a style
-    /// that does not match, ends it at once.
-    pub fn agree_git_style(&mut self, wait: Option<Duration>) -> Result<()> {
+    /// server cannot be reached (no connection, a host name that does not
+    /// resolve yet, a TLS failure) or answers 502, 503 or 504 (it is
+    /// starting, restarting or its database is away), try again with a
+    /// pause doubling from 1s up to [`START_PAUSE_MAX`] (or `--max-backoff`,
+    /// if shorter, but never under 1s), a log line for each failure, and
+    /// `waiting` in the status. `wake` (`POST /poke`) ends a pause. Give up
+    /// after `wait` (`None`: never), after one last try at the deadline. Any
+    /// other answer, such as a refused token or a style that does not match,
+    /// ends it at once, with `waiting` cleared.
+    pub fn agree_git_style(&mut self, wait: Option<Duration>, wake: &status::Wake) -> Result<()> {
         let started = Instant::now();
         let since = status::now();
+        let server = leep_core::redact::url(&self.cfg.server);
         let mut failures = 0u32;
         loop {
             let e = match self.leep.agree_git_style(self.cfg.style) {
@@ -1002,37 +1026,55 @@ impl<'a> Mirror<'a> {
                 .downcast_ref::<leep_cli::error::CliError>()
                 .is_some_and(|c| c.is_outage());
             failures += 1;
-            let pause =
-                Duration::from_secs(1u64 << (failures - 1).min(16)).min(self.cfg.max_backoff);
             let left = wait.map(|w| w.saturating_sub(started.elapsed()));
-            if !outage || left.is_some_and(|l| l < pause) {
+            if !outage || left == Some(Duration::ZERO) {
+                if !outage {
+                    self.write_waiting(None);
+                }
                 if outage && wait.is_some_and(|w| !w.is_zero()) {
                     return Err(e.context(format!(
-                        "the server did not answer within {}s of starting",
+                        "the server at {server} did not answer within {}s of starting; \
+                         check --server if the address is wrong",
                         wait.unwrap_or_default().as_secs()
                     )));
                 }
                 return Err(e);
             }
+            let pause = Duration::from_secs(1u64 << (failures - 1).min(16))
+                .min(self.cfg.max_backoff)
+                .min(START_PAUSE_MAX)
+                .max(Duration::from_secs(1));
+            let pause = left.map_or(pause, |l| l.min(pause));
             log(format!(
-                "cannot reach the server yet: {e:#}; trying again in {}s",
-                pause.as_secs()
+                "cannot reach the server at {server} yet: {e:#}; trying again in {}s \
+                 (check --server if the address is wrong)",
+                pause.as_secs_f64().ceil()
             ));
-            let snapshot = {
-                let mut s = self.status.lock().unwrap();
-                s.updated = status::now();
-                s.waiting = Some(format!("since {since}, {failures} tries: {e:#}"));
-                s.clone()
-            };
-            if let Err(w) = status::write_status(&self.status_path, &snapshot) {
-                log(format!("writing {}: {w}", self.status_path.display()));
-            }
-            std::thread::sleep(pause);
+            self.write_waiting(Some(format!(
+                "the server at {server}, since {since}, {failures} tries: {e:#} \
+                 (check --server if the address is wrong)"
+            )));
+            wake.wait(pause);
         }
-        let mut s = self.status.lock().unwrap();
-        s.waiting = None;
-        s.updated = status::now();
+        self.write_waiting(None);
         Ok(())
+    }
+
+    /// Set or clear `waiting` in the status and write the file at once:
+    /// the loop that writes it otherwise has not started.
+    fn write_waiting(&mut self, waiting: Option<String>) {
+        let snapshot = {
+            let mut s = self.status.lock().unwrap();
+            if s.waiting.is_none() && waiting.is_none() {
+                return;
+            }
+            s.updated = status::now();
+            s.waiting = waiting;
+            s.clone()
+        };
+        if let Err(w) = status::write_status(&self.status_path, &snapshot) {
+            log(format!("writing {}: {w}", self.status_path.display()));
+        }
     }
 
     /// Open the work directory (creating it and its bare repository), take
@@ -1234,7 +1276,9 @@ impl<'a> Mirror<'a> {
             let r = &mut self.refs[i];
             // States only a person can clear are looked at again when either
             // side moves (which resets `next_try`), or now and then.
-            if result.is_ok() && !r.st.state.healthy() && r.st.state != RefState::Error {
+            if let Some(t) = r.retry_at.take() {
+                r.next_try = t;
+            } else if result.is_ok() && !r.st.state.healthy() && r.st.state != RefState::Error {
                 r.next_try = r
                     .next_try
                     .max(Instant::now() + max.min(Duration::from_secs(30)));
@@ -1529,15 +1573,27 @@ impl<'a> Mirror<'a> {
         r.backoff_until = None;
         r.st.last_sync = Some(status::now());
         // The divergence is resolved: retire the branch Leep's side went to.
-        if let (Some(side), Some(name)) = (r.side, r.side_ref(&prefix)) {
-            match self.remote.push(&name, None, Some(Some(side))) {
+        let due = r.side_retry.is_none_or(|t| Instant::now() >= t);
+        if let (Some(side), Some(name), true) = (r.side, r.side_ref(&prefix), due) {
+            let git_poll = self.cfg.git_poll;
+            let note = match self.remote.push(&name, None, Some(Some(side))) {
                 Ok(PushOutcome::Ok) => {
+                    let r = &mut self.refs[i];
                     r.side = None;
                     r.st.diverged_branch = None;
+                    r.side_retry = None;
+                    r.side_note = None;
+                    return Ok(());
                 }
-                Ok(other) => log(format!("deleting {name}: {other:?}")),
-                Err(e) => log(format!("deleting {name}: {e}")),
-            }
+                Ok(other) => {
+                    if matches!(other, PushOutcome::NotUpdated(_)) {
+                        self.refs[i].side_retry = Some(Instant::now() + git_poll);
+                    }
+                    push_words(&other, &name, git_poll)
+                }
+                Err(e) => e,
+            };
+            side_log(&mut self.refs[i], format!("deleting {name}: {note}"));
         }
         Ok(())
     }
@@ -1586,9 +1642,9 @@ impl<'a> Mirror<'a> {
                 }
                 Ok(())
             }
-            Ok(PushOutcome::NotUpdated(why)) => {
-                // A lock or a file system problem on the remote clears on
-                // its own: looked at again on the git-poll clock, with no
+            Ok(outcome @ PushOutcome::NotUpdated(_)) => {
+                // A lock file clears when its owner ends or a person removes
+                // it: looked at again on the git-poll clock, with no
                 // backoff. The detail stays the same while it lasts, so it is
                 // logged once.
                 r.st.pushes.rejected += 1;
@@ -1596,11 +1652,7 @@ impl<'a> Mirror<'a> {
                 set_state(
                     r,
                     RefState::Error,
-                    format!(
-                        "the remote could not update {git_ref} (a lock file or a file system \
-                         problem on the remote, not a refusal): {why}; trying again every {}s",
-                        self.cfg.git_poll.as_secs().max(1)
-                    ),
+                    push_words(&outcome, &git_ref, self.cfg.git_poll),
                 );
                 r.next_try = Instant::now() + self.cfg.git_poll;
                 Ok(())
@@ -1804,7 +1856,7 @@ impl<'a> Mirror<'a> {
                     backoff(r, max);
                 }
             }
-            Ok(PushOutcome::NotUpdated(why)) => {
+            Ok(outcome @ PushOutcome::NotUpdated(_)) => {
                 self.remote_stale = true;
                 let git_poll = self.cfg.git_poll;
                 let r = &mut self.refs[i];
@@ -1813,10 +1865,8 @@ impl<'a> Mirror<'a> {
                     r,
                     RefState::Error,
                     format!(
-                        "the remote could not delete {git_ref} at {g} (a lock file or a file \
-                         system problem on the remote, not a refusal): {why}; trying again \
-                         every {}s",
-                        git_poll.as_secs().max(1)
+                        "deleting {git_ref} at {g}: {}",
+                        push_words(&outcome, &git_ref, git_poll)
                     ),
                 );
                 r.next_try = Instant::now() + git_poll;
@@ -1976,9 +2026,17 @@ impl<'a> Mirror<'a> {
                     }
                     Ok(other) => {
                         self.remote_stale = true;
-                        log(format!("pushing {name}: {other:?}"));
+                        let git_poll = self.cfg.git_poll;
+                        let r = &mut self.refs[i];
+                        if matches!(other, PushOutcome::NotUpdated(_)) {
+                            r.retry_at = Some(Instant::now() + git_poll);
+                        }
+                        side_log(
+                            r,
+                            format!("pushing {name}: {}", push_words(&other, name, git_poll)),
+                        );
                     }
-                    Err(err) => log(format!("pushing {name}: {err}")),
+                    Err(err) => side_log(&mut self.refs[i], format!("pushing {name}: {err}")),
                 }
             }
         }
@@ -2569,6 +2627,30 @@ fn set_state(r: &mut Tracked, state: RefState, detail: String) {
 fn mark_pending(r: &mut Tracked) {
     if r.st.pending_since.is_none() {
         r.st.pending_since = Some(status::now());
+    }
+}
+
+/// Plain words for a push that did not go through, for a detail or a log
+/// line; never the outcome's Debug text.
+pub(super) fn push_words(outcome: &PushOutcome, git_ref: &str, git_poll: Duration) -> String {
+    match outcome {
+        PushOutcome::Ok => format!("pushed {git_ref}"),
+        PushOutcome::Rejected(why) => format!("the remote rejected the push: {why}"),
+        PushOutcome::NotUpdated(line) => format!(
+            "the remote could not update {git_ref}: a lock file is left there (a git process \
+             on the remote crashed or is still running; remove the file if none is), not a \
+             refusal: {line}; trying again every {}s",
+            git_poll.as_secs().max(1)
+        ),
+        PushOutcome::Failed(why) => why.clone(),
+    }
+}
+
+/// Log a line about a ref's diverged branch when it differs from the last.
+fn side_log(r: &mut Tracked, line: String) {
+    if r.side_note.as_deref() != Some(line.as_str()) {
+        log(format!("{}: {line}", r.spec.leep));
+        r.side_note = Some(line);
     }
 }
 

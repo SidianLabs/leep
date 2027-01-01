@@ -189,13 +189,20 @@ impl Mirror<'_> {
                     }
                     Ok(other) => {
                         // Someone pushed to the branch meanwhile: the next
-                        // poll sees the new value and lands what is new.
+                        // poll sees the new value and lands what is new. A
+                        // lock file on the remote is looked at again on the
+                        // git-poll clock, not every interval.
                         self.remote_stale = true;
+                        let git_poll = self.cfg.git_poll;
+                        let words = super::push_words(&other, name, git_poll);
                         let b = self.lands.get_mut(name).expect("listed");
+                        if matches!(other, PushOutcome::NotUpdated(_)) {
+                            b.next_try = Instant::now() + git_poll;
+                        }
                         set_land_state(
                             b,
                             LandState::Pending,
-                            format!("landed as {landed}; deleting the branch: {other:?}"),
+                            format!("landed as {landed}; deleting the branch: {words}"),
                         );
                     }
                     Err(e) => {

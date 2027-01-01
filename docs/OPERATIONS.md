@@ -1298,7 +1298,7 @@ leep-git mirror run \
 | `--git-poll` | `15s` | How often to `ls-remote` the remote. `POST /poke` polls at once. |
 | `--reconcile` | `60s` | Re-read every Leep ref even if the ref log is quiet. |
 | `--git-timeout` | `10m` | Kill a git command that runs longer. |
-| `--max-backoff` | `5m` | Longest wait between retries of a failing ref, and between tries to reach the server at start. Refusals while Leep keeps moving count one failure per backoff step, so new lands do not lengthen the wait; each land is still tried at once. |
+| `--max-backoff` | `5m` | Longest wait between retries of a failing ref. Refusals while Leep keeps moving count one failure per backoff step, so new lands do not lengthen the wait; each land is still tried at once. |
 | `--allow-rewind NAME` | – | Push Leep undos of this ref with a lease. Never `main` or a tag. |
 | `--diverged-prefix` | `leep-diverged/` | The branch prefix the mirror owns. |
 | `--on-divergence` | `report` | When both sides moved: `report` stops the ref for a merge in git; `merge` (needs `--import`) asks the server for a merge and lands it when it is clean and the land policy allows, and reports otherwise. |
@@ -1317,7 +1317,7 @@ leep-git mirror run \
 | `--github-api-url` | `https://api.github.com` | A GitHub Enterprise server's API root. |
 | `--provenance-trailers`, `--no-changeset-trailer` | off | Change commit messages, and so commit ids. Choose once, before the first push: the first start records them as the store's git commit style (ADR 0090), and a mirror started later with other flags refuses to start. |
 | `--listen ADDR` | off | Serve `GET /metrics`, `GET /status`, `GET /health` and `POST /poke`. |
-| `--once` | off | Run until nothing changes, then exit 0 if healthy and 1 if not (for cron or a check). Waits at most 60 seconds for a server it cannot reach at start, then exits 1 saying so. |
+| `--once` | off | Run until nothing changes, then exit 0 if healthy and 1 if not (for cron or a check). Waits at most 60 seconds for a server it cannot reach at start (a last try at the 60th second), then exits 1 saying so. |
 
 **First start against an existing remote.** If the remote is the repository
 Leep was first imported from (`leep-git import`), the mirror's first run
@@ -1357,22 +1357,31 @@ protection, `curl -X POST http://<mirror>/poke` instead of waiting out
 `--max-backoff`; a refusal again counts no new failure.
 
 **A server that is away at start.** The mirror's first request to the
-server agrees the commit style. While the server cannot be reached or
-answers 502, 503 or 504 (starting, restarting, its database away), the
-mirror tries again with the loop's backoff, up to `--max-backoff`, and logs
-`cannot reach the server yet` once per try. Meanwhile `GET /health` answers
-`ok` (the process is alive), and `status.json`, `GET /status` and `mirror
-status` show `waiting` with the first failure's time and the last error;
-`mirror status` exits 1. Any other answer, such as a refused token, an
-unknown repository or a style that does not match, exits at once with its
-message.
+server agrees the commit style. It waits, and tries again, while the server
+cannot be reached: the connection is refused or drops, the host name does
+not resolve, TLS fails, or the server answers 502, 503 or 504 (starting,
+restarting, its database away). A mistyped `--server` host name or a TLS
+setting that never works therefore waits for ever too, since a name may
+simply not resolve yet at boot: the log line and `waiting` name the server
+address and say to check `--server`. The pause between tries doubles from
+1 second to at most 15 seconds (or `--max-backoff`, if shorter), and `POST
+/poke` ends a pause. Each try that fails logs `cannot reach the server at
+<address> yet`. Meanwhile `GET /health` answers `ok` (the process is
+alive), and `status.json`, `GET /status` and `mirror status` show `waiting`
+with the address, the first failure's time and the last error; `mirror
+status` exits 1. Any answer from the server itself exits at once with its
+message and clears `waiting`: a refused token (401, 403), an unknown
+repository (404), a style that does not match, a 500.
 
 **What a push failure means.** A push the remote refuses (a hook, branch
 protection) is `the remote rejected the push` and is retried with backoff.
-A remote that could not write the ref (`failed to lock` or `cannot lock
-ref`: a left-behind `.lock` file, a full disk on the remote) is `the remote
-could not update`, counts no failure and is tried again every `--git-poll`;
-its log line is written once while it lasts. After a push that failed
+A remote that could not lock the ref because a `.lock` file is left there
+(the remote says `cannot lock ref '<ref>': Unable to create '...lock': File
+exists`) is `the remote could not update`, counts no failure and is tried
+again every `--git-poll`; its log line is written once while it lasts. The
+same holds for a diverged branch and a land branch the mirror pushes or
+deletes. A ref that moved or appeared on the remote during the push gets
+the same status from git but is a race, and stays a refusal. After a push that failed
 without an answer, the mirror reads the remote ref: if it holds exactly the
 pushed commit the push is counted done, logged as `the answer was lost; the
 remote has it`; otherwise it is an `error` as before.
