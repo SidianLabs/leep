@@ -3440,15 +3440,21 @@ move, which ref and which entry it takes back, and removes that once it
 has printed what it did. The next undo of that ref that finds the record,
 with the ref's newest entry the undo of that same entry straight after
 the entry that was newest then, says `entry N of REF is already taken
-back (entry M); nothing was done`, with the redo line `leep undo REF --to
-M`, and exits 6. The entry has to be recorded under the principal that
-sent the cut-off undo: another principal's undo of the same entry is not
-taken for it, and undo goes on as any undo (which refuses to take back
-their move without `--force`). On a server without tokens the two cannot
-be told apart for certain, and the answer says so. When anything else
+back (entry M); nothing was done`, with the way to take back that undo
+(a redo), `leep undo REF --to M`, and exits 6. The entry has to be
+recorded under the principal that sent the cut-off undo: another
+principal's undo of the same entry is not taken for it, and undo goes on
+as any undo (which refuses to take back their move without `--force`).
+When the server did not say who the caller is (no tokens, or no answer
+to `whoami`), the two cannot be told apart for certain, and the answer
+says so. When anything else
 moved the ref since, or the cut-off undo was never carried out, the
 record is dropped and undo goes on as any undo; when a read fails, it is
-kept for the next run. Outside a working copy there is nowhere to keep
+kept for the next run. The record belongs to the working copy that sent
+the undo, so the same undo run again from another folder is not
+recognised, nor is one with `--force` that could not read the whole log
+(past the bound, or with the ref moving): those take back the newest
+entry, as any undo does. Outside a working copy there is nowhere to keep
 the record. In both, when the answer to the move is lost, undo reads the
 ref's log once: when the newest entry is its own undo (as above), it
 says `note: the answer to this undo was lost; REF's log shows it done, as

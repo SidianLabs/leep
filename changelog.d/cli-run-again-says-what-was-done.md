@@ -4,8 +4,9 @@
   undo before sending it (`.leep/undo.json`), and the next undo of that ref
   says `entry N of REF is already taken back (entry M); nothing was done`,
   with the redo line, and exits 6. Another principal's undo of the same
-  entry is not taken for it; on a server without tokens the answer says it
-  cannot tell for certain. A second undo on purpose is still a redo.
+  entry is not taken for it; when the server does not say who the caller
+  is (no tokens, or no `whoami`), the answer says it cannot tell for
+  certain. A second undo on purpose is still a redo.
 - **Fixed.** When the answer to an undo is lost, undo reads the ref's log
   and says the undo was done when the log shows it, instead of that it may
   or may not have been.

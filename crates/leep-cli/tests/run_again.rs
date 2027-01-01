@@ -166,7 +166,10 @@ fn undo_cut_off_after_its_write_says_so_when_run_again() {
         err.contains("entry 2 of main is already taken back (entry 3); nothing was done"),
         "{err}"
     );
-    assert!(err.contains("`leep undo main --to 3`"), "{err}");
+    assert!(
+        err.contains("To take back that undo (a redo): `leep undo main --to 3`"),
+        "{err}"
+    );
     assert!(
         err.contains("another client's undo of the same entry"),
         "{err}"
@@ -268,6 +271,40 @@ fn undo_whose_answer_is_lost_reads_the_log_and_says_which_way_it_went() {
     assert_eq!(wc.ref_at("main"), Some(first));
     assert!(!wc.undo_record().exists());
     wc.ok(&["undo"]);
+    assert_eq!(wc.ref_at("main"), Some(second));
+}
+
+/// A server that does not answer `whoami` while its log names principals:
+/// undo does not know who it is, so an undo entry found where its own would
+/// be can be neither told for its own nor for someone else's. A lost answer
+/// is said done with the can't-tell words, and a run again after a cut-off
+/// one is nothing to do, with the same words.
+#[test]
+fn without_whoami_an_undo_found_is_not_taken_for_someone_elses() {
+    let (wc, first, second) = two_on_main(Some("bob"));
+    {
+        let mut d = wc.mock.data.lock().unwrap();
+        d.no_whoami = true;
+        d.lose_cas_answers = 1;
+    }
+    // Every move is someone else's to a caller that cannot say who it is.
+    let out = wc.run(&["undo", "--force"]);
+    let se = text(&out.stderr);
+    assert!(out.status.success(), "{se}");
+    assert!(se.contains("main's log shows it done, as entry 3"), "{se}");
+    assert!(se.contains("most likely this undo"), "{se}");
+    assert!(!se.contains("not by this one"), "{se}");
+    assert_eq!(wc.ref_at("main"), Some(first));
+    wc.kill_once_moved(&["undo", "--force"], "main", Some(second));
+    let err = wc.exits(6, &["undo", "--force"]);
+    assert!(
+        err.contains("entry 3 of main is already taken back (entry 4)"),
+        "{err}"
+    );
+    assert!(
+        err.contains("the server did not say who this client is"),
+        "{err}"
+    );
     assert_eq!(wc.ref_at("main"), Some(second));
 }
 

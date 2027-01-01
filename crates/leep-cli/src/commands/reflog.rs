@@ -134,24 +134,26 @@ fn is_sent(s: &Sent, e: &RefLogEntry, below: Option<u64>) -> bool {
 enum Whose {
     /// Recorded under the principal that sent `s`.
     Ours,
-    /// Neither names a principal (a server without tokens), so another
-    /// client's undo of the same entry would look the same.
+    /// The sender's principal is not known (a server without tokens, or
+    /// one that does not answer `whoami`), so another client's undo of the
+    /// same entry would look the same.
     CannotTell,
-    /// Someone else's.
+    /// Someone else's: the sender was known and the entry names another
+    /// principal, or none.
     Theirs,
 }
 
 fn whose(s: &Sent, e: &RefLogEntry) -> Whose {
     match (&s.actor, &e.actor) {
         (Some(a), Some(b)) if a == b => Whose::Ours,
-        (None, None) => Whose::CannotTell,
-        _ => Whose::Theirs,
+        (Some(_), _) => Whose::Theirs,
+        (None, _) => Whose::CannotTell,
     }
 }
 
 /// The words for an undo entry that could be another client's.
-const CANNOT_TELL: &str = "the server records no principal for it, so another client's undo of \
-                           the same entry would look the same";
+const CANNOT_TELL: &str = "the server did not say who this client is, so another client's \
+                           undo of the same entry would look the same";
 
 /// A run again of an undo of `name` whose record `s` this working copy
 /// kept: when the ref's newest entry `m` is that undo, with nothing since,
@@ -195,8 +197,8 @@ fn run_again(
         ));
     }
     hint.push_str(&format!(
-        ". To take entry {} back as well (a redo): `leep undo {name} --to {}`",
-        s.undone, m.seq
+        ". To take back that undo (a redo): `leep undo {name} --to {}`",
+        m.seq
     ));
     Ok(Some(
         CliError::nothing_to_do(format!(
