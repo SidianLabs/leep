@@ -1888,8 +1888,8 @@ has the table.
 **Likely causes and fixes.**
 
 1. **`diverged`**: someone pushed to git while agents landed in Leep, so
-   both sides moved. `leep_mirror_divergences_total` counts how often. The
-   fix happens in git:
+   both sides moved. `leep_mirror_divergences_total` counts how often. With
+   `--import`, the fix happens in git:
    ```sh
    git fetch origin
    git checkout main && git merge --ff-only origin/main
@@ -1897,7 +1897,12 @@ has the table.
    git push origin main
    ```
    The merge contains both sides, so the mirror lands it in Leep as a
-   fast-forward and deletes `leep-diverged/main`. If agents land again
+   fast-forward and deletes `leep-diverged/main`. Without `--import` the
+   mirror lands nothing pushed to git, so that merge would stay unlanded
+   and the ref diverge again: land the pushed work in Leep instead, check
+   it, and put the branch back to Leep's side with a lease, as "A hand push
+   on a push-only ref" under [Mirror states](OPERATIONS.md#mirror-states)
+   says; the detail quotes the exact commands. If agents land again
    before the push, it diverges again with a newer `leep-diverged/main`:
    repeat. If it keeps happening, people should push their work through
    Leep (`leep land`) or to a land branch (`git push origin
@@ -1936,8 +1941,10 @@ has the table.
    (the mirror retries every minute), or revert the push in git. Never
    relax the policy to let a mirror through.
 4. **`remote-ahead`**: `--import` is off and someone pushed to the remote.
-   Enable `--import`, or remove the commits from the remote by an ordinary
-   revert pushed through Leep. For a ref under `--ref-prefix` (such as
+   Enable `--import`, which lands them. Or land that work in Leep: the ref
+   then reports `diverged`, and the steps of "A hand push on a push-only
+   ref" under [Mirror states](OPERATIONS.md#mirror-states) put the branch
+   back to Leep's side (the detail quotes them). For a ref under `--ref-prefix` (such as
    `review/x`), someone pushed to its branch, which the mirror never
    imports or overwrites. Land that work in Leep if it is wanted, then
    delete the branch (`git push origin :refs/heads/review/x`); the mirror
@@ -1962,9 +1969,11 @@ has the table.
    landed, the mirror would have deleted the ref on its own
    (`leep_mirror_refs_deleted_total`).
 
-**What not to do.** Do not force-push the remote's branch to match Leep, and
-do not move the Leep ref to match the remote with a raw CAS. Both discard
-someone's commits. Do not delete the mirror's work directory to "reset" it:
+**What not to do.** Do not force-push the remote's branch to match Leep,
+except as the push-only steps above say: after the pushed work is landed
+in Leep and checked, with a lease on the exact remote tip. Do not move the
+Leep ref to match the remote with a raw CAS. Both discard someone's
+commits. Do not delete the mirror's work directory to "reset" it:
 the state comes from the two refs, not from the directory.
 
 **Escalate / collect.** The status JSON, `git log --oneline --graph -20
