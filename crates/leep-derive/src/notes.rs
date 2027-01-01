@@ -119,7 +119,7 @@ async fn repeated(coord: &Arc<dyn CoordStore>, n: &NewNote, now: i64) -> Result<
         .await?;
     Ok(recent.into_iter().find(|o| {
         o.created >= now - NOTE_REPEAT_WINDOW_SECS
-            && o.expires.map_or(true, |e| e > now)
+            && o.expires.is_none_or(|e| e > now)
             && o.kind == n.kind
             && o.anchor_type == n.anchor_type
             && o.anchor == n.anchor
