@@ -285,8 +285,9 @@ fn switch_inner(
     };
     ctx.wc.config.target_ref = name.to_string();
     crate::error::naming_discarded(ctx.wc.save_config(), &stats.discarded)?;
-    let note = settle_leaving(ctx, leaving, name, &old_target);
-    let earlier = settle_earlier(ctx, head, name);
+    let settled = settle_leaving(ctx, leaving, name, &old_target);
+    let note = settled.note;
+    let earlier = settle_earlier(ctx, head, name, settled.answered);
     crate::materialize::test_hook::abort_at(crate::materialize::BEFORE_NOTES);
     let left_here = left_for(ctx, name, Some(head), left, 3);
     let since = resumed
@@ -465,17 +466,25 @@ pub fn unrecord_leaving(ctx: &mut Ctx, l: Option<Leaving>) {
     }
 }
 
-/// After the move: settle what [`leaving`] recorded, in memory, and the
-/// note to print when nothing reaches the old base. [`save_settled`] saves
-/// it once the note is out.
-pub fn settle_leaving(
-    ctx: &mut Ctx,
-    l: Option<Leaving>,
-    name: &str,
-    old_target: &str,
-) -> Option<String> {
-    let l = l?;
-    settle_left(ctx, l.left, l.head, name, old_target, l.before)
+/// What [`settle_leaving`] found.
+pub struct Settled {
+    /// The note to print when nothing reaches the old base.
+    pub note: Option<String>,
+    /// Whether the server answered, or nothing had to be asked. When it
+    /// did not, [`settle_earlier`] asks nothing more in this run.
+    pub answered: bool,
+}
+
+/// After the move: settle what [`leaving`] recorded, in memory.
+/// [`save_settled`] saves it once the note is out.
+pub fn settle_leaving(ctx: &mut Ctx, l: Option<Leaving>, name: &str, old_target: &str) -> Settled {
+    match l {
+        None => Settled {
+            note: None,
+            answered: true,
+        },
+        Some(l) => settle_left(ctx, l.left, l.head, name, old_target, l.before),
+    }
 }
 
 /// `left` at the front of the list, unsettled; the list as it was.
@@ -516,12 +525,17 @@ fn settle_left(
     name: &str,
     old_target: &str,
     before: Vec<LeftBehind>,
-) -> Option<String> {
+) -> Settled {
     let answer = left_behind_check(ctx, left, head, old_target);
     let list = &mut ctx.wc.state.left_behind;
     match answer {
         // Not answered: it stays unsettled.
-        None => return None,
+        None => {
+            return Settled {
+                note: None,
+                answered: false,
+            }
+        }
         Some(true) => {
             if let Some(l) = list.iter_mut().find(|l| l.id == left) {
                 l.unsettled = false;
@@ -531,16 +545,22 @@ fn settle_left(
         // Something reaches it: as if it was never asked.
         Some(false) => *list = before,
     }
-    answer
-        .unwrap_or(false)
-        .then(|| left_behind_line(left, name))
+    Settled {
+        note: (answer == Some(true)).then(|| left_behind_line(left, name)),
+        answered: true,
+    }
 }
 
 /// Entries an earlier move recorded and never settled, as a move killed
 /// just after its last write leaves them: settled now, in memory, with the
-/// note that move would have printed for each that nothing reaches.
-/// [`save_settled`] saves them. Best effort.
-pub fn settle_earlier(ctx: &mut Ctx, head: ChangesetId, name: &str) -> Vec<String> {
+/// note that move would have printed for each that nothing reaches, and
+/// dropped silently where something does. [`save_settled`] saves them.
+/// Bounded, as the files have already moved: nothing is asked when this
+/// move's own question went unanswered (`go_on` false), the questions stop
+/// at the first one without an answer, and all of them share
+/// [`LEFT_WITHIN`]. What is left stays unsettled for the next move, as
+/// does one the server has no changeset for.
+pub fn settle_earlier(ctx: &mut Ctx, head: ChangesetId, name: &str, go_on: bool) -> Vec<String> {
     let open: Vec<(ChangesetId, String)> = ctx
         .wc
         .state
@@ -550,10 +570,16 @@ pub fn settle_earlier(ctx: &mut Ctx, head: ChangesetId, name: &str) -> Vec<Strin
         .map(|l| (l.id, l.target_ref.clone()))
         .collect();
     let mut notes = Vec::new();
+    if !go_on || open.is_empty() {
+        return notes;
+    }
+    let until = std::time::Instant::now() + LEFT_WITHIN;
     let mut changed = false;
     for (id, target) in open {
-        let Some(nothing_reaches) = left_behind_check(ctx, id, head, &target) else {
-            continue;
+        let nothing_reaches = match left_behind_check_until(ctx, id, head, &target, until) {
+            Asked::Answer(a) => a,
+            Asked::Unknown => continue,
+            Asked::Nothing => break,
         };
         let list = &mut ctx.wc.state.left_behind;
         if nothing_reaches {
@@ -761,6 +787,62 @@ fn left_behind_check(
         }
     }
     Some(!ctx.client.refs().ok()?.refs.values().any(|h| *h == left))
+}
+
+/// What [`left_behind_check_until`] found out about one entry.
+enum Asked {
+    /// Whether nothing reaches it.
+    Answer(bool),
+    /// The server has no such changeset (collected, or another server's):
+    /// passed over, left as it is.
+    Unknown,
+    /// No answer in the time left.
+    Nothing,
+}
+
+/// [`left_behind_check`] with each request sent once, all of them by
+/// `until`.
+fn left_behind_check_until(
+    ctx: &Ctx,
+    left: ChangesetId,
+    head: ChangesetId,
+    old_target: &str,
+    until: std::time::Instant,
+) -> Asked {
+    let rest = || {
+        let d = until.saturating_duration_since(std::time::Instant::now());
+        (!d.is_zero()).then_some(d)
+    };
+    let asked = || -> std::result::Result<bool, bool> {
+        // `Err(true)`: the server does not have it; `Err(false)`: no answer.
+        let gone = |e: CliError| e.kind() == ErrorKind::NotFound;
+        let holds = |of: ChangesetId| -> std::result::Result<bool, bool> {
+            let d = rest().ok_or(false)?;
+            let f = ctx
+                .client
+                .merge_base_once(&left, &of, false, d)
+                .map_err(gone)?;
+            Ok(f.base == Some(left))
+        };
+        if left == head || holds(head)? {
+            return Ok(false);
+        }
+        let d = rest().ok_or(false)?;
+        let old = ctx.client.get_ref_once(old_target, d).map_err(|_| false)?;
+        if let Some(old_head) = old.target {
+            if holds(old_head)? {
+                return Ok(false);
+            }
+        }
+        let d = rest().ok_or(false)?;
+        let refs = ctx.client.refs_once(d).map_err(|_| false)?;
+        Ok(!refs.refs.values().any(|h| *h == left))
+    };
+    match asked() {
+        Ok(nothing_reaches) => Asked::Answer(nothing_reaches),
+        Err(true) => Asked::Unknown,
+        Err(false) => Asked::Nothing,
+    }
 }
 
 fn left_behind_line(left: ChangesetId, name: &str) -> String {

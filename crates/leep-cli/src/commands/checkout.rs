@@ -152,8 +152,9 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     let stats = done?;
     naming_discarded(config, &stats.discarded)?;
     report(ctx, "Checked out", id, &stats, None)?;
-    let note = super::branch::settle_leaving(ctx, leaving, &target, &target);
-    let earlier = super::branch::settle_earlier(ctx, id, &target);
+    let settled = super::branch::settle_leaving(ctx, leaving, &target, &target);
+    let note = settled.note;
+    let earlier = super::branch::settle_earlier(ctx, id, &target, settled.answered);
     crate::materialize::test_hook::abort_at(crate::materialize::BEFORE_NOTES);
     if !ctx.json {
         for note in note.iter().chain(&earlier) {
@@ -503,7 +504,9 @@ fn strict_sync(
             return Err(e);
         }
     };
-    let listed = super::branch::settle_leaving(ctx, leaving, &target, &target).is_some();
+    let listed = super::branch::settle_leaving(ctx, leaving, &target, &target)
+        .note
+        .is_some();
     eprintln!(
         "note: abandoned {}, which is not on {target}; return to it with \
          `leep checkout {base}` or keep it with `leep branch <name> {base}`{}",
