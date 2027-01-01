@@ -383,8 +383,8 @@ fn a_repeated_note_is_told_as_the_first() {
 fn a_server_error_on_a_note_says_it_may_have_been_written() {
     const ERROR: &str =
         "the server reported an error, and the note may or may not have been written";
-    const TIMED_OUT: &str = "the server stopped the request at its time limit, and the note may \
-         or may not have been written";
+    const TIMED_OUT: &str = "the request was stopped at a time limit (the server's, or that of \
+         something in front of it), and the note may or may not have been written";
     for (code, header, said) in [
         (500, None, Some(ERROR)),
         (503, None, Some(ERROR)),

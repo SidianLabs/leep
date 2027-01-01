@@ -332,8 +332,8 @@ fn lost_note_hint(e: CliError, supersedes: Option<u64>) -> CliError {
             "the server reported an error, and the note may or may not have been written"
         }
         Some(Unsure::TimedOut) => {
-            "the server stopped the request at its time limit, and the note may or may not \
-             have been written"
+            "the request was stopped at a time limit (the server's, or that of something in \
+             front of it), and the note may or may not have been written"
         }
     };
     let again = match supersedes {
