@@ -2820,8 +2820,9 @@ a second kind of mutable state beside refs, behind its own trait,
   supersedes) and plain: no controls, separators or bidi controls,
   title 200 bytes, body 4 KiB; at most 200 open notes and 30 an hour per
   principal, exact under a per-principal lock. A write that repeats the
-  same principal's open note of the last 10 minutes (same words, anchor,
-  revision and session) is answered with that note, `"repeat": true`, and not
+  same principal's open note of the last 10 minutes (same words, trust,
+  anchor and session, and for a file the same text, whatever head it was
+  written at) is answered with that note, `"repeat": true`, and not
   written again (section 13). Agent notes expire after
   90 days, human ones after 365; a report hides an agent note at once;
   `leep-server notes revoke` retracts a principal's notes. Title, body

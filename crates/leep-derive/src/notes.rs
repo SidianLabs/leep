@@ -92,13 +92,13 @@ impl<'a> NoteActor<'a> {
     }
 }
 
-/// The caller's open note that `n` repeats, if any: the same kind, anchor,
-/// revision (`at_changeset`), lines, title and body, in the same session or
-/// with none for both, written in the last [`NOTE_REPEAT_WINDOW_SECS`].
-/// That is a write sent again after its answer was lost, and answering it
-/// with the first note keeps one note where one was meant. A note that
-/// supersedes another is never a repeat, nor is one whose first was closed
-/// or has expired.
+/// The caller's open note that `n` repeats, if any: the same kind, trust,
+/// anchor, subject ([`same_subject`]), lines, title and body, in the same
+/// session or with none for both, written in the last
+/// [`NOTE_REPEAT_WINDOW_SECS`]. That is a write sent again after its answer
+/// was lost, and answering it with the first note keeps one note where one
+/// was meant. A note that supersedes another is never a repeat, nor is one
+/// whose first was closed or has expired.
 ///
 /// Two such writes at the same moment both find none and make two notes:
 /// closing that would take a unique key that the notes table does not
@@ -121,14 +121,29 @@ async fn repeated(coord: &Arc<dyn CoordStore>, n: &NewNote, now: i64) -> Result<
         o.created >= now - NOTE_REPEAT_WINDOW_SECS
             && o.expires.is_none_or(|e| e > now)
             && o.kind == n.kind
+            && o.trust == n.trust
             && o.anchor_type == n.anchor_type
             && o.anchor == n.anchor
-            && o.at_changeset == n.at_changeset
+            && same_subject(o, n)
             && o.lines == n.lines
             && o.title == n.title
             && o.body == n.body
             && o.session_id == n.session_id
     }))
+}
+
+/// Whether two notes on the same anchor are about the same thing, whatever
+/// revision each was written at: the head a note without `at` is anchored at
+/// moves on a busy ref between a lost answer and the command run again. A
+/// file: the same text (`at_blob`). A directory, a planned path, a ref or a
+/// changeset: the anchor says it. A review request: the same changeset it
+/// asks about, as a new submission is a new thing to write about.
+fn same_subject(o: &Note, n: &NewNote) -> bool {
+    match n.anchor_type {
+        AnchorType::Path => o.at_blob == n.at_blob,
+        AnchorType::Review => o.at_changeset == n.at_changeset,
+        AnchorType::Planned | AnchorType::Ref | AnchorType::Changeset => true,
+    }
 }
 
 /// Why a note was refused, for `leep_notes_refused_total`.
@@ -1065,10 +1080,58 @@ mod tests {
         assert_eq!((ids(page.clone()), page.next), (vec![ce.id], Some(ce.id)));
     }
 
+    /// The head a note without `at` is anchored at moves between a lost
+    /// answer and the same write again. A file with the same text, a
+    /// directory, a planned path and a ref give one note; a file whose text
+    /// changed gives two. A human's note is not answered with the same
+    /// principal's agent note.
+    #[tokio::test]
+    async fn a_repeat_is_about_the_same_thing_whatever_the_head() {
+        let r = repo();
+        let c0 = commit(&r, &[], &[("a.rs", "1\n"), ("d/b.rs", "2\n")], "main").await;
+        let on = |kind: &str, value: &str| {
+            let mut q = req(value, "t");
+            q.anchor.kind = kind.into();
+            q
+        };
+        let add = |trust: NoteTrust, q: AddNoteRequest| {
+            let r = &r;
+            async move { r.add_note("ada", trust, None, q).await.unwrap() }
+        };
+        let asked = [
+            on("path", "a.rs"),
+            on("path", "d"),
+            on("planned", "new.rs"),
+            on("ref", "main"),
+        ];
+        let mut first = Vec::new();
+        for q in asked.iter().cloned() {
+            let n = add(NoteTrust::Agent, q).await;
+            assert!(!n.repeat);
+            first.push(n);
+        }
+        // main moves, and a.rs keeps its text.
+        let c1 = commit(&r, &[c0], &[("d/c.rs", "3\n")], "main").await;
+        for (q, f) in asked.iter().zip(&first) {
+            let again = add(NoteTrust::Agent, q.clone()).await;
+            assert_eq!((again.repeat, again.id), (true, f.id), "{:?}", q.anchor);
+        }
+        // a.rs changes: another text, another note.
+        commit(&r, &[c1], &[("a.rs", "4\n")], "main").await;
+        let changed = add(NoteTrust::Agent, on("path", "a.rs")).await;
+        assert!(!changed.repeat);
+        assert_ne!(changed.id, first[0].id);
+        // The same principal and words from a human's token: its own note.
+        let human = add(NoteTrust::Human, on("ref", "main")).await;
+        assert!(!human.repeat);
+        assert_ne!(human.id, first[3].id);
+        assert_eq!(human.trust, NoteTrust::Human.as_str());
+    }
+
     /// A write that repeats the caller's open note of moments before is
     /// answered with that note and counts against no limit; other words,
-    /// another revision, principal or session, a closed first, or one older
-    /// than the window make a new note (ADR 0098, section 13).
+    /// another file text, principal or session, a closed first, or one
+    /// older than the window make a new note (ADR 0098, section 13).
     #[tokio::test]
     async fn the_same_note_twice_is_kept_once() {
         let r = repo();
@@ -1096,8 +1159,8 @@ mod tests {
             assert!(!other.repeat);
             assert_ne!(other.id, first.id);
         }
-        // The same words about another revision are another note; about
-        // the same one, given by id, a repeat.
+        // The same words at a revision where the file's text differs are
+        // another note; at the first revision, given by id, a repeat.
         let c1 = commit(&r, &[c0], &[("a.rs", "3\n")], "other").await;
         let mut at = req("a.rs", "t");
         at.at = Some(c1.to_string());
