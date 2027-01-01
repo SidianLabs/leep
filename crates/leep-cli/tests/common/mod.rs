@@ -387,6 +387,9 @@ pub struct Data {
     /// Answer this many more ref swaps with a 500 of leep-server's own,
     /// doing nothing.
     pub fail_cas_leep: usize,
+    /// Answer this many more ref swaps 408 with a `Leep-Version` header,
+    /// not carried out, as leep-server stops a request at its time limit.
+    pub time_out_cas_leep: usize,
     /// Run once when a merge is asked for, as another client would that
     /// moves a ref after this one read it.
     pub on_merge: Option<fn(&mut Data)>,
@@ -401,6 +404,22 @@ pub struct Data {
     pub fail_review_status: bool,
     /// `GET /v1/sessions?session=KEY`: the base of each session key.
     pub session_bases: HashMap<String, ChangesetId>,
+    /// `POST /v1/sessions`: the key of each session start or update, in
+    /// order.
+    pub declared: Vec<String>,
+    /// Keep this many more session starts but answer them 500, like a
+    /// server that lost its database's answer to the commit.
+    pub lose_session_answers: usize,
+    /// Refuse session starts with this status, keeping nothing.
+    pub refuse_sessions: Option<u16>,
+    /// Run on each session start before it is answered, as something else
+    /// happening meanwhile on the client's machine.
+    pub on_session: Option<Box<dyn Fn() + Send>>,
+    /// Refuse note writes with this status, keeping nothing.
+    pub refuse_notes: Option<u16>,
+    /// The `Leep-Refused` value those two refusals carry, if any: the
+    /// server's word that nothing was done.
+    pub refused_header: Option<&'static str>,
     /// Answer `GET /v1/file/{id}` 500.
     pub fail_file_reads: bool,
 }
@@ -579,8 +598,8 @@ pub enum BlobFault {
 
 /// Answers [`Data::busy_reads`] reads as busy, and applies
 /// [`Data::blob_faults`] for the blob asked, else [`Data::blob_fault`], to
-/// blob downloads, and [`Data::busy_cas`] and [`Data::fail_cas_leep`] to ref
-/// swaps.
+/// blob downloads, and [`Data::busy_cas`], [`Data::fail_cas_leep`] and
+/// [`Data::time_out_cas_leep`] to ref swaps.
 async fn blob_faults(
     State(s): State<Shared>,
     req: axum::extract::Request,
@@ -597,6 +616,9 @@ async fn blob_faults(
         } else if d.fail_cas_leep > 0 {
             d.fail_cas_leep -= 1;
             Some((StatusCode::INTERNAL_SERVER_ERROR, "storage failed"))
+        } else if d.time_out_cas_leep > 0 {
+            d.time_out_cas_leep -= 1;
+            Some((StatusCode::REQUEST_TIMEOUT, "request timed out"))
         } else {
             None
         };
@@ -849,7 +871,7 @@ impl Mock {
             .route("/v1/resolve/{*rev}", get(resolve))
             .route("/v1/resolve-prefix/{prefix}", get(resolve_prefix))
             .route("/v1/merge-base", get(merge_base))
-            .route("/v1/sessions", get(sessions))
+            .route("/v1/sessions", get(sessions).post(declare_session))
             .route("/v1/notices", get(notices_now))
             .route("/v1/files/{id}", get(files))
             .route("/v1/file/{id}", get(file))
@@ -1672,33 +1694,82 @@ async fn sessions(
     let sessions = d
         .session_bases
         .get(&key)
-        .map(|base| leep_core::api::SessionEntry {
-            id: 1,
-            principal: "tester".into(),
-            session: key.clone(),
-            agent_model: None,
-            untrusted: Default::default(),
-            task_key: None,
-            target_ref: Some("main".into()),
-            base: Some(*base),
-            head: None,
-            origin: "cli".into(),
-            state: "active".into(),
-            stale: false,
-            created: 0,
-            last_seen: 0,
-            expires: None,
-            ended: None,
-            landed_as: None,
-            scope: vec![],
-            claims: vec![],
-            touched: vec![],
-        })
+        .map(|base| session_entry(&key, *base))
         .into_iter()
         .collect();
     Ok(Json(leep_core::api::SessionsResponse {
         sessions,
         next: None,
+        notices: vec![],
+    }))
+}
+
+/// The one session of `key` the mock keeps, from `base`.
+fn session_entry(key: &str, base: ChangesetId) -> leep_core::api::SessionEntry {
+    leep_core::api::SessionEntry {
+        id: 1,
+        principal: "tester".into(),
+        session: key.into(),
+        agent_model: None,
+        untrusted: Default::default(),
+        task_key: None,
+        target_ref: Some("main".into()),
+        base: Some(base),
+        head: None,
+        origin: "cli".into(),
+        state: "active".into(),
+        stale: false,
+        created: 0,
+        last_seen: 0,
+        expires: None,
+        ended: None,
+        landed_as: None,
+        scope: vec![],
+        claims: vec![],
+        touched: vec![],
+    }
+}
+
+/// An error answer of `code` for a refused write, with
+/// [`Data::refused_header`] as `Leep-Refused` when set.
+fn refusal(d: &Data, code: u16) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut resp = err(StatusCode::from_u16(code).unwrap(), "refused").into_response();
+    if let Some(why) = d.refused_header {
+        resp.headers_mut()
+            .insert(REFUSED_HEADER, axum::http::HeaderValue::from_static(why));
+    }
+    resp
+}
+
+/// `POST /v1/sessions`: keeps the key's session, as the server does keyed
+/// by (principal, key), unless [`Data::refuse_sessions`] refuses it.
+async fn declare_session(
+    State(s): State<Shared>,
+    Json(req): Json<leep_core::api::DeclareSessionRequest>,
+) -> Result<Json<leep_core::api::DeclareSessionResponse>, axum::response::Response> {
+    use axum::response::IntoResponse;
+    let mut d = s.lock().unwrap();
+    d.declared.push(req.session.clone());
+    if let Some(f) = &d.on_session {
+        f();
+    }
+    if let Some(code) = d.refuse_sessions {
+        return Err(refusal(&d, code));
+    }
+    let kept = d.session_bases.get(&req.session).copied();
+    let base = req
+        .base
+        .or(kept)
+        .unwrap_or_else(|| ChangesetId(Hash::of_blob(b"no base")));
+    d.session_bases.insert(req.session.clone(), base);
+    if d.lose_session_answers > 0 {
+        d.lose_session_answers -= 1;
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "killed").into_response());
+    }
+    Ok(Json(leep_core::api::DeclareSessionResponse {
+        session: session_entry(&req.session, base),
+        created: kept.is_none(),
         notices: vec![],
     }))
 }
@@ -2976,14 +3047,21 @@ fn note_entry(id: u64, req: &AddNoteRequest) -> NoteEntry {
 }
 
 /// Like the real server, takes only a full id as a changeset anchor.
-async fn add_note(State(s): State<Shared>, Json(req): Json<AddNoteRequest>) -> Resp<NoteEntry> {
+async fn add_note(
+    State(s): State<Shared>,
+    Json(req): Json<AddNoteRequest>,
+) -> Result<Json<NoteEntry>, axum::response::Response> {
+    use axum::response::IntoResponse;
     if req.anchor.kind == "changeset"
         && !(req.anchor.value.len() == 64 && req.anchor.value.parse::<ChangesetId>().is_ok())
     {
         let msg = format!("revision {:?}", req.anchor.value);
-        return Err(err(StatusCode::NOT_FOUND, &msg));
+        return Err(err(StatusCode::NOT_FOUND, &msg).into_response());
     }
     let mut d = s.lock().unwrap();
+    if let Some(code) = d.refuse_notes {
+        return Err(refusal(&d, code));
+    }
     d.notes.push(req.clone());
     Ok(Json(note_entry(d.notes.len() as u64, &req)))
 }
@@ -3081,6 +3159,9 @@ pub enum Gateway {
     /// page (its answer lost), then answer every later land with the
     /// second, not carried out; pass every other request on.
     LandThen(GatewayPage, GatewayPage),
+    /// Answer every request but a `GET` with this page, not passed on, and
+    /// pass reads on: a gateway whose rule for writes refuses them.
+    WritePage(GatewayPage),
 }
 
 #[derive(Clone, Debug)]
@@ -3090,6 +3171,8 @@ pub struct GatewayPage {
     pub body: String,
     /// Echo the request's `X-Request-Id`, as some proxies do.
     pub echo_request_id: bool,
+    /// A `Location` header, for a redirect.
+    pub location: Option<&'static str>,
 }
 
 impl GatewayPage {
@@ -3101,6 +3184,7 @@ impl GatewayPage {
             status,
             content_type: "text/html; charset=UTF-8",
             echo_request_id: false,
+            location: None,
             body: format!(
                 "<!DOCTYPE html>\n<html><head><title>{status} | gateway</title></head>\n\
                  <body><h1>Error {status}</h1>\n{filler}</body></html>\n"
@@ -3115,6 +3199,20 @@ impl GatewayPage {
             content_type: "application/json",
             body: body.to_string(),
             echo_request_id: false,
+            location: None,
+        }
+    }
+
+    /// A redirect to the login page at [`LOGIN_PATH`] on the same address,
+    /// which the mock answers with [`GatewayPage::login`] while a gateway
+    /// is set.
+    pub fn login_redirect() -> GatewayPage {
+        GatewayPage {
+            status: 302,
+            content_type: "text/html",
+            body: String::new(),
+            echo_request_id: false,
+            location: Some(LOGIN_PATH),
         }
     }
 
@@ -3129,12 +3227,16 @@ impl GatewayPage {
         GatewayPage {
             status: 200,
             echo_request_id: false,
+            location: None,
             content_type: "text/html",
             body: "<!DOCTYPE html><html><body><form action=\"/login\">Sign in</form></body></html>"
                 .into(),
         }
     }
 }
+
+/// Where [`GatewayPage::login_redirect`] points.
+pub const LOGIN_PATH: &str = "/login";
 
 fn gateway_page(
     p: &GatewayPage,
@@ -3148,6 +3250,12 @@ fn gateway_page(
     );
     if let Some(id) = req_id.filter(|_| p.echo_request_id) {
         resp.headers_mut().insert(REQUEST_ID_HEADER, id);
+    }
+    if let Some(to) = p.location {
+        resp.headers_mut().insert(
+            axum::http::header::LOCATION,
+            axum::http::HeaderValue::from_static(to),
+        );
     }
     resp
 }
@@ -3197,6 +3305,7 @@ async fn gateway(
     let land = req.method() == axum::http::Method::POST && req.uri().path() == "/v1/land";
     match g {
         None => next.run(req).await,
+        Some(_) if req.uri().path() == LOGIN_PATH => gateway_page(&GatewayPage::login(), id),
         Some(Gateway::Page(p)) => gateway_page(&p, id),
         Some(Gateway::BlobsPage(p))
             if req.method() == axum::http::Method::GET
@@ -3229,6 +3338,10 @@ async fn gateway(
             gateway_page(&first, id)
         }
         Some(Gateway::LandThen(..)) => next.run(req).await,
+        Some(Gateway::WritePage(p)) if req.method() != axum::http::Method::GET => {
+            gateway_page(&p, id)
+        }
+        Some(Gateway::WritePage(_)) => next.run(req).await,
         Some(Gateway::CutLand(p)) => {
             let resp = next.run(req).await;
             if !land {
