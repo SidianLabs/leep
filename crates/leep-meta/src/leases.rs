@@ -13,8 +13,8 @@ use leep_core::{Lease, LeaseClaim, LeaseKey, LeaseTiming, Result};
 use sqlx::{AssertSqlSafe, PgPool, Row, SqlitePool};
 
 use crate::sqlite::begin_deferred;
-use crate::storage;
 use crate::transaction::begin;
+use crate::{pg_storage, storage};
 
 fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
@@ -99,7 +99,7 @@ pub(crate) async fn pg_get(
     .bind(key.shard)
     .fetch_optional(pool)
     .await
-    .map_err(storage)?;
+    .map_err(pg_storage)?;
     Ok(row.map(|r| lease(key, &r, r.get("now"), timing)))
 }
 
@@ -114,7 +114,7 @@ pub(crate) async fn pg_acquire(
     timing: LeaseTiming,
 ) -> Result<Lease> {
     let key = claim.key;
-    let mut tx = begin(pool).await.map_err(storage)?;
+    let mut tx = begin(pool).await.map_err(pg_storage)?;
     // The data-modifying CTE runs whatever the outer query reads. The row is
     // locked from here to the commit, whether or not the claim updated it,
     // so the read below sees the version the claim judged.
@@ -143,7 +143,7 @@ pub(crate) async fn pg_acquire(
     .bind(ms(timing.stale_after))
     .fetch_one(&mut *tx)
     .await
-    .map_err(storage)?;
+    .map_err(pg_storage)?;
     let row = sqlx::query(AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM leases \
          WHERE scope = $1 AND repo_id = $2 AND name = $3 AND shard = $4"
@@ -154,9 +154,9 @@ pub(crate) async fn pg_acquire(
     .bind(key.shard)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(storage)?
-    .ok_or_else(|| storage("lease vanished after it was claimed"))?;
-    tx.commit().await.map_err(storage)?;
+    .map_err(pg_storage)?
+    .ok_or_else(|| pg_storage("lease vanished after it was claimed"))?;
+    tx.commit().await.map_err(pg_storage)?;
     Ok(lease(key, &row, now, timing))
 }
 
@@ -194,7 +194,7 @@ pub(crate) async fn pg_renew(
     .bind(ms(timing.ttl))
     .fetch_all(pool)
     .await
-    .map_err(storage)?;
+    .map_err(pg_storage)?;
     let mut out = vec![None; held.len()];
     for r in &rows {
         let key = LeaseKey {
@@ -229,7 +229,7 @@ pub(crate) async fn pg_release(
     .bind(epoch(e))
     .execute(pool)
     .await
-    .map_err(storage)?;
+    .map_err(pg_storage)?;
     Ok(done.rows_affected() == 1)
 }
 

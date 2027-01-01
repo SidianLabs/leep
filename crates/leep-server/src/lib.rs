@@ -544,6 +544,10 @@ fn with_scanned(mut resp: Response, scanned: u64) -> Response {
 pub const INTERNAL_ERROR_MESSAGE: &str =
     "internal server error; the server log has the details under this request_id";
 
+/// The `Retry-After` of a request that failed because the database is
+/// unavailable: a restart or a failover takes seconds.
+const DATABASE_RETRY_AFTER_SECS: u64 = 2;
+
 /// The single place `leep_core::Error` becomes an HTTP status.
 #[derive(Debug)]
 pub struct ApiError(Error);
@@ -569,9 +573,10 @@ impl IntoResponse for ApiError {
             }
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) | Error::Stale(_) => StatusCode::CONFLICT,
-            Error::Indexing { .. } | Error::Refused { .. } | Error::Unanswered { .. } => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Error::Indexing { .. }
+            | Error::Refused { .. }
+            | Error::Unanswered { .. }
+            | Error::DatabaseUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         if let Error::Refused {
@@ -604,6 +609,21 @@ impl IntoResponse for ApiError {
             resp.headers_mut().insert(
                 header::RETRY_AFTER,
                 HeaderValue::from(retry_after_ms.div_ceil(1000).max(1)),
+            );
+            return resp;
+        }
+        if let Error::DatabaseUnavailable(detail) = &self.0 {
+            // Passing, not a fault of this server: logged as a warning, with
+            // the driver's words, which may name the database's address.
+            // No `Leep-Refused`: a statement or a commit may have taken
+            // effect before the database stopped answering.
+            tracing::warn!(error = %detail, "request failed: the database is unavailable");
+            let body = ErrorResponse::new(leep_core::api::DATABASE_UNAVAILABLE.to_string())
+                .with_code(error_code::UNAVAILABLE);
+            let mut resp = (status, Json(body)).into_response();
+            resp.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(DATABASE_RETRY_AFTER_SECS),
             );
             return resp;
         }

@@ -13,8 +13,8 @@ use leep_core::{Error, Result};
 use sqlx::{PgPool, Row, SqlitePool};
 
 use crate::sqlite::begin_immediate;
-use crate::storage;
 use crate::transaction::begin;
+use crate::{pg_storage, storage};
 
 /// The schema version that added the table.
 pub(crate) const IDENTITIES_SCHEMA_VERSION: i64 = 12;
@@ -290,20 +290,20 @@ impl IdentityStore for PgIdentityStore {
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await
-        .map_err(storage)
+        .map_err(pg_storage)
     }
 
     async fn create_identity(&self, new: &NewIdentity) -> Result<Identity> {
         check_new(new)?;
         let i = &new.identity;
-        let mut tx = begin(&self.pool).await.map_err(storage)?;
+        let mut tx = begin(&self.pool).await.map_err(pg_storage)?;
         // Serialize spawns under one parent, so the count below holds until
         // the insert commits.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 112))")
             .bind(&i.parent)
             .execute(&mut *tx)
             .await
-            .map_err(storage)?;
+            .map_err(pg_storage)?;
         let live: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM agent_identities \
              WHERE parent = $1 AND expires > $2 AND revoked IS NULL",
@@ -312,7 +312,7 @@ impl IdentityStore for PgIdentityStore {
         .bind(i.created)
         .fetch_one(&mut *tx)
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         if live as u64 >= MAX_LIVE_CHILDREN {
             return Err(too_many_children(&i.parent));
         }
@@ -325,10 +325,10 @@ impl IdentityStore for PgIdentityStore {
                 if is_unique_violation(&e) {
                     name_taken(&i.name)
                 } else {
-                    storage(e)
+                    pg_storage(e)
                 }
             })?;
-        tx.commit().await.map_err(storage)?;
+        tx.commit().await.map_err(pg_storage)?;
         Ok(i.clone())
     }
 
@@ -339,7 +339,7 @@ impl IdentityStore for PgIdentityStore {
         .bind(&digest[..])
         .fetch_optional(&self.pool)
         .await
-        .map_err(storage)?
+        .map_err(pg_storage)?
         .map(|r| r.identity())
         .transpose()
     }
@@ -351,7 +351,7 @@ impl IdentityStore for PgIdentityStore {
         .bind(name)
         .fetch_optional(&self.pool)
         .await
-        .map_err(storage)?
+        .map_err(pg_storage)?
         .map(|r| r.identity().map(|(i, _)| i))
         .transpose()
     }
@@ -374,7 +374,7 @@ impl IdentityStore for PgIdentityStore {
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await
-        .map_err(storage)?
+        .map_err(pg_storage)?
         .iter()
         .map(|r| r.identity().map(|(i, _)| i))
         .collect()
@@ -394,7 +394,7 @@ impl IdentityStore for PgIdentityStore {
         .bind(hi)
         .fetch_all(&self.pool)
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         names.sort();
         Ok(names)
     }

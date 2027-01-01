@@ -16,7 +16,7 @@ use sqlx::Row;
 use crate::codec::{self, Codec};
 use crate::features::CHANGESET_ZSTD_DICT;
 use crate::transaction::SessionLock;
-use crate::{storage, to_id, PostgresMetaStore, SchemaMode, SqliteMetaStore};
+use crate::{pg_storage, storage, to_id, PostgresMetaStore, SchemaMode, SqliteMetaStore};
 
 /// The schema version that adds `changeset_dicts`.
 pub const DICTS_SCHEMA_VERSION: i64 = 3;
@@ -311,7 +311,7 @@ impl Rows for PostgresMetaStore {
                 .bind(i64::try_from(limit).unwrap_or(i64::MAX))
                 .fetch_all(&self.pool)
                 .await
-                .map_err(storage)?;
+                .map_err(pg_storage)?;
         Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
@@ -319,7 +319,7 @@ impl Rows for PostgresMetaStore {
         sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM changeset_dicts")
             .fetch_one(&self.pool)
             .await
-            .map_err(storage)
+            .map_err(pg_storage)
     }
 
     async fn insert_dict(&self, id: i64, data: &[u8]) -> Result<bool> {
@@ -332,7 +332,7 @@ impl Rows for PostgresMetaStore {
         .bind(data)
         .execute(&self.pool)
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         Ok(r.rows_affected() == 1)
     }
 
@@ -349,7 +349,7 @@ impl Rows for PostgresMetaStore {
         .bind(data)
         .execute(&self.pool)
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         Ok(())
     }
 
@@ -359,7 +359,7 @@ impl Rows for PostgresMetaStore {
                 .bind(i64::try_from(limit).unwrap_or(i64::MAX))
                 .fetch_one(&self.pool)
                 .await
-                .map_err(storage)?;
+                .map_err(pg_storage)?;
         Ok(n as u64)
     }
 
@@ -373,7 +373,7 @@ impl Rows for PostgresMetaStore {
         .bind(HEAD_BYTES as i32)
         .fetch_all(&self.pool)
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
@@ -383,7 +383,7 @@ impl Rows for PostgresMetaStore {
             .bind(ids)
             .fetch_all(&self.pool)
             .await
-            .map_err(storage)?;
+            .map_err(pg_storage)?;
         Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
@@ -392,7 +392,7 @@ impl Rows for PostgresMetaStore {
             .bind(id)
             .fetch_one(&self.pool)
             .await
-            .map_err(storage)
+            .map_err(pg_storage)
     }
 
     async fn try_lock(&self) -> Result<bool> {
@@ -402,13 +402,13 @@ impl Rows for PostgresMetaStore {
         if held.is_some() {
             return Ok(true);
         }
-        let mut lock = SessionLock::on(self.lease_pool.acquire().await.map_err(storage)?);
+        let mut lock = SessionLock::on(self.lease_pool.acquire().await.map_err(pg_storage)?);
         let got: bool = sqlx::query_scalar(
             "SELECT pg_try_advisory_lock(518586625, hashtext(current_schema()::text))",
         )
         .fetch_one(lock.conn())
         .await
-        .map_err(storage)?;
+        .map_err(pg_storage)?;
         if got {
             *held = Some(lock);
         } else {
@@ -424,7 +424,7 @@ impl Rows for PostgresMetaStore {
         sqlx::query("SELECT pg_advisory_unlock(518586625, hashtext(current_schema()::text))")
             .execute(lock.conn())
             .await
-            .map_err(storage)?;
+            .map_err(pg_storage)?;
         lock.released();
         Ok(())
     }

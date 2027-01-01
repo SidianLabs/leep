@@ -1374,6 +1374,7 @@ impl Client {
         let askable = !["/v1/land", "/v1/submit"]
             .iter()
             .any(|p| built.url().path().ends_with(p));
+        let asked = (built.method().to_string(), built.url().clone());
         let mut current = built;
         let mut attempt = 1;
         let mut drops = 0;
@@ -1407,7 +1408,10 @@ impl Client {
             crate::skew::observe(resp.headers());
             let status = resp.status();
             if status.is_success() {
-                return Ok(resp);
+                return match self.sent_to_login(&asked.0, &asked.1, &resp) {
+                    Some(e) => Err(e),
+                    None => Ok(resp),
+                };
             }
             if blob_upload && self.refused_uploads_return && no_room(&resp) {
                 return Err(self.error_from(resp));
@@ -1481,6 +1485,38 @@ impl Client {
             }
             return Err(self.error_from(resp));
         }
+    }
+
+    /// A page something in front of the server answered after redirecting
+    /// the request to another path at the same address (its login page,
+    /// say): the request never reached the endpoint it was sent to, as a
+    /// gateway redirects instead of passing a request on.
+    fn sent_to_login(
+        &self,
+        method: &str,
+        asked: &reqwest::Url,
+        resp: &Response,
+    ) -> Option<CliError> {
+        let page = content_type(resp.headers()).is_some_and(|c| is_html("", Some(&c)));
+        if resp.url().path() == asked.path() || names_leep(resp.headers()) || !page {
+            return None;
+        }
+        Some(
+            CliError::user(format!(
+                "{} answered {method} {} with a redirect to {}, a page rather than Leep's \
+                 answer; the request was not passed on to the server",
+                self.shown,
+                asked.path(),
+                crate::redirect::shown(resp.url())
+            ))
+            .with_hint(
+                "usually a gateway in front of the server asking for a login, because its \
+                 service token is missing or has expired: check LEEP_EXTRA_HEADERS, and the \
+                 URL with `leep whoami`",
+            )
+            .with_request_id(Some(self.request_id()))
+            .with_delivery(Delivery::Foreign),
+        )
     }
 
     fn error_from(&self, resp: Response) -> CliError {
@@ -4351,6 +4387,19 @@ fn next_step(e: CliError, server: &str, echoed: bool) -> CliError {
             "`leep whoami` shows which token was sent and where it comes from; log in \
              again with `leep auth login --server {server}`{again}"
         ),
+        // Not a fault of the server (a database it cannot reach for now,
+        // a land it could not admit after a forward got no answer), and
+        // without `Leep-Refused` the request may have taken effect.
+        ErrorKind::Server
+            if echoed
+                && e.http_status() == Some(503)
+                && e.refused().is_none()
+                && e.server_code() == Some(leep_core::api::error_code::UNAVAILABLE) =>
+        {
+            "this usually passes in a few seconds: run the command again then; if it was \
+             changing something, see first whether the change was made"
+                .to_string()
+        }
         ErrorKind::Server if echoed => "the server failed; run the command again, and if it \
                                         keeps failing, report it with the request id below"
             .to_string(),
@@ -5062,7 +5111,7 @@ mod tests {
         assert!(e.to_string().contains("was cut off after 11 bytes"), "{e}");
         let hint = e.hint().unwrap();
         assert!(hint.contains("may or may not have taken effect"), "{hint}");
-        assert!(e.answer_lost());
+        assert!(e.unsure().is_some());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
@@ -5102,7 +5151,7 @@ mod tests {
         assert!(e.to_string().contains("was cut off after 11 bytes"), "{e}");
         let hint = e.hint().unwrap();
         assert!(hint.contains("may or may not have taken effect"), "{hint}");
-        assert!(e.answer_lost());
+        assert!(e.unsure().is_some());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
@@ -5121,7 +5170,7 @@ mod tests {
         assert!(!msg.contains("check the URL"), "{msg}");
         let hint = e.hint().unwrap();
         assert!(hint.contains("may or may not have taken effect"), "{hint}");
-        assert!(e.answer_lost());
+        assert!(e.unsure().is_some());
         assert_eq!(seen.load(Ordering::SeqCst), 1, "a note is not sent again");
         let (url, seen) = stub(&[""]);
         let c = Client::new(&url);
@@ -5174,7 +5223,7 @@ mod tests {
         assert!(msg.contains("stopped answering"), "{msg}");
         assert!(e.hint().unwrap().contains("not sent"), "{e:?}");
         assert!(!e.hint().unwrap().contains("check the URL"), "{e:?}");
-        assert!(!e.answer_lost());
+        assert_eq!(e.unsure(), None);
         let fresh = Client::new(&url);
         let e = fresh
             .json::<serde_json::Value>(fresh.http.get(fresh.url("/v1/refs/main")))
@@ -6839,6 +6888,49 @@ mod tests {
         let (client, _) = recording(Client::new(&url));
         client.land_resending(&req).unwrap();
         assert_eq!(seen.lock().unwrap().len(), 6);
+    }
+
+    /// A database the server cannot reach (503 `unavailable` with
+    /// `Retry-After`, without `Leep-Refused`): the request is sent once, is
+    /// not taken as refused, and the hint says to try again soon after
+    /// looking, not to report a fault. A 500 keeps its hint.
+    #[test]
+    fn an_unreachable_database_says_wait_and_look() {
+        let body = format!(
+            r#"{{"error":"{}","code":"unavailable"}}"#,
+            leep_core::api::DATABASE_UNAVAILABLE
+        );
+        let db = || reply("503 Service Unavailable", "retry-after: 2\r\n", &body);
+        for (what, ok, ask) in requests_of_a_commit() {
+            let (url, seen) = body_stub(vec![db(), ok.clone()]);
+            let (client, _) = recording(Client::new(&url));
+            let e = ask(&client).unwrap_err();
+            assert_eq!(seen.lock().unwrap().len(), 1, "{what}");
+            assert_eq!((e.kind(), e.refused()), (ErrorKind::Server, None), "{what}");
+            assert!(
+                e.to_string().contains("cannot reach its database"),
+                "{what}: {e}"
+            );
+            let hint = e.hint().unwrap_or_default();
+            assert!(
+                hint.contains("few seconds") && hint.contains("see first"),
+                "{what}: {hint}"
+            );
+            assert!(!hint.contains("report it"), "{what}: {hint}");
+
+            let (url, _) = body_stub(vec![reply(
+                "500 Internal Server Error",
+                "",
+                r#"{"error":"internal server error","code":"internal"}"#,
+            )]);
+            let (client, _) = recording(Client::new(&url));
+            let hint = ask(&client)
+                .unwrap_err()
+                .hint()
+                .unwrap_or_default()
+                .to_string();
+            assert!(hint.contains("report it"), "{what}: {hint}");
+        }
     }
 
     /// Only the server's own word that nothing was done is waited on, and

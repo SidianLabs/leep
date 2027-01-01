@@ -16,7 +16,7 @@ use leep_core::outln;
 
 use super::{print_json, Remote};
 use crate::client::Client;
-use crate::error::{CliError, ErrorKind, Result};
+use crate::error::{CliError, ErrorKind, Result, Unsure};
 use crate::fmt::{one_line, plural, short, utc_time};
 use crate::state::WorkCopy;
 
@@ -171,6 +171,20 @@ pub fn new_key() -> String {
 
 /// A server older than ADR 0095, or one started with `--sessions off`,
 /// has no sessions.
+/// A refused start whose key this working copy could not forget: the
+/// refusal stays the error, and its hint says the key is still kept.
+fn still_kept(e: CliError, key: &str, saving: &CliError) -> CliError {
+    let kept = format!(
+        "this working copy still keeps the key {key}, as saving it without the key failed \
+         ({saving}); no session has that key, and `leep session end` forgets it"
+    );
+    let hint = match e.hint() {
+        Some(h) => format!("{h}. Also, {kept}"),
+        None => kept,
+    };
+    e.with_hint(hint)
+}
+
 fn unsupported(e: CliError) -> CliError {
     let off = e.kind() == ErrorKind::NotFound
         && (e.server_code().is_none() || e.message().contains("keeps none"));
@@ -211,7 +225,7 @@ fn declare(r: &Remote, a: &DeclareArgs, wc: Option<&mut WorkCopy>, start: bool) 
 pub fn declare_session(
     r: &Remote,
     a: &DeclareArgs,
-    wc: Option<&mut WorkCopy>,
+    mut wc: Option<&mut WorkCopy>,
     start: bool,
 ) -> Result<(String, leep_core::api::DeclareSessionResponse)> {
     let made = session_key(a.session.as_deref(), wc.as_deref()).is_none();
@@ -272,23 +286,52 @@ pub fn declare_session(
         scope,
         claims,
     };
+    // A key made here is kept before the request goes out: if the answer
+    // is lost, the same command again sends the same key, and the server
+    // goes on with that session instead of starting a second one.
+    if made {
+        if let Some(wc) = wc.as_deref_mut() {
+            wc.state.session = Some(key.clone());
+            wc.save_state()?;
+        }
+    }
     r.client.set_session(Some(&key));
-    let resp = r
-        .client
-        .declare_session(&req)
-        .map_err(unsupported)
-        .map_err(|e| {
-            // A key made here is kept only once the server answers, so the
-            // same command again would start another session.
-            if made && e.answer_lost() {
-                e.with_hint(
-                    "the session may have been started before its answer was lost: `leep \
-                     session list` shows your sessions. Starting one again makes a second one",
-                )
-            } else {
-                e
+    let resp = match r.client.declare_session(&req) {
+        Ok(resp) => resp,
+        Err(e) => {
+            let mut e = e;
+            if let (true, Some(wc)) = (made, wc.as_deref_mut()) {
+                let said = match e.unsure() {
+                    Some(Unsure::Lost) => {
+                        "the session may have been started before its answer was lost"
+                    }
+                    Some(Unsure::ServerError) => {
+                        "the server reported an error, and the session may or may not have \
+                         been started"
+                    }
+                    Some(Unsure::TimedOut) => {
+                        "the server stopped the request at its time limit, and the session may \
+                         or may not have been started"
+                    }
+                    // Certainly not started: the key names nothing.
+                    None => {
+                        wc.state.session = None;
+                        let e = unsupported(e);
+                        return Err(match wc.save_state() {
+                            Ok(()) => e,
+                            Err(saving) => still_kept(e, &key, &saving),
+                        });
+                    }
+                };
+                e = e.with_hint(format!(
+                    "{said}: its key {key} is kept in this working copy, so the same command \
+                     again goes on with that session rather than starting a second one (`leep \
+                     session list` shows your sessions)"
+                ));
             }
-        })?;
+            return Err(unsupported(e));
+        }
+    };
     // Kept so later commits here carry the key; an env key stays the
     // caller's to set.
     if let Some(wc) = wc {
@@ -461,7 +504,26 @@ fn current(
     mine(r, &key)
 }
 
-fn end(r: &Remote, a: &EndArgs, wc: Option<&mut WorkCopy>) -> Result<i32> {
+fn end(r: &Remote, a: &EndArgs, mut wc: Option<&mut WorkCopy>) -> Result<i32> {
+    // A key kept here whose start never reached the server names no
+    // session: forget it, so that the working copy is clean again.
+    let kept = match (&a.id, session_key(a.session.as_deref(), None), &wc) {
+        (None, None, Some(w)) => w.state.session.clone(),
+        _ => None,
+    };
+    if let (Some(key), Some(w)) = (&kept, wc.as_deref_mut()) {
+        if find_mine(r, key)?.is_none() {
+            w.state.session = None;
+            w.save_state()?;
+            return Err(CliError::not_found(format!(
+                "you have no session with key {key} on this server, so none was ended; this \
+                 working copy no longer keeps the key"
+            ))
+            .with_hint(
+                "`leep session start -t \"what you are doing\"` starts one with a new key",
+            ));
+        }
+    }
     let s = current(r, a.id, a.session.as_deref(), wc.as_deref())?;
     let ended = r.client.end_session(s.id).map_err(unsupported)?;
     // Forget the key here, so the next commit starts a new session rather

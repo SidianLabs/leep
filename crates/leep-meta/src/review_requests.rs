@@ -15,7 +15,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool};
 
 use crate::sqlite::begin_immediate;
 use crate::transaction::begin;
-use crate::{storage, to_id};
+use crate::{pg_storage, storage, to_id};
 
 /// The schema version that added the tables.
 pub(crate) const REVIEW_REQUESTS_SCHEMA_VERSION: i64 = 8;
@@ -84,7 +84,7 @@ fn states(f: &ReviewRequestFilter) -> Vec<&'static str> {
 // --- Postgres -----------------------------------------------------------------
 
 pub(crate) async fn pg_put(pool: &PgPool, req: &NewReviewRequest) -> Result<ReviewRequest> {
-    let mut tx = begin(pool).await.map_err(storage)?;
+    let mut tx = begin(pool).await.map_err(pg_storage)?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO review_requests (changeset, target_ref, requester, message, created) \
          VALUES ($1, $2, $3, $4, $5) RETURNING id",
@@ -96,7 +96,7 @@ pub(crate) async fn pg_put(pool: &PgPool, req: &NewReviewRequest) -> Result<Revi
     .bind(req.created)
     .fetch_one(&mut *tx)
     .await
-    .map_err(storage)?;
+    .map_err(pg_storage)?;
     if !req.reviewers.is_empty() {
         let mut q = QueryBuilder::<Postgres>::new(
             "INSERT INTO review_request_reviewers (request_id, reviewer) ",
@@ -105,9 +105,9 @@ pub(crate) async fn pg_put(pool: &PgPool, req: &NewReviewRequest) -> Result<Revi
             b.push_bind(id).push_bind(name);
         });
         q.push(" ON CONFLICT DO NOTHING");
-        q.build().execute(&mut *tx).await.map_err(storage)?;
+        q.build().execute(&mut *tx).await.map_err(pg_storage)?;
     }
-    tx.commit().await.map_err(storage)?;
+    tx.commit().await.map_err(pg_storage)?;
     Ok(created(to_u64(id)?, req))
 }
 
@@ -155,7 +155,7 @@ pub(crate) async fn pg_list(pool: &PgPool, f: &ReviewRequestFilter) -> Result<Ve
     .bind(to_i64(f.limit as u64))
     .fetch_all(pool)
     .await
-    .map_err(storage)?;
+    .map_err(pg_storage)?;
     let reqs = rows
         .iter()
         .map(RequestRow::request)
@@ -174,7 +174,7 @@ async fn pg_with_reviewers(pool: &PgPool, reqs: Vec<ReviewRequest>) -> Result<Ve
     .bind(ids)
     .fetch_all(pool)
     .await
-    .map_err(storage)?;
+    .map_err(pg_storage)?;
     Ok(attach(reqs, names))
 }
 
@@ -185,7 +185,7 @@ pub(crate) async fn pg_get(pool: &PgPool, id: u64) -> Result<Option<ReviewReques
     .bind(to_i64(id))
     .fetch_optional(pool)
     .await
-    .map_err(storage)?;
+    .map_err(pg_storage)?;
     let Some(row) = row else { return Ok(None) };
     Ok(pg_with_reviewers(pool, vec![row.request()?]).await?.pop())
 }
@@ -208,7 +208,7 @@ pub(crate) async fn pg_close(
     .bind(to_i64(id))
     .execute(pool)
     .await
-    .map_err(storage)?
+    .map_err(pg_storage)?
     .rows_affected();
     Ok(n == 1)
 }

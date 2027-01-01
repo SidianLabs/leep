@@ -1046,6 +1046,7 @@ fn duplicate(e: &Error) -> Error {
         Error::NotFound(m) => Error::NotFound(m.clone()),
         Error::Encoding(m) => Error::Encoding(m.clone()),
         Error::Storage(m) => Error::Storage(m.clone()),
+        Error::DatabaseUnavailable(m) => Error::DatabaseUnavailable(m.clone()),
         Error::Other(m) => Error::Other(m.clone()),
         Error::Indexing {
             kind,

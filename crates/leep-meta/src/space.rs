@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use leep_core::{Error, Result};
 use sqlx::Row;
 
-use crate::{storage, PostgresMetaStore, SchemaMode, SqliteMetaStore};
+use crate::{pg_storage, storage, PostgresMetaStore, SchemaMode, SqliteMetaStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -74,9 +74,9 @@ async fn postgres_facts(store: &PostgresMetaStore) -> Result<StorageFacts> {
     )
     .fetch_one(&store.pool)
     .await
-    .map_err(storage)?;
-    let database: i64 = row.try_get(0).map_err(storage)?;
-    let derived: i64 = row.try_get(1).map_err(storage)?;
+    .map_err(pg_storage)?;
+    let database: i64 = row.try_get(0).map_err(pg_storage)?;
+    let derived: i64 = row.try_get(1).map_err(pg_storage)?;
     // Only superusers and pg_read_all_settings may read it; without it the
     // caller cannot check free space and says so.
     let data_dir = sqlx::query_scalar::<_, String>("SELECT current_setting('data_directory')")

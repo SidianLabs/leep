@@ -295,3 +295,41 @@ fn a_tag_deleted_though_its_answer_was_lost_is_named_as_a_tag() {
     assert!(!err.contains("refs/tags"), "{err}");
     assert!(text(&out.stdout).contains("Tag v1 is gone (was "), "{err}");
 }
+
+/// A 408 of leep-server's own: the server stops a request at its time
+/// limit wherever it is, so the write may or may not have been done.
+#[test]
+fn a_timed_out_write_may_have_been_done() {
+    let wc = Wc::new();
+    {
+        let mut d = wc.mock.data.lock().unwrap();
+        d.time_out_cas_leep = 1;
+        d.busy_on.push(("/v1/refs/topic".into(), 2, 3600));
+    }
+    let out = wc.run(&["branch", "topic"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("making branch topic may or may not have been done"),
+        "{err}"
+    );
+    assert!(
+        err.contains("the server stopped the request at its time limit"),
+        "{err}"
+    );
+    assert!(!err.contains("was lost"), "{err}");
+}
+
+/// A gateway's 403 did not pass the write on: it is said as it is.
+#[test]
+fn a_gateway_refusal_is_said_as_it_is() {
+    let wc = Wc::new();
+    wc.mock.data.lock().unwrap().gateway =
+        Some(common::Gateway::WritePage(common::GatewayPage::html(403)));
+    let out = wc.run(&["branch", "topic"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(!err.contains("may or may not"), "{err}");
+    assert!(!err.contains("was lost"), "{err}");
+    assert_eq!(wc.ref_at("topic"), None);
+}
