@@ -220,6 +220,9 @@ pub struct Data {
     pub blame_checks_paths: bool,
     /// Every `POST /v1/notes` body, in order; `GET /v1/notes` lists them.
     pub notes: Vec<AddNoteRequest>,
+    /// Answer a note the same as one already written with that one and
+    /// `repeat`, as a server does within its window (ADR 0098).
+    pub repeat_notes: bool,
     /// The query of every `GET /v1/notes`, in order.
     pub note_queries: Vec<HashMap<String, String>>,
     /// Judge note staleness only at refs, as a server before ADR 0115: a
@@ -3084,6 +3087,7 @@ fn note_entry(id: u64, req: &AddNoteRequest) -> NoteEntry {
             anchor: req.anchor.value.clone(),
             agent_model: req.agent_model.clone(),
         },
+        repeat: false,
     }
 }
 
@@ -3102,6 +3106,14 @@ async fn add_note(
     let mut d = s.lock().unwrap();
     if let Some(code) = d.refuse_notes {
         return Err(refusal(&d, code));
+    }
+    if d.repeat_notes && req.supersedes.is_none() {
+        if let Some(i) = d.notes.iter().position(|n| *n == req) {
+            return Ok(Json(NoteEntry {
+                repeat: true,
+                ..note_entry(i as u64 + 1, &req)
+            }));
+        }
     }
     d.notes.push(req.clone());
     Ok(Json(note_entry(d.notes.len() as u64, &req)))

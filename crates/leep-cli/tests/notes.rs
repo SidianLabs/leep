@@ -340,6 +340,43 @@ fn a_note_newer_than_the_base_is_not_stale() {
     );
 }
 
+/// A note the server answers as a repeat of one written moments before is
+/// told as that note, not as a second one.
+#[test]
+fn a_repeated_note_is_told_as_the_first() {
+    let mock = Mock::start();
+    mock.data.lock().unwrap().repeat_notes = true;
+    let dir = tempfile::tempdir().unwrap();
+    let id = "a".repeat(64);
+    let run = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_leep"))
+            .current_dir(dir.path())
+            .env("LEEP_SERVER", &mock.url)
+            .env_remove("LEEP_TOKEN")
+            .args(["note", "add", "--changeset", &id, "-t", "x"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let first = run();
+    assert!(first.starts_with("note 1 written"), "{first}");
+    let again = run();
+    assert!(
+        again.starts_with("note 1 was already written moments ago"),
+        "{again}"
+    );
+    assert!(
+        again.trim_end().ends_with("no second one was made"),
+        "{again}"
+    );
+    assert_eq!(mock.data.lock().unwrap().notes.len(), 1);
+}
+
 /// A 500, a 503 without `Leep-Refused` or a 408 may follow a note written,
 /// and says so; a 503 with the header did nothing, and says nothing of it.
 #[test]
@@ -373,6 +410,10 @@ fn a_server_error_on_a_note_says_it_may_have_been_written() {
         assert!(!out.status.success(), "{code} {header:?}: {err}");
         if let Some(said) = said {
             assert!(err.contains(said), "{code} {header:?}: {err}");
+            assert!(
+                err.contains("The same command again within 10 minutes is answered with that note"),
+                "{code} {header:?}: {err}"
+            );
         }
         assert_eq!(
             err.contains("may or may not"),
@@ -381,6 +422,51 @@ fn a_server_error_on_a_note_says_it_may_have_been_written() {
         );
         assert!(!err.contains("answer was lost"), "{code} {header:?}: {err}");
     }
+}
+
+/// A note that supersedes another is never answered as a repeat, so after
+/// an error that may follow its write the hint says what the same command
+/// again would get if it was written: a refusal, as the old note is closed.
+#[test]
+fn a_superseding_note_that_may_have_been_written_says_a_second_try_is_refused() {
+    let mock = Mock::start();
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.feature_headers = true;
+        d.refuse_notes = Some(500);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_leep"))
+        .current_dir(dir.path())
+        .env("LEEP_SERVER", &mock.url)
+        .env_remove("LEEP_TOKEN")
+        .args([
+            "note",
+            "add",
+            "--changeset",
+            &"a".repeat(64),
+            "-t",
+            "x",
+            "--supersedes",
+            "7",
+        ])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("may or may not have been written"), "{err}");
+    assert!(
+        err.contains("`leep note list --mine` shows your notes"),
+        "{err}"
+    );
+    assert!(
+        err.contains(
+            "The same command again is refused if it was written, as note 7 is then no longer \
+             open: that refusal means the first write most likely worked"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("answered with that note"), "{err}");
 }
 
 /// A mistake in `note add` shows a usage line with the anchor choices and

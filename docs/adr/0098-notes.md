@@ -374,6 +374,48 @@ written.
   (`endorsed`, `human`, `agent`) counts the items kept. MCP renders the
   section last, its words in the fence; the CLI quotes them.
 
+### 13. A repeated write (third change)
+A note whose answer is lost (the connection closes after the request went
+out, or the answer is cut off) may have been written. Run again, the same
+`leep note add` or MCP `leep_note` wrote a second, identical note. The
+server now answers such a repeat with the first note instead:
+
+- A repeat is a write from the same principal with the same kind, trust
+  (a human's note is never answered with the same principal's agent
+  note), anchor type, anchor (after it is resolved: a full changeset id,
+  a planned path that exists stored as a path), subject, lines, title and
+  body, in the same session or with no session for both, while the first
+  is open and not past its `expires`, and written at most
+  `NOTE_REPEAT_WINDOW_SECS` (10 minutes, `leep_core::coord`) before. A
+  write with `supersedes` is never one.
+- The subject is what the note is about, not the revision it was written
+  at: a note without `at` is anchored at a ref's newest head, which on a
+  busy ref moves between a lost answer and the command run again. For a
+  file it is the file's text (`at_blob`): the same text at another head
+  is the same note, another text another note. A directory, a planned
+  path, a ref and a changeset need nothing more than the anchor. A review
+  request keeps the changeset it asks about (`at_changeset`), as a new
+  submission is a new thing to write about.
+- The answer is the first note with `"repeat": true` (absent otherwise,
+  `#[serde(default)]`; a client that does not know it sees the note it
+  asked for). Nothing is written, no event is sent, and the repeat does
+  not count against the open, hourly or daily caps. `leep note add` says
+  the note was already written.
+- The lookup reads the principal's newest open notes, as many as the
+  hourly cap allows (`list_notes` by principal, on `notes_principal`), so
+  a window of at most an hour holds every note that could match. No
+  column, table or `CoordStore` method is added.
+- Two identical writes at the same moment both find no first and make two
+  notes. Closing that needs a key unique to the write (a column and a
+  unique index, or a table of recent keys), which is a stored format
+  change; it is left open.
+- The cost: the same note meant twice within the window is kept once.
+  After 10 minutes, or in another session, it is written again.
+
+The other way, a key the client makes and the server stores, would be
+exact and would close the race, at the price of a new column and a
+migration; it stays open for when the race matters.
+
 ## Not in this change
 Later: symbol and issue anchors, line-level staleness by blame, events
 (ADR 0099), an un-endorse route if staleness proves too coarse.
