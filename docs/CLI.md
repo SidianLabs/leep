@@ -3908,15 +3908,17 @@ the working copy. The commands whose writes have all been checked
 (`commit`, `amend`, `switch`, `checkout`, `sync`, `merge`, `rebase`,
 `restack`, `cherry-pick`, `revert`, `stash`, `reset` and `land`) then say
 whether they had changed anything before it: `nothing was changed` when
-they had not written or removed a file of the working copy, saved a record
-of their own, kept a copy in `.leep/saved`, or sent a request that may
-change something on the server; `leep had already changed something before
+they had not made or removed a file or folder of the working copy, saved a
+record of their own, kept a copy in `.leep/saved`, or sent a request that
+may change something on the server; `leep had already changed something before
 that; `leep status` shows where this working copy stands` when one of those
 is certain. A request with no good answer (one lost, say) may or may not
 have been carried out, so after one they say neither, unless something
-else was certainly changed. Requests that only read, and uploads of blobs
-and changesets that no ref names yet, do not count: nobody sees those
-until a later request names them. Every other command says neither. A
+else was certainly changed. Requests that only read and uploads of blobs
+do not count: a blob is stored under its hash alone and nobody sees it
+until a changeset names it. Creating a changeset, merging, rebasing and
+landed copies count, since the server also records who made them and what
+a squash holds. Every other command says neither. A
 file past a size limit says which limits it can be. When both are on one
 disk a checkout needs room for each file twice;
 `leep cache prune --all` or `LEEP_CACHE_DIR` on another disk makes room,

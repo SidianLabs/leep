@@ -2731,8 +2731,26 @@ pub(crate) fn prune_empty_dirs(root: &Path, file: &Path) {
         if d == root || fs::remove_dir(d).is_err() {
             break;
         }
+        crate::changes::changed();
         dir = d.parent();
     }
+}
+
+/// `fs::create_dir_all`, noting a change when a folder was made, even if
+/// a deeper one then failed.
+fn make_folders(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let first = dir
+        .ancestors()
+        .take_while(|a| fs::symlink_metadata(a).is_err())
+        .last();
+    let made = fs::create_dir_all(dir);
+    if first.is_some_and(|f| fs::symlink_metadata(f).is_ok()) {
+        crate::changes::changed();
+    }
+    made
 }
 
 /// The folder in `.leep` that holds files being written into the working
@@ -2777,7 +2795,7 @@ fn write_file_with(
     rename: Rename,
 ) -> Result<()> {
     if let Some(parent) = abs.parent() {
-        fs::create_dir_all(parent)?;
+        make_folders(parent)?;
     }
     fs::create_dir_all(tmp)?;
     if fs::symlink_metadata(tmp)?.file_type().is_symlink() {
@@ -3009,6 +3027,57 @@ mod tests {
     }
 
     use super::*;
+
+    /// A write into a new folder that fails past the size limit counts the
+    /// folder it made as a change. Run in a child process of its own: the
+    /// limit and what `changes` heard of are the whole process's.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_made_for_a_write_that_fails_is_a_change() {
+        const CHILD: &str = "LEEP_TEST_FOLDER_WRITE_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(root);
+            crate::changes::claims();
+            let lim = libc::rlimit {
+                rlim_cur: 10,
+                rlim_max: 10,
+            };
+            // SAFETY: plain calls on this process's own limit and signal.
+            unsafe {
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &lim), 0);
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            }
+            let abs = root.join("new/deep/f.txt");
+            let e = write_file(&tmp_dir(&root), &abs, &[b'x'; 100], FileKind::Regular);
+            let e = e.unwrap_err().with_what_changed();
+            // Stdout is a pipe: the size limit does not hold it.
+            let made = root.join("new").is_dir();
+            std::io::Write::write_all(
+                &mut std::io::stdout(),
+                format!("CHILD {made} :: {e}\n").as_bytes(),
+            )
+            .unwrap();
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp_dir(d.path())).unwrap();
+        let name = "materialize::tests::a_folder_made_for_a_write_that_fails_is_a_change";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, d.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let at = said.find("CHILD ").expect(&said);
+        let line = said[at..].lines().next().unwrap();
+        assert!(line.starts_with("CHILD true :: "), "{line}");
+        assert!(line.contains("File too large"), "{line}");
+        assert!(!line.contains("nothing was changed"), "{line}");
+        assert!(
+            line.contains("leep had already changed something"),
+            "{line}"
+        );
+    }
 
     /// Files edited while a checkout downloaded: only a command that has
     /// `--force` names it, as for a file in the way.

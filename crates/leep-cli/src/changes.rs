@@ -6,19 +6,21 @@
 //! ([`claims`]): their writes all go through the points below. Every other
 //! command says neither, so a new one is safe until it is checked.
 //!
-//! A lasting change, noted by [`changed`], is a file of the working copy
-//! written or removed ([`crate::materialize::write_file`] and the removals
-//! beside it), a record of leep's own saved ([`crate::state`], durable
-//! writes only), a copy kept in `.leep/saved` ([`crate::saved`], and the
-//! copies a merge sets aside), or a good answer to a request that moves a
-//! ref or adds something others see. A request that is not a GET may
-//! change something on the server even when its answer is lost, so each is
-//! noted as [`unknown`] before it is sent ([`sent`]), except the few that
-//! leave what anyone sees as it was: queries sent as POSTs, and uploads of
-//! blobs and changesets that no ref names (they are reachable from nothing
-//! until a later request names them, and the server collects them if none
-//! does).
-
+//! A lasting change, noted by [`changed`], is a file or folder of the
+//! working copy made or removed ([`crate::materialize::write_file`] and the
+//! removals beside it), a record of leep's own saved ([`crate::state`],
+//! durable writes only), a copy kept in `.leep/saved` ([`crate::saved`],
+//! and the copies a merge sets aside), or a good answer to a request that
+//! moves a ref or adds something others see. A request that is not a GET
+//! may change something on the server even when its answer is lost, so each
+//! is noted as [`unknown`] before it is sent ([`sent`]), except the few that
+//! leave what anyone sees as it was: queries sent as POSTs (a land check,
+//! a context query) and uploads of blobs. A blob is stored under its hash
+//! alone, with no row saying who sent it, and is reachable from nothing
+//! until a changeset names it. Creating a changeset, a merge, a rebase and
+//! landed copies are not on that list: they also store rows (who made it,
+//! what a squash holds, a copy's link) that change what others are told.
+//!
 use std::sync::atomic::{AtomicU8, Ordering};
 
 const CHANGED: u8 = 1;
@@ -73,10 +75,6 @@ fn leaves_as_is(method: &str, path: &str) -> bool {
             "/v1/blobs/missing"
                 | "/v1/blobs/batch"
                 | "/v1/blobs/upload"
-                | "/v1/changesets"
-                | "/v1/merge"
-                | "/v1/rebase"
-                | "/v1/landed-copies"
                 | "/v1/land/check"
                 | "/v1/context"
         ),
@@ -167,6 +165,10 @@ mod tests {
             ("DELETE", "/v1/sessions/3"),
             ("POST", "/v1/git/style"),
             ("POST", "/v1/notes"),
+            ("POST", "/v1/changesets"),
+            ("POST", "/v1/merge"),
+            ("POST", "/v1/rebase"),
+            ("POST", "/v1/landed-copies"),
         ] {
             assert!(!leaves_as_is(m, p), "{m} {p}");
         }

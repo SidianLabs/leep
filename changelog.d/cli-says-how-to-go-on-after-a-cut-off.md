@@ -14,5 +14,7 @@
   whose writes are checked (commit, amend, switch, checkout, sync, merge,
   rebase, restack, cherry-pick, revert, stash, reset and land) the message
   ends with `nothing was changed` only when the command had changed
-  nothing, or says that it had when that is certain; after a request whose
-  answer was lost, and for every other command, it says neither.
+  nothing (no file or folder, record, kept copy or server request other
+  than a read or a blob upload), or says that it had when that is certain;
+  after such a request with no good answer, and for every other command,
+  it says neither.
