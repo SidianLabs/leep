@@ -866,6 +866,9 @@ fn write_replacing(path: &Path, bytes: &[u8], private: bool, durable: bool) -> R
     let _ = private;
     // A full disk names the file: "no space left" alone says not what for.
     let named = |e: std::io::Error| CliError::from(e).writing(path, WriteTo::Own);
+    if durable && crate::changes::fail_write(path) {
+        return Err(named(std::io::ErrorKind::StorageFull.into()));
+    }
     opts.open(&tmp)
         .and_then(|mut f| {
             f.write_all(bytes)?;

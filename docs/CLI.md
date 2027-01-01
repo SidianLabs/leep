@@ -2325,8 +2325,9 @@ changes, no merge or pick in progress, B's tip is the ref's head). The same
 restack run again once it has finished (or was cut off just after it made
 NAME and moved the copy there) says so and where the copies are, with exit
 6 and nothing changed: that is when the copy is on NAME as the restack left
-it, `--as NAME` is given, there is no `--after`, and NAME's copies still sit
-right on REV's head. Otherwise it finds H, the last commit of A that REV
+it, `--as NAME` is given, there is no `--after`, NAME's copies still sit
+right on REV's head, and B's head is still the tip the restack copied (a
+commit on B since is not in the copies). Otherwise it finds H, the last commit of A that REV
 holds:
 
 - `--after ID` names it. ID must be one of B's commits since its merge base
@@ -3889,15 +3890,21 @@ is the blob's own: it is tried four times and the error names the blob.
 
 A write that fails, on a full disk or past a file size limit (`ulimit -f`)
 or for any other reason, names the file and whether it was in the cache or
-the working copy, and the message ends by saying whether the command had
-changed anything before it: `nothing was changed` when it had not written a
-file of the working copy, saved a record of its own or moved or added
-anything on the server; `leep had already changed something before that;
-`leep status` shows where this working copy stands` when it had. Commands
-that also write files another way (`init`, `clone`, `restore`, `resolve`,
-`saved`, `workspace`, `config`, `auth`, `agent`, `env`, `private`,
-`keygen`, `upgrade`) add neither. A file past a size limit says which
-limits it can be. When both are on one disk a checkout needs room for each file twice;
+the working copy. The commands whose writes have all been checked
+(`commit`, `amend`, `switch`, `checkout`, `sync`, `merge`, `rebase`,
+`restack`, `cherry-pick`, `revert`, `stash`, `reset` and `land`) then say
+whether they had changed anything before it: `nothing was changed` when
+they had not written or removed a file of the working copy, saved a record
+of their own, kept a copy in `.leep/saved`, or sent a request that may
+change something on the server; `leep had already changed something before
+that; `leep status` shows where this working copy stands` when one of those
+is certain. A request with no good answer (one lost, say) may or may not
+have been carried out, so after one they say neither, unless something
+else was certainly changed. Requests that only read, and uploads of blobs
+and changesets that no ref names yet, do not count: nobody sees those
+until a later request names them. Every other command says neither. A
+file past a size limit says which limits it can be. When both are on one
+disk a checkout needs room for each file twice;
 `leep cache prune --all` or `LEEP_CACHE_DIR` on another disk makes room,
 and running the same command again keeps what it downloaded unless the
 cache was emptied. A command that only shows file contents (`leep diff`,

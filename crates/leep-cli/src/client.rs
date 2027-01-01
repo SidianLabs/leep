@@ -1273,7 +1273,9 @@ impl Client {
             .map(|u| u.path().trim_end_matches('/').to_string())
             .unwrap_or_default();
         let path = path.strip_prefix(base.as_str()).unwrap_or(path);
-        crate::private::check_request(req.method(), req.url(), path)
+        crate::private::check_request(req.method(), req.url(), path)?;
+        crate::changes::sent(req.method().as_str(), path);
+        Ok(())
     }
 
     /// One attempt, as built: what callers that read the status themselves
@@ -1990,10 +1992,6 @@ impl Client {
         target_ref: Option<&str>,
         land: Option<&SubmitLand>,
     ) -> Result<Submitted> {
-        // It may move a ref, and its answer may be lost: no claim either way.
-        if target_ref.is_some() || land.is_some() {
-            crate::changes::unknown();
-        }
         let json = |e: serde_json::Error| CliError::user(format!("bad request: {e}"));
         let mut batch = leep_core::blob_batch::Encoder::new();
         for (hash, data) in files {

@@ -136,3 +136,91 @@ fn a_write_that_fails_after_a_change_says_so() {
     let out = wc.run(None, &["switch", "feature"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
 }
+
+/// `leep` with a durable write of `name` failing once the command got to
+/// `after` (debug builds; see `changes::fail_write`).
+fn failing(wc: &Wc, name: &str, after: &str, args: &[&str]) -> Output {
+    wc.cmd(None)
+        .env("LEEP_DEBUG_FAIL_WRITE", name)
+        .env("LEEP_DEBUG_FAIL_WRITES_AFTER", after)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+const ALREADY: &str = "; leep had already changed something before that; `leep status` shows where this working copy stands";
+
+/// A land whose answers are all lost may have moved the ref. It stops
+/// there, before any local write, and says neither that nothing was
+/// changed nor that something was.
+#[test]
+fn a_land_whose_answers_are_all_lost_claims_nothing() {
+    let wc = Wc::new();
+    wc._mock.data.lock().unwrap().land_ids = true;
+    let out = wc.run(None, &["switch", "-c", "review/x"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    std::fs::write(wc.dir.path().join("a.txt"), "edited\n").unwrap();
+    let out = wc.run(None, &["commit", "-m", "x"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = wc.run(None, &["land", "--ref", "review/x"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    wc._mock.data.lock().unwrap().lose_land_answers = 4;
+    let out = failing(
+        &wc,
+        "state.json",
+        "/v1/land",
+        &["land", "--squash", "--ref", "main", "-m", "x: y"],
+    );
+    let err = text(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("may have been carried out"), "{err}");
+    assert!(!err.contains("nothing was changed"), "{err}");
+    assert!(!err.contains("already changed"), "{err}");
+}
+
+/// One lost answer, then a good one: the ref moved, so a local write that
+/// fails afterwards says something was changed.
+#[test]
+fn a_write_failing_after_a_resent_land_says_something_changed() {
+    let wc = Wc::new();
+    std::fs::write(wc.dir.path().join("a.txt"), "edited\n").unwrap();
+    let out = wc.run(None, &["commit", "-m", "x"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    wc._mock.data.lock().unwrap().lose_land_answers = 1;
+    let out = failing(&wc, "state.json", "/v1/land", &["land", "--ref", "main"]);
+    let line = refused(&out);
+    assert!(line.contains(", writing "), "{line}");
+    assert!(line.ends_with(ALREADY), "{line}");
+}
+
+/// A copy kept in `.leep/saved` lasts: a save that fails after it says
+/// something was changed.
+#[test]
+fn a_write_failing_after_a_kept_copy_says_something_changed() {
+    let wc = Wc::new();
+    std::fs::write(wc.dir.path().join("a.txt"), "edited\n").unwrap();
+    let out = failing(
+        &wc,
+        "state.json",
+        "saved",
+        &["reset", "--hard", "--force", "main"],
+    );
+    let line = refused(&out);
+    assert!(line.contains(", writing "), "{line}");
+    assert!(line.ends_with(ALREADY), "{line}");
+    let saved = std::fs::read_dir(wc.dir.path().join(".leep/saved")).unwrap();
+    assert!(saved.count() > 0, "no copy was kept");
+}
+
+/// A command outside the checked list says neither, however its write
+/// failed.
+#[test]
+fn a_command_outside_the_list_claims_nothing() {
+    let wc = Wc::new();
+    std::fs::remove_file(wc.dir.path().join("a.txt")).unwrap();
+    let out = wc.run(Some(0), &["restore", "a.txt"]);
+    let line = refused(&out);
+    assert!(line.contains(", writing "), "{line}");
+    assert!(!line.contains("nothing was changed"), "{line}");
+    assert!(!line.contains("already changed"), "{line}");
+}

@@ -2229,6 +2229,20 @@ fn switch_create_starts_at_the_base_or_a_given_rev() {
         )
     );
     assert_eq!(ctx.wc.config.target_ref, "old");
+
+    // With an uncommitted change that switch would overwrite, the switch
+    // it names refuses and says why and how to go on.
+    write(&ctx, "a.txt", "mine\n");
+    let e = branch::switch(&mut ctx, &switch_args("topic", false, None)).unwrap_err();
+    let hint = e.hint().unwrap_or_default().to_string();
+    let e = msg(e);
+    assert_eq!(
+        e,
+        "a.txt has uncommitted changes that this switch would overwrite; nothing was written"
+    );
+    assert!(hint.contains("`leep stash`"), "{hint}");
+    assert_eq!(read(&ctx, "a.txt"), "mine\n");
+    assert_eq!(ctx.wc.config.target_ref, "old");
 }
 
 #[test]

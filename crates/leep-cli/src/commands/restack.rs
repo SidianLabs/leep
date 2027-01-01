@@ -239,7 +239,14 @@ fn finished_here(
 ) -> Option<String> {
     let r = ctx.wc.state.restacked_from.as_ref()?;
     let asked = args.name.as_deref() == Some(branch) && args.after.is_none();
-    (asked && r.branch == branch && base == head).then(|| r.from.clone())
+    if !(asked && r.branch == branch && base == head) {
+        return None;
+    }
+    // The source got commits since (or its tip is not known): they are not
+    // in the copies, so the usual checks go on.
+    let tip = r.tip?;
+    let now = ctx.client.get_ref(&r.from).ok()?.target;
+    (now == Some(tip)).then(|| r.from.clone())
 }
 
 fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {

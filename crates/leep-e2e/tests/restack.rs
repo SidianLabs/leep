@@ -377,6 +377,17 @@ fn the_same_restack_again_says_it_is_done() {
     assert!(!all.contains("--after"), "{all}");
     assert_eq!((w.refs(&b), files(&b)), (refs, disk));
 
+    // The source gets a commit since: its copies are not all there, so the
+    // usual checks go on.
+    let c = w.wc("c");
+    w.ok(&c, &["switch", "review/b"]);
+    fs::write(c.join("c.txt"), "c\n").unwrap();
+    w.commit(&c, "B4 c.txt");
+    w.ok(&c, &["land", "--ref", "review/b"]);
+    let out = w.run(&b, &["restack", "--as", "review/b-2"]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!all.contains("is already the restack"), "{all}");
+
     // main moves on: not certain any more.
     w.ok(&a, &["switch", "main"]);
     fs::write(a.join("m.txt"), "m\n").unwrap();

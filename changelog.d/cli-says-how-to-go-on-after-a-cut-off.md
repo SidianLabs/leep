@@ -4,12 +4,15 @@
   manual steps.
 - **Changed.** `leep restack` run again after it finished says it is done
   and where the copies are (exit 6), instead of asking for `--after`, when
-  the copy is on the ref it made, `--as` names it, and its copies still sit
-  on the target's head.
+  the copy is on the ref it made, `--as` names it, its copies still sit on
+  the target's head, and the source ref has had no commit since.
 - **Changed.** `leep switch -c NAME` and `leep branch NAME` for an existing
   NAME say where it is, that `leep switch NAME` goes there, and whether it
   is where this run would have made it.
 - **Changed.** A failed write names its file for every error, not only a
-  full disk; a file past a size limit says which limits, and the message
-  ends with `nothing was changed` only when the command had changed nothing,
-  or says that it had.
+  full disk; a file past a size limit says which limits. For the commands
+  whose writes are checked (commit, amend, switch, checkout, sync, merge,
+  rebase, restack, cherry-pick, revert, stash, reset and land) the message
+  ends with `nothing was changed` only when the command had changed
+  nothing, or says that it had when that is certain; after a request whose
+  answer was lost, and for every other command, it says neither.

@@ -823,7 +823,10 @@ fn run(
             }
             kept.check(&ctx.wc.root, &path)?;
             match fs::remove_file(&abs) {
-                Ok(()) => stats.removed += 1,
+                Ok(()) => {
+                    stats.removed += 1;
+                    crate::changes::changed();
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
@@ -1026,7 +1029,10 @@ impl CutOff {
                 continue;
             }
             match fs::remove_file(&abs) {
-                Ok(()) => self.removed.push(path),
+                Ok(()) => {
+                    self.removed.push(path);
+                    crate::changes::changed();
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
@@ -2498,6 +2504,7 @@ pub(crate) fn remove_empty_folders(abs: &Path, path: &str) -> std::io::Result<()
     }
     for f in folders.iter().rev() {
         fs::remove_dir(f)?;
+        crate::changes::changed();
     }
     Ok(())
 }
