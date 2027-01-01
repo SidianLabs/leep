@@ -1448,9 +1448,18 @@ satisfied it (`approved by rhea (any reviewer)`, `approved by alice (owner)`,
 `needs no review (auto:docs_only)`) or what it still needs
 (`needs one of: alice, bob`), and ends with `diff: leep diff ID`. When
 more than ten paths still wait (the first land of a whole tree waits on
-every one), it lists the first ten waiting paths and then `... and N more
-paths need review, and M more need nothing more (`leep review status ID
---ref REF --all` lists every path)`; `--all` lists every path, and so does
+every one), it lists ten waiting paths, those rejected (a review that
+cannot be read counts as a rejection) or that none of their owners can
+approve now first, each group in the server's order, and then
+`... and N more paths need review, and M more need nothing more
+(`leep review status ID --ref REF --all` lists every path)`. When rejected
+paths or ones no owner can approve are among those left out, the count says
+so: `... and N more paths wait, R of them rejected and U that none of their
+owners can approve now, and M more need nothing more (...)`. One left out
+reads `1 more path needs review` or `1 more path waits: rejected`, and one
+needing nothing more `1 more needs nothing more`; the `, and M more ...`
+part is left out when there are none. `--all` lists every path, in the
+server's order, and so does
 `--json`, which keeps the server's rule names (`owner`, `pending`, ...).
 The lines after an approve or reject that leave paths waiting are cut the
 same way. A path whose
@@ -4056,9 +4065,11 @@ Errors print `leep: MESSAGE` on stderr, sometimes followed by `hint: ...`.
 A land refused because it needs review is a normal step, so it prints
 guidance instead: `leep: ID needs review before it can land on REF:`, one
 line per path still waiting (`PENDING  src/a.rs  needs one of: rhea (from
-src/OWNERS)`), the first ten of them when more wait, then `... and N more
-paths need review (`leep review status ID --ref REF --all` lists every
-path)`, and the `hint:` with the commands to ask and wait, without
+src/OWNERS)`), when more than ten wait the same ten `leep review status`
+lists, then the same count, `... and N more paths need review, and M more
+need nothing more (`leep review status ID --ref REF --all` lists every
+path)` (see `leep review status` for its other forms), and the `hint:` with
+the commands to ask and wait, without
 the HTTP status or request id. With `--json` the error keeps the server's
 message (with its status), `server_code: "needs_review"`, `request_id` and
 the commands in `hint`.

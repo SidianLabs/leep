@@ -1455,31 +1455,21 @@ fn needs_review_text(
     st: Option<&ReviewStatusResponse>,
     all: bool,
 ) -> String {
-    let waiting: Vec<(&'static str, String, String)> = st
-        .map(|st| {
-            st.paths
-                .iter()
-                .filter_map(|p| {
-                    let (state, why) = super::review::path_state(p);
-                    // The server's names, escaped, so a name cannot break a
-                    // row; the width is the escaped one.
-                    (state != "ok").then(|| (state, one_line(&why), one_line(p.path.as_str())))
-                })
-                .collect()
-        })
+    // The rows `review status` would show, chosen by the same function.
+    let (rows, more) = st
+        .map(|st| super::review::waiting_rows(st, all))
         .unwrap_or_default();
+    let waiting: Vec<(&'static str, String, String)> = rows
+        .into_iter()
+        .map(|p| {
+            let (state, why) = super::review::path_state(p);
+            // The server's names, escaped, so a name cannot break a row;
+            // the width is the escaped one.
+            (state, one_line(&why), one_line(p.path.as_str()))
+        })
+        .collect();
     match (id, st) {
         (Some(id), Some(st)) if !waiting.is_empty() => {
-            use super::review::{more_waiting_line, WAITING_LISTED};
-            let more = (!all && waiting.len() > WAITING_LISTED).then(|| {
-                let settled = st.paths.len() - waiting.len();
-                more_waiting_line(waiting.len() - WAITING_LISTED, settled, id, &st.target_ref)
-            });
-            let waiting = &waiting[..if more.is_some() {
-                WAITING_LISTED
-            } else {
-                waiting.len()
-            }];
             let width = waiting
                 .iter()
                 .map(|w| w.2.chars().count())
@@ -1993,6 +1983,36 @@ mod tests {
         );
         let all = needs_review_text(&raw, Some(id), Some(&st), true);
         assert_eq!(all.lines().count(), 117, "{all}");
+        // The 50th rejected and the 80th that no owner can approve come
+        // first, as `review status` lists them.
+        let mut st = st;
+        st.paths[49].rule = "rejected".into();
+        st.paths[49].rejected_by = vec!["dan".into()];
+        st.paths[79].approvable = Some(false);
+        let text = needs_review_text(&raw, Some(id), Some(&st), false);
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        assert!(
+            rows[0].contains("REJECTED") && rows[0].contains("src/f049.rs"),
+            "{text}"
+        );
+        assert!(rows[1].contains("src/f079.rs"), "{text}");
+        assert!(rows[2].contains("src/f000.rs"), "{text}");
+        let status = super::super::review::status_lines_with(&st, None, &[], false);
+        let status_rows: Vec<&String> = status
+            .iter()
+            .filter(|l| l.starts_with("  PENDING") || l.starts_with("  REJECTED"))
+            .collect();
+        for (a, b) in rows[..10].iter().zip(&status_rows) {
+            assert_eq!(
+                a.split_whitespace().nth(1),
+                b.split_whitespace().nth(1),
+                "{text}"
+            );
+        }
+        assert!(
+            rows[10].starts_with("  ... and 106 more paths need review ("),
+            "{text}"
+        );
     }
 
     #[test]
