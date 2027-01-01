@@ -2759,12 +2759,26 @@ then no ref points at it.
 a commit that is on no branch, and the working copy remembers the last 50.
 `leep branch --left` lists those still on no branch, each with the command
 that returns to it (`--json`: `left`, with `id`, `target_ref`, `timestamp` and
-`subject`). A commit that `leep reset` or `sync --discard` dropped is not
-listed. The working copy records the commit before it asks the server whether
-anything still reaches it, so a question that fails, or a Ctrl-C while a busy
-server makes it wait, does not leave the commit recorded nowhere: the record
-then stays unsettled, and `leep branch --left` asks again, lists it when
-nothing reaches it and drops it when something does.
+`subject`). `sync --no-rebase --discard` records the base it abandons the
+same way; a commit that `leep reset` dropped is not listed. The working copy
+records the commit with the first state the move saves, before the new base
+is saved, and asks the server whether anything still reaches it only after
+the move: a question that fails, a Ctrl-C while a busy server makes it wait,
+or a move ended by a kill just after it wrote its last file does not leave
+the commit recorded nowhere. The record then stays unsettled. `leep status`
+names it ("left behind by a move and not yet checked against the refs",
+`--json`: `left_unchecked`, a list of ids) without asking the server.
+`leep branch --left` asks again, lists it when nothing reaches it and
+drops it when something does. The next `leep switch` or `leep checkout`
+asks too: it prints the note for those that nothing reaches, and drops
+the others silently. It asks nothing when the server did not answer about
+its own commit, stops at the first question without an answer, and takes
+1 s at most for all of them; what is left stays unsettled for the move
+after, as does one the server has no changeset for. A move saves an entry
+as settled only after it has printed its note, so one ended in between
+leaves it to be named again. A move refused before it wrote anything
+leaves the list as it was; one that fails part-way keeps the entry for the
+run that finishes it.
 
 `leep switch NAME` then says when one of them was made for `NAME` and
 `NAME` does not hold it, so switching back after the note does not lose it

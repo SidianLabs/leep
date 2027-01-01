@@ -1578,3 +1578,46 @@ fn a_squash_refused_for_review_names_what_no_approval_clears() {
     assert_eq!(b["count"], 1, "{v}");
     assert_eq!(b["blocked"][0]["rejected_by"][0], "bob", "{v}");
 }
+
+/// Ended just after the squash moved the copy onto what landed, before the
+/// target was saved: the copy still refuses a plain land, which would send
+/// the next work to the branch from the target's history.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_squash_ended_after_the_move_still_refuses_a_plain_land() {
+    use std::os::unix::process::ExitStatusExt;
+    let env = Env::new();
+    env.write("a.txt", "a2\n");
+    env.commit("one");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("LEEP_") {
+            c.env_remove(k);
+        }
+    }
+    let out = c
+        .current_dir(env.wc.path())
+        .env("LEEP_CACHE_DIR", env.cache.path())
+        .env("LEEP_AUTHOR", "tester")
+        .env("LEEP_DEBUG_ABORT_AT", "after-move")
+        .args(SQUASH)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.signal(), Some(6), "{}", text(&out.stderr));
+    let landed = env.head("main");
+    let branch = env.head("review/x");
+
+    env.write("a.txt", "a3\n");
+    env.ok(&["commit", "-m", "next"]);
+    let made = env.made();
+    let out = env.run(&["land"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("was squashed onto it"), "{err}");
+    assert_eq!(
+        (env.head("main"), env.head("review/x"), env.made()),
+        (landed, branch, made)
+    );
+    env.ok(&["land", "--ref", "main"]);
+    assert_ne!(env.head("main"), landed);
+}
