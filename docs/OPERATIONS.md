@@ -5184,9 +5184,9 @@ history's depth.
 | `--max-rss-slope-mib-h`, `--rss-min-window-secs` | not judged, 300 | The RSS slope over the second half is reported; it fails the run only when this is set. Set but not judged (restarts, too short a window), it is a warning. The window is also the shortest the held-memory bound is judged over |
 | `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges (what they held at the start, and no more than `--max-index-kib-per-land` for each land since), what the batch frame cache and the pack indexes hold by their gauges (`leep_batch_frame_cache_bytes`, `leep_blob_pack_index_bytes`), plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim waits for (a pace, not a bound: fragmentation can hold more). Judged on a sample from the last three sample intervals of the run; not judged against a server without the cache limit gauges, and the summary says so |
 | `--max-held-kib-per-land` | 24 | Leak bound on what the server holds outside its bounded caches (`leep_malloc_bytes{state="used"}` less the derive, blob and pack caches), per acknowledged land over the second half. Per land because indexes of history grow with it. Not judged without the malloc gauge (Linux with glibc only), and the summary says "NOT JUDGED" with the reason |
-| `--max-held-mib-h`, `--held-slope-min-window-secs` | 160, 1800 | The same memory's growth per hour over the second half, judged when that half is at least 30 minutes long, as an hour-long run's is. Hour-long runs at 50 agents read 110 to 130 MiB/h |
+| `--max-held-mib-h`, `--held-slope-min-window-secs` | 160, 1800 | The same memory's growth per hour at its floor over the second half (below): the smallest value in each full 10-minute window, and the steepest line fitted through those floors from any window on to the last, over at least three windows. Judged when that half is at least 30 minutes long and holds three full windows, as an hour-long run's does. The report names the minute that fit starts at and gives, as information, the fit through every window's floor and the slope over all samples that was judged before. Hour-long runs at 50 agents read 110 to 130 MiB/h with that slope |
 | `--max-index-kib-per-land` | 3 | Most the part of that memory that is derived segments (`leep_derived_segment_index_bytes`, `_merged_bytes` and `_state_bytes`) may grow per acknowledged land over the second half. It grows with the repository by design: an hour-long run read 2.1. The figure swings with the table of files and tree nodes that search retention keeps, whose memory doubles at once when it is full: 1.4 to 2.2 over shorter stretches of that run |
-| `--max-held-rest-mib-h` | 120 | Most the rest of it may grow per hour over the second half, judged when `--max-held-mib-h` is. Three hour-long runs with `--think 10s` read 77 to 93 MiB/h |
+| `--max-held-rest-mib-h` | 120 | Most the rest of it may grow per hour at its floor over the second half, figured and judged as `--max-held-mib-h`. Three hour-long runs with `--think 10s` read 77 to 93 MiB/h with the slope over all samples |
 | `--max-blob-store-ratio`, `--auto-repack-max-age` | 0.9, 2m | Most `leep_blob_store_size_ratio` (blob store bytes over the bytes they hold) in the second half, after the server's first automatic delta repack (not judged if none ran): the repack keeps up (ADR 0101). The second is passed to the server so the repack runs within a short soak |
 | `--baseline`, `--max-regression` | none, 1.5 | Compare p99 and throughput with an earlier `report.json` |
 | `--no-fail-fast` | off | Keep running after the first violation: the agents go on, and so do the invariant rounds, each checking again |
@@ -5222,8 +5222,31 @@ indexes, which have a limit per land); and RSS at the end against the sum of the
 accounting misses. Set `--max-rss-slope-mib-h` to judge the RSS slope
 again, for a run long enough that the caches are full.
 
+**Growth per hour is judged at the floor.** Segment passes, repacks and
+search retention lift the memory outside the caches for seconds to
+minutes, and some run every minute, so a line fitted through every sample
+of the second half was decided by where those peaks fell, late in the run
+most of all. The two limits per hour (`--max-held-mib-h`,
+`--max-held-rest-mib-h`) judge the floor instead: the smallest value in
+each full 10-minute window of the second half (a last window cut short by
+the run's end is left out), and the steepest line fitted through those
+floors from any window on to the last, over at least three windows. A leak
+that starts late in a run then shows at its full rate, where one fit over
+the whole half spreads it over windows that had none. What it cannot do:
+- A leak that starts in the last 30 minutes of a run can be missed: fewer
+  than three windows lie after its start.
+- With three windows only, as in an hour-long run, a long pass that lifts a
+  whole window's floor moves the figure more than in a longer run.
+- The weekly run in CI (30 minutes by default) is too short for these two
+  figures to be judged, as it was before: its second half is 15 minutes,
+  and the report says "not judged" with the reason.
+The slope over all samples and the fit through every window's floor stay
+in the report and the summary as information (`information` in each row
+of `thresholds`, and `held_fit`).
+
 What each catches, for a steady leak at the workflow's load (50 agents,
-about 13,000 lands an hour), from hour-long runs:
+about 13,000 lands an hour), from hour-long runs, read with the slope over
+all samples, before the floor was judged:
 
 | Check | Runs read | Limit | Smallest leak it fails |
 |---|---|---|---|

@@ -352,10 +352,21 @@ pub fn write(i: Inputs) -> Result<bool> {
     // ---- trends ----
     let fit = rss_slope(&tr.samples, run_secs, args.rss_min_window_secs as f64);
     let held = held_per_land(&tr.samples, run_secs, args.rss_min_window_secs as f64);
-    let held_slope = held.over_time(
-        args.held_slope_min_window_secs as f64,
-        args.sample_interval.as_secs_f64(),
-    );
+    let at_floor = |f| {
+        held.at_floor(
+            f,
+            args.held_slope_min_window_secs as f64,
+            args.sample_interval.as_secs_f64(),
+        )
+    };
+    let (held_floor, rest_floor) = (at_floor(&held.floor), at_floor(&held.rest_floor));
+    // The figures a floor is judged beside, as information only.
+    let information = |f: &crate::metrics::FloorFit, slope: Option<f64>| {
+        json!({
+            "floor_over_second_half_mib_h": f.whole_mib_per_hour.map(round2),
+            "slope_over_all_samples_mib_h": slope.map(round2),
+        })
+    };
     // The bounds the gauges leave out: the blob cache, the pack cache and
     // the 64 MiB of freed memory the malloc trim waits for. That last is
     // where the next trim starts, above what the previous one could not
@@ -469,40 +480,40 @@ pub fn write(i: Inputs) -> Result<bool> {
         }
         _ => thresholds.push(json!({ "name": "server segment indexes (KiB per land)", "limit": args.max_index_kib_per_land, "value": held.index_kib_per_land, "pass": null, "note": held.why_not })),
     }
-    match &held_slope {
-        Ok(m) => {
+    match &held_floor {
+        Ok((m, from)) => {
             let pass = *m <= args.max_held_mib_h;
-            thresholds.push(json!({ "name": "server memory outside caches (MiB/h)", "limit": args.max_held_mib_h, "value": round2(*m), "pass": pass }));
+            thresholds.push(json!({ "name": "server memory outside caches (MiB/h)", "limit": args.max_held_mib_h, "value": round2(*m), "pass": pass, "from_minute": round2(from / 60.0), "information": information(&held.floor, held.mib_per_hour) }));
             if !pass {
                 push_violation(
                     sh, run_secs,
                     "threshold_held_slope",
                     format!(
-                        "server memory outside its caches grows {m:.1} MiB/h over the second half (limit {}); {:?} to {:?} MiB",
-                        args.max_held_mib_h, held.start_mib, held.end_mib
+                        "server memory outside its caches grows {m:.1} MiB/h at its floor from minute {:.0} (limit {}); {:?} to {:?} MiB",
+                        from / 60.0, args.max_held_mib_h, held.start_mib, held.end_mib
                     ),
                 );
             }
         }
-        Err(why) => thresholds.push(json!({ "name": "server memory outside caches (MiB/h)", "limit": args.max_held_mib_h, "value": held.mib_per_hour.map(round2), "pass": null, "note": why })),
+        Err(why) => thresholds.push(json!({ "name": "server memory outside caches (MiB/h)", "limit": args.max_held_mib_h, "value": held.floor.mib_per_hour.map(round2), "pass": null, "note": why, "information": information(&held.floor, held.mib_per_hour) })),
     }
     let name = "server memory outside caches and segment indexes (MiB/h)";
-    match (&held_slope, held.rest_mib_per_hour) {
-        (Ok(_), Some(m)) => {
-            let pass = m <= args.max_held_rest_mib_h;
-            thresholds.push(json!({ "name": name, "limit": args.max_held_rest_mib_h, "value": round2(m), "pass": pass }));
+    match &rest_floor {
+        Ok((m, from)) => {
+            let pass = *m <= args.max_held_rest_mib_h;
+            thresholds.push(json!({ "name": name, "limit": args.max_held_rest_mib_h, "value": round2(*m), "pass": pass, "from_minute": round2(from / 60.0), "information": information(&held.rest_floor, held.rest_mib_per_hour) }));
             if !pass {
                 push_violation(
                     sh, run_secs,
                     "threshold_held_rest_slope",
                     format!(
-                        "{name} grows {m:.1} over the second half (limit {})",
-                        args.max_held_rest_mib_h
+                        "{name} grows {m:.1} at its floor from minute {:.0} (limit {})",
+                        from / 60.0, args.max_held_rest_mib_h
                     ),
                 );
             }
         }
-        (why, m) => thresholds.push(json!({ "name": name, "limit": args.max_held_rest_mib_h, "value": m.map(round2), "pass": null, "note": why.as_ref().err() })),
+        Err(why) => thresholds.push(json!({ "name": name, "limit": args.max_held_rest_mib_h, "value": held.rest_floor.mib_per_hour.map(round2), "pass": null, "note": why, "information": information(&held.rest_floor, held.rest_mib_per_hour) })),
     }
     if let Some(p) = &tr.pg {
         let pass = p.deadlocks == 0;
@@ -1002,25 +1013,46 @@ pub fn write(i: Inputs) -> Result<bool> {
             format!("NOT JUDGED: {}", why.unwrap_or("no reason given"))
         }
     };
+    // A floor's judged growth and where its fit starts; then, as
+    // information, its fit over the whole second half and the slope.
+    let floor = |f: &crate::metrics::FloorFit, slope: Option<f64>| {
+        let mib = |x: Option<f64>| x.map_or("n/a".into(), |x| format!("{x:.1}"));
+        format!(
+            "{} MiB/h at its floor{} (information: floor over the second half {}, slope {})",
+            mib(f.mib_per_hour),
+            f.from_secs.map_or(String::new(), |from| format!(
+                " from minute {:.0}",
+                from / 60.0
+            )),
+            mib(f.whole_mib_per_hour),
+            mib(slope),
+        )
+    };
     s.push_str(&format!(
-        "server  outside caches {} -> {} MiB, {} KiB per land over {:.0} lands ({}), {} MiB/h ({})\n",
+        "server  outside caches {} -> {} MiB, {} KiB per land over {:.0} lands ({}), {} ({})\n",
         held.start_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
         held.end_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
         held.kib_per_land
             .map_or("n/a".into(), |x| format!("{x:.2}")),
         held.lands,
         judged(held.evaluated, held.why_not.as_deref()),
-        held.mib_per_hour.map_or("n/a".into(), |x| format!("{x:.1}")),
-        judged(held_slope.is_ok(), held_slope.as_ref().err().map(String::as_str)),
+        floor(&held.floor, held.mib_per_hour),
+        judged(
+            held_floor.is_ok(),
+            held_floor.as_ref().err().map(String::as_str)
+        ),
     ));
     s.push_str(&format!(
-        "server  of that, segment indexes {} MiB at the end, {} KiB per land; the rest {} MiB/h\n",
+        "server  of that, segment indexes {} MiB at the end, {} KiB per land; the rest {} ({})\n",
         held.index_end_mib
             .map_or("n/a".into(), |x| format!("{x:.0}")),
         held.index_kib_per_land
             .map_or("n/a".into(), |x| format!("{x:.2}")),
-        held.rest_mib_per_hour
-            .map_or("n/a".into(), |x| format!("{x:.1}")),
+        floor(&held.rest_floor, held.rest_mib_per_hour),
+        judged(
+            rest_floor.is_ok(),
+            rest_floor.as_ref().err().map(String::as_str)
+        ),
     ));
     s.push_str(&format!(
         "server  RSS at the end {} MiB, bounds {} MiB ({} of it frame cache and pack indexes), over by {} MiB (allowance {}; {})\n",
