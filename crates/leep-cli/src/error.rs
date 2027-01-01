@@ -505,8 +505,14 @@ impl CliError {
     }
 
     /// Whether a request reached the server and its answer was lost or cut
-    /// off: the server may have carried it out.
+    /// off: the server may have carried it out. A 502 or 504 is a gateway
+    /// that lost the server's answer or stopped waiting for it, so the
+    /// write may have been done; a 503 is not, as the server refuses before
+    /// it acts.
     pub fn answer_lost(&self) -> bool {
+        if matches!(self.http_status(), Some(502 | 504)) {
+            return true;
+        }
         match self.delivery {
             Delivery::Unreadable | Delivery::Lost => true,
             Delivery::Unknown => matches!(self.kind, ErrorKind::Unreachable | ErrorKind::Timeout),
@@ -782,6 +788,19 @@ impl From<serde_json::Error> for CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A gateway's 502 or 504 may follow a write the server did; its 503
+    /// comes before the server acts.
+    #[test]
+    fn a_gateway_that_lost_the_answer_counts_as_a_lost_answer() {
+        for d in [Delivery::Foreign, Delivery::Leep] {
+            let e = |s| CliError::server("x").with_http_status(s).with_delivery(d);
+            assert!(e(502).answer_lost(), "{d:?}");
+            assert!(e(504).answer_lost(), "{d:?}");
+            assert!(!e(503).answer_lost(), "{d:?}");
+            assert!(!e(500).answer_lost(), "{d:?}");
+        }
+    }
 
     /// An exit 5 error after a kept copy names both the copy and the
     /// conflicts left.

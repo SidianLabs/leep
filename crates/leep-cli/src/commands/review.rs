@@ -639,11 +639,19 @@ fn approve_below(
 /// Whether `id` holds an approval by `me`, read once: after an approval's
 /// answer was lost, whether the server recorded it.
 fn approved_by(r: &Remote, id: ChangesetId, me: &str) -> bool {
-    r.client.reviews(&id).is_ok_and(|x| {
-        x.reviews
-            .iter()
-            .any(|v| v.review.reviewer == me && v.review.verdict == Verdict::Approve)
-    })
+    r.client.reviews(&id).is_ok_and(|x| approves(&x, me))
+}
+
+/// Whether `x` holds an approval by `me` stored for the changeset asked
+/// about: one carried from another changeset, or another's reviews listed
+/// `via`, is not the approval that was sent.
+fn approves(x: &ReviewsResponse, me: &str) -> bool {
+    x.via.is_none()
+        && x.reviews.iter().any(|v| {
+            v.carried_from.is_none()
+                && v.review.reviewer == me
+                && v.review.verdict == Verdict::Approve
+        })
 }
 
 /// Lines built from the server's names and reasons, each meant as one
@@ -1435,6 +1443,47 @@ mod tests {
 
     fn id() -> ChangesetId {
         ChangesetId(Hash::of_blob(b"x"))
+    }
+
+    /// Only an approval stored for the changeset itself counts as the one
+    /// whose answer was lost.
+    #[test]
+    fn only_an_own_approval_counts_after_a_lost_answer() {
+        let entry = |who: &str, verdict, carried: bool| ReviewEntry {
+            review: Review {
+                reviewer: who.into(),
+                verdict,
+                comment: String::new(),
+                timestamp: 0,
+            },
+            source: None,
+            via: None,
+            carried_from: carried.then(id),
+        };
+        let resp = |reviews, via: bool| ReviewsResponse {
+            reviews,
+            via: via.then(id),
+        };
+        assert!(approves(
+            &resp(vec![entry("me", Verdict::Approve, false)], false),
+            "me"
+        ));
+        assert!(!approves(
+            &resp(vec![entry("me", Verdict::Approve, true)], false),
+            "me"
+        ));
+        assert!(!approves(
+            &resp(vec![entry("me", Verdict::Approve, false)], true),
+            "me"
+        ));
+        assert!(!approves(
+            &resp(vec![entry("you", Verdict::Approve, false)], false),
+            "me"
+        ));
+        assert!(!approves(
+            &resp(vec![entry("me", Verdict::Reject, false)], false),
+            "me"
+        ));
     }
 
     fn path(p: &str, rule: &str, owners: &[&str], ok: &[&str], no: &[&str]) -> PathReview {

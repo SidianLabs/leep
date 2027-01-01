@@ -1545,10 +1545,25 @@ impl Client {
                 format!("cannot reach {}: {why}", self.shown),
                 timeout_hint(e.is_connect(), limit, read),
             )
-        } else if !e.is_connect() {
+        } else if e.is_redirect() {
+            // Only a loop at the same address gets here: a redirect elsewhere
+            // is refused above.
             (
                 format!(
-                    "the connection to {} was lost after the request was sent: {why}",
+                    "{} answered with redirects that did not end: {why}",
+                    self.shown
+                ),
+                "the server, or something in front of it, sends this request round a loop \
+                 of redirects at its own address: check the address (`leep whoami` says \
+                 where it comes from) and the redirects set up in front of the server"
+                    .to_string(),
+            )
+        } else if !e.is_connect() {
+            // The connection may have gone while the request was still being
+            // sent, or after: only that no answer came is known.
+            (
+                format!(
+                    "the connection to {} was lost before its answer came: {why}",
                     self.shown
                 ),
                 lost_answer_hint(read),
@@ -4044,13 +4059,13 @@ pub(crate) fn jittered(wait: Duration) -> Duration {
     wait.saturating_add((wait / 2).mul_f64(r))
 }
 
-/// The way on after the connection to the server was lost once the request
-/// was sent, or its answer was cut off: the address is right, and a write
+/// The way on after the connection to the server was lost before its
+/// answer came, or its answer was cut off: the address is right, and a write
 /// (not a `read`) may or may not have taken effect.
 fn lost_answer_hint(read: bool) -> String {
     if read {
-        "the server was reached, so its address is right; this request only read, so it \
-         changed nothing: run the command again"
+        "the server was reached, so its address is right; the request that failed was a \
+         read, so the command can be run again"
             .to_string()
     } else {
         "the server was reached, so its address is right, but the request may or may not \
@@ -4986,7 +5001,7 @@ mod tests {
             .json::<serde_json::Value>(c.http.get(c.url("/v1/refs/main")))
             .unwrap_err();
         assert!(e.to_string().contains("was cut off after 11 bytes"), "{e}");
-        assert!(e.hint().unwrap().contains("only read"), "{e:?}");
+        assert!(e.hint().unwrap().contains("was a read"), "{e:?}");
         assert_eq!(e.delivery(), Delivery::Unreadable);
         assert_eq!(
             seen.load(Ordering::SeqCst),
@@ -5069,7 +5084,7 @@ mod tests {
     }
 
     /// A connection lost once the request went out is not a wrong address:
-    /// a write may have taken effect, a read changed nothing.
+    /// a write may have taken effect, a read can be sent again.
     #[test]
     fn a_connection_lost_after_sending_says_what_it_may_have_done() {
         // The stub reads each request and closes without a byte.
@@ -5079,7 +5094,7 @@ mod tests {
             .json::<serde_json::Value>(c.http.post(c.url("/v1/notes")).json(&serde_json::json!({})))
             .unwrap_err();
         let msg = e.to_string();
-        assert!(msg.contains("was lost after the request was sent"), "{msg}");
+        assert!(msg.contains("was lost before its answer came"), "{msg}");
         assert!(!msg.contains("check the URL"), "{msg}");
         let hint = e.hint().unwrap();
         assert!(hint.contains("may or may not have taken effect"), "{hint}");
@@ -5090,8 +5105,25 @@ mod tests {
         let e = c
             .json::<serde_json::Value>(c.http.get(c.url("/v1/refs/main")))
             .unwrap_err();
-        assert!(e.hint().unwrap().contains("only read"), "{e:?}");
+        assert!(e.hint().unwrap().contains("was a read"), "{e:?}");
         assert_eq!(seen.load(Ordering::SeqCst), 1 + DROPPED_RESENDS as usize);
+    }
+
+    /// A loop of redirects at the same address has its own words, not
+    /// those of a lost connection.
+    #[test]
+    fn a_redirect_loop_is_not_told_as_a_lost_connection() {
+        let (url, _) = stub(&[
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: /v1/refs/main\r\n\
+                               content-length: 0\r\nconnection: close\r\n\r\n",
+        ]);
+        let c = Client::new(&url);
+        let e = c
+            .json::<serde_json::Value>(c.http.get(c.url("/v1/refs/main")))
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("redirects that did not end"), "{msg}");
+        assert!(!msg.contains("was lost"), "{msg}");
     }
 
     /// A server that answered and then refuses connections is not at a

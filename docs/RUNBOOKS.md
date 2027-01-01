@@ -1835,8 +1835,10 @@ pile up and reach git in one push once the cause is fixed.
      detail quotes the reason: `pre-receive hook declined`, `protected
      branch hook declined`, or `non-fast-forward` that does not clear.
    - `stage="leep"`: the server. In the log, `reading refs from the server
-     failed:` is followed by the CLI's error: `cannot reach`, 401 or 403
-     (token), 429 (limits).
+     failed:` is followed by the CLI's error: `cannot reach` or `stopped
+     answering` (the server is down or restarting), `was lost before its
+     answer came` or `was cut off after` (the connection broke during a
+     request), 401 or 403 (token), 429 (limits).
    - `stage="export"` or `"import"`: reading a changeset or blob, or
      creating one, failed. The detail names the changeset or commit.
 3. Try git by hand as the mirror's user:

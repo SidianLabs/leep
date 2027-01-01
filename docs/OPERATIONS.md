@@ -1910,8 +1910,12 @@ Once the schema is current it also prints whether each write guard is set
    servers refuse has run (12 or 13, below), an old server that stops cannot
    start again, so stop each one only to start its replacement.
    A request made while no server listens fails at once with exit 3:
-   `cannot reach`, or, behind a proxy or gateway, its error page (502, 503
-   or 530) as a server error. `leep land` sends its land again under the
+   `cannot reach`, or `stopped answering` when the same command had answers
+   before, or, behind a proxy or gateway, its error page (502, 503 or 530)
+   as a server error. A request whose connection goes as the server stops
+   fails with `the connection to ... was lost before its answer came` or
+   `the answer from ... was cut off after N bytes`, also exit 3; for a
+   write, the hint says it may have been done. `leep land` sends its land again under the
    same land id (up to 3 times) and keeps the id in the working copy. Run
    again from the same working copy, for the same commit and ref, once the
    server is back, it sends that id again, and a server that records land

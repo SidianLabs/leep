@@ -1,11 +1,12 @@
 ### A lost answer is told as lost, not as a wrong address
-- **Fixed.** When the connection closes after a request was sent, or its
-  answer breaks off, `leep` now says so ("the connection to … was lost
-  after the request was sent", "the answer from … was cut off after N
+- **Fixed.** When the connection closes before a request's answer came,
+  or its answer breaks off, `leep` now says so ("the connection to … was
+  lost before its answer came", "the answer from … was cut off after N
   bytes") instead of "cannot reach … check the URL" or "bad response from
-  server". The hint says that a read changed nothing and can be run
-  again, and that a write may or may not have taken effect, with the
-  commands that show which. A server that answered earlier requests and
+  server". The hint says that a failed read can be run again, and that a
+  write may or may not have taken effect, with the commands that show
+  which. A 502 or 504 from a gateway counts as such a lost answer for
+  `leep note add` and `leep session start`. A server that answered earlier requests and
   then refuses connections is told as having stopped answering, not as a
   wrong address.
 - **Fixed.** A write that is safe to send twice (an upload, a new
