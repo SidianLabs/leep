@@ -73,7 +73,7 @@ pub struct LandCmd {
 pub enum Command {
     /// Create a working copy.
     #[command(after_help = help::INIT)]
-    Init(init::InitArgs),
+    Init(init::InitCommand),
     /// Make a working copy of a server's repository in a new folder.
     #[command(after_help = help::CLONE)]
     Clone(clone::CloneArgs),
@@ -255,7 +255,15 @@ pub fn main(checkout: Option<&str>) -> ExitCode {
     let parsed = command()
         .version(&*version.leak())
         .try_get_matches_from(join_wait_values(std::env::args_os().collect()))
-        .and_then(|m| Cli::from_arg_matches(&m));
+        .and_then(|m| {
+            // `init --keep-files` keeps the old copy's ref unless --ref is given.
+            if let Some(init) = m.subcommand_matches("init") {
+                let given =
+                    init.value_source("target_ref") == Some(clap::parser::ValueSource::CommandLine);
+                let _ = crate::commands::init_keep::REF_GIVEN.set(given);
+            }
+            Cli::from_arg_matches(&m)
+        });
     let cli = match parsed {
         Ok(cli) => cli,
         Err(e) => return usage_error(e),
@@ -788,12 +796,25 @@ fn run_locked(
     // Held from first use to exit, so `leep cache prune` never removes an
     // object between this command fetching it and reading it.
     let cache = cache.holding();
-    if let Command::Init(args) = &cli.command {
+    if let Command::Init(init::InitCommand { args, keep }) = &cli.command {
         let given = given_server(&cli).map(|(s, _)| s);
         let server = given.as_deref().unwrap_or(DEFAULT_SERVER);
         let creds = creds_for(&cli, None, server, crate::credentials::Place::NewFolder);
         // Only an explicit `--token` is persisted, never an ambient env var.
         let store = cli.token.as_deref().is_some_and(|t| !t.trim().is_empty());
+        if keep.keep_files {
+            return crate::commands::init_keep::run(
+                args,
+                keep,
+                server,
+                given.is_some(),
+                &creds,
+                store,
+                cache,
+                cli.json,
+            )
+            .map(|(_, code)| code);
+        }
         return init::run_with(args, server, &creds, store, cache, cli.json).map(|(_, code)| code);
     }
     if let Command::Clone(args) = &cli.command {

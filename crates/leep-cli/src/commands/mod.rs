@@ -21,6 +21,7 @@ pub mod env;
 pub mod files;
 pub mod history;
 pub mod init;
+pub mod init_keep;
 pub mod integrate;
 pub mod keygen;
 pub mod land;

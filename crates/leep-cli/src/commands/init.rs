@@ -32,6 +32,17 @@ pub struct InitArgs {
     pub dir: Option<PathBuf>,
 }
 
+/// `leep init`'s whole command line: [`InitArgs`], which the other
+/// commands and tests that make a working copy share, and the flags of
+/// `--keep-files`.
+#[derive(Args, Debug)]
+pub struct InitCommand {
+    #[command(flatten)]
+    pub args: InitArgs,
+    #[command(flatten)]
+    pub keep: super::init_keep::KeepArgs,
+}
+
 /// Create `.leep` in the directory and check out the ref if it exists.
 ///
 /// `token` authenticates the requests; `store_token` also writes it to

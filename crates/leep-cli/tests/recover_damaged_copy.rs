@@ -167,6 +167,15 @@ fn a_cut_off_state_names_its_base_in_every_commands_hint() {
         assert!(err.contains(&init), "{args:?}: {err}");
         assert!(err.contains(&reset), "{args:?}: {err}");
         assert!(
+            err.contains(&format!(
+                "Shorter, when the server has that base and main's history holds it (a commit \
+                 not landed yet is not): here, `leep init --keep-files --server {} --ref main {}`",
+                env.mock.url,
+                env.repo().display()
+            )),
+            "{args:?}: {err}"
+        );
+        assert!(
             err.contains("An unfinished merge or pick is not carried over"),
             "{args:?}: {err}"
         );
