@@ -268,6 +268,16 @@ pub enum EventsRead {
 /// `LEEP_INDEX_WAIT` (seconds) says otherwise.
 const INDEX_WAIT: Duration = Duration::from_secs(60);
 
+/// What is left of one index-backed read's wait for a lagging index
+/// (`LEEP_INDEX_WAIT`, or [`Client::with_index_retries`]): shared by every
+/// try of the read, so that one sent again after a cut answer does not
+/// start the wait afresh.
+struct IndexWait {
+    started: std::time::Instant,
+    limit: Duration,
+    retries: u32,
+}
+
 fn index_wait() -> Duration {
     std::env::var("LEEP_INDEX_WAIT")
         .ok()
@@ -1048,29 +1058,43 @@ impl Client {
     /// the server answers that its index is behind, for at most
     /// `LEEP_INDEX_WAIT` in all.
     fn indexed<T: DeserializeOwned>(&self, make: impl Fn() -> RequestBuilder) -> Result<T> {
-        read_json(self.indexed_send(make)?)
+        let mut index = self.new_index_wait();
+        self.whole_json(true, || self.indexed_send(&make, &mut index))
     }
 
-    /// [`Client::indexed`], answering the response itself, for callers
-    /// that also read its headers.
-    fn indexed_send(&self, make: impl Fn() -> RequestBuilder) -> Result<Response> {
+    /// The wait for a lagging index that one index-backed read starts with.
+    fn new_index_wait(&self) -> IndexWait {
+        let (limit, retries) = self.index_retry.unwrap_or((index_wait(), u32::MAX));
+        IndexWait {
+            started: std::time::Instant::now(),
+            limit,
+            retries,
+        }
+    }
+
+    /// One try of [`Client::indexed`], answering the response itself, for
+    /// callers that also read its headers. It waits for the index out of
+    /// `index`, which every try of the read shares.
+    fn indexed_send(
+        &self,
+        make: impl Fn() -> RequestBuilder,
+        index: &mut IndexWait,
+    ) -> Result<Response> {
         let value = if self.stale_ok {
             INDEXING_STALE_OK
         } else {
             INDEXING_RETRY
         };
-        let started = std::time::Instant::now();
-        let (limit, mut retries) = self.index_retry.unwrap_or((index_wait(), u32::MAX));
         loop {
             match self.send(make().header(INDEXING_HEADER, value)) {
                 Err(e) if e.kind() == ErrorKind::Indexing => {
                     let wait = Duration::from_millis(e.retry_after_ms().unwrap_or(1000))
                         .clamp(Duration::from_millis(100), MAX_RETRY_WAIT)
-                        .min(limit.saturating_sub(started.elapsed()));
-                    if retries == 0 || wait.is_zero() {
+                        .min(index.limit.saturating_sub(index.started.elapsed()));
+                    if index.retries == 0 || wait.is_zero() {
                         return Err(e);
                     }
-                    retries -= 1;
+                    index.retries -= 1;
                     eprintln!(
                         "{}, retrying in {}s",
                         e.message(),
@@ -1513,8 +1537,48 @@ impl Client {
     }
 
     fn json<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
-        let resp = self.send(req)?;
-        read_json(resp)
+        let (http, built) = req.build_split();
+        let built = built
+            .map_err(|e| CliError::user(leep_core::redact::text(&format!("bad request: {e}"))))
+            .map_err(unsent)?;
+        let read = built.method() == reqwest::Method::GET;
+        let mut once = Some(built);
+        self.whole_json(read, || {
+            // A read has no body to stream, so it can be sent again.
+            let next = match &once {
+                Some(b) if read => b.try_clone(),
+                _ => once.take(),
+            };
+            let next = next.expect("a request is sent once, or is a read");
+            self.send(RequestBuilder::from_parts(http.clone(), next))
+        })
+    }
+
+    /// The JSON answer to the request `send` sends. A read (`read`) whose
+    /// answer broke off before its end is sent again, as one whose
+    /// connection was lost is: [`DROPPED_RESENDS`] times, after
+    /// [`DROPPED_PAUSE`] doubling; no new try starts after
+    /// [`Client::until`]. An answer that came whole and does not decode is
+    /// not asked for again: the same bytes would come.
+    fn whole_json<T: DeserializeOwned>(
+        &self,
+        read: bool,
+        mut send: impl FnMut() -> Result<Response>,
+    ) -> Result<T> {
+        let mut cuts = 0;
+        loop {
+            let resp = send()?;
+            let e = match read_bytes(resp, MAX_JSON_ANSWER) {
+                Ok(bytes) => return decode_json(&bytes, MAX_JSON_ANSWER),
+                Err(e) => e,
+            };
+            let pause = jittered(DROPPED_PAUSE * 2u32.pow(cuts));
+            if !read || cuts >= DROPPED_RESENDS || !cut_short(&e) || pause > self.left(pause) {
+                return Err(bad_answer(e));
+            }
+            self.pause(pause);
+            cuts += 1;
+        }
     }
 
     /// The features `GET /v1/ready` advertises in a ready document, from a
@@ -2853,13 +2917,19 @@ impl Client {
             return Err(no_such_revision(head));
         }
         let params = q.params_for(summary);
-        let resp = self.indexed_send(|| {
-            self.http
-                .get(self.url(&format!("/v1/log/{}", enc_segment(head))))
-                .query(&params)
+        let mut id = None;
+        let mut index = self.new_index_wait();
+        let log = self.whole_json(true, || {
+            let make = || {
+                self.http
+                    .get(self.url(&format!("/v1/log/{}", enc_segment(head))))
+                    .query(&params)
+            };
+            let resp = self.indexed_send(make, &mut index)?;
+            id = resolved_of(&resp);
+            Ok(resp)
         })?;
-        let id = resolved_of(&resp);
-        Ok((read_json::<T>(resp)?, id))
+        Ok((log, id))
     }
 
     /// Up to `want` log entries, following page cursors past the server's
@@ -3971,17 +4041,41 @@ fn read_json<T: DeserializeOwned>(resp: Response) -> Result<T> {
 
 /// [`read_json`] with the limit `max`.
 fn read_json_within<T: DeserializeOwned>(resp: Response, max: u64) -> Result<T> {
+    decode_json(&read_bytes(resp, max).map_err(bad_answer)?, max)
+}
+
+/// An answer's bytes, unpacked, up to one past `max`. An error means the
+/// answer broke off, or did not unpack, before its end.
+fn read_bytes(resp: Response, max: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    resp.take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(bad_answer)?;
+    resp.take(max + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// `bytes` decoded as JSON, refused past `max`.
+fn decode_json<T: DeserializeOwned>(bytes: &[u8], max: u64) -> Result<T> {
     if bytes.len() as u64 > max {
         return Err(bad_answer(format_args!(
             "the answer is larger than {max} bytes unpacked"
         )));
     }
-    serde_json::from_slice(&bytes).map_err(bad_answer)
+    serde_json::from_slice(bytes).map_err(bad_answer)
+}
+
+/// Whether reading an answer failed because it ended early (its
+/// connection closed, or a packed body stopped), which a new request may
+/// well not meet. A read that ran out of time is reported at once, as
+/// [`dropped`] reports a timeout.
+fn cut_short(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::TimedOut {
+        return false;
+    }
+    let timed_out = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+        .is_some_and(reqwest::Error::is_timeout);
+    !timed_out
 }
 
 /// Most bytes of an answer's text the client reads, counted unpacked: an
@@ -4013,8 +4107,6 @@ fn bad_answer(e: impl std::fmt::Display) -> CliError {
     .with_delivery(Delivery::Unreadable)
 }
 
-/// The error a non-success answer means, naming the request: by the id
-/// the server echoed, else the one `sent`.
 /// Whether an HTTPS proxy declined to open the tunnel (its CONNECT answered
 /// something other than 2xx), and how. That is a policy answer, usually a
 /// sandbox allow-list, not an outage: retrying cannot help. reqwest keeps
@@ -4111,7 +4203,9 @@ fn next_step(e: CliError, server: &str, echoed: bool) -> CliError {
     e.with_hint(hint)
 }
 
-/// The error, and whether the answer carried the request id.
+/// The error a non-success answer means, naming the request: by the id
+/// the server echoed, else the one `sent`; and whether the answer carried
+/// that id.
 fn error_from(resp: Response, has_token: bool, sent: &str) -> (CliError, bool) {
     let echoed = resp
         .headers()
@@ -4730,6 +4824,79 @@ mod tests {
         assert_eq!(seen.load(Ordering::SeqCst), 2);
     }
 
+    /// An answer that promises more bytes than it sends before the
+    /// connection closes.
+    const CUT: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                       content-length: 40\r\nconnection: close\r\n\r\n{\"name\":\"ma";
+    const WHOLE: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: 29\r\nconnection: close\r\n\r\n\
+                         {\"name\":\"main\",\"target\":null}";
+
+    /// A read whose answer broke off once is asked again, and gets the
+    /// whole answer.
+    #[test]
+    fn a_read_cut_once_is_read_again() {
+        let (url, seen) = stub(&[CUT, WHOLE]);
+        let c = Client::new(&url);
+        let r: serde_json::Value = c.json(c.http.get(c.url("/v1/refs/main"))).unwrap();
+        assert_eq!(r["name"], "main");
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        // The same through an index-backed read.
+        let (url, seen) = stub(&[CUT, WHOLE]);
+        let c = Client::new(&url);
+        let r: serde_json::Value = c.indexed(|| c.http.get(c.url("/v1/search/x"))).unwrap();
+        assert_eq!(r["name"], "main");
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    /// A read whose answer always breaks off is asked as often as one whose
+    /// connection is lost, then fails saying the answer was bad.
+    #[test]
+    fn a_read_always_cut_gives_up_after_the_resends() {
+        let (url, seen) = stub(&[CUT]);
+        let c = Client::new(&url);
+        let e = c
+            .json::<serde_json::Value>(c.http.get(c.url("/v1/refs/main")))
+            .unwrap_err();
+        assert!(e.to_string().contains("bad response from server"), "{e}");
+        assert_eq!(e.delivery(), Delivery::Unreadable);
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1 + DROPPED_RESENDS as usize,
+            "{e}"
+        );
+        // No new try after the caller's time limit. The first is sent
+        // however late it starts, and the pause after it is longer than
+        // the limit, so a slow machine sends the one try too.
+        let (url, seen) = stub(&[CUT]);
+        let c = Client::new(&url).until(std::time::Instant::now() + Duration::from_millis(50));
+        c.json::<serde_json::Value>(c.http.get(c.url("/v1/refs/main")))
+            .unwrap_err();
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    /// An answer that came whole but does not decode is not asked again,
+    /// and neither is a request that is not a read.
+    #[test]
+    fn a_whole_bad_answer_and_a_cut_write_are_sent_once() {
+        let bad = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                   content-length: 5\r\nconnection: close\r\n\r\nnot j";
+        let (url, seen) = stub(&[bad, WHOLE]);
+        let c = Client::new(&url);
+        let e = c
+            .json::<serde_json::Value>(c.http.get(c.url("/v1/refs/main")))
+            .unwrap_err();
+        assert!(e.to_string().contains("bad response from server"), "{e}");
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        let (url, seen) = stub(&[CUT, WHOLE]);
+        let c = Client::new(&url);
+        let e = c
+            .json::<serde_json::Value>(c.http.post(c.url("/v1/notes")).json(&serde_json::json!({})))
+            .unwrap_err();
+        assert!(e.to_string().contains("bad response from server"), "{e}");
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
     /// Answers each connection with the next canned response (the last one
     /// repeats) and counts the requests it saw.
     fn stub(responses: &[&'static str]) -> (String, Arc<AtomicUsize>) {
@@ -4923,6 +5090,35 @@ mod tests {
             .log(&id, &LogQuery::default())
             .unwrap();
         assert!(heads.lock().unwrap()[0].contains("leep-indexing: stale-ok"));
+    }
+
+    /// A read sent again after a cut answer goes on with the wait for the
+    /// index it began: its count of retries and its time limit are the
+    /// read's, not each try's.
+    #[test]
+    fn a_cut_answer_does_not_start_the_index_wait_again() {
+        let id = ChangesetId(Hash::of_blob(b"x"));
+        let ok = reply("200 OK", "", r#"{"entries":[]}"#);
+        let answers = || vec![indexing_503(), CUT.to_string(), indexing_503(), ok.clone()];
+        // One retry for the whole read, through `indexed` and the log read.
+        let (url, heads) = recording_stub(answers());
+        let c = Client::new(&url).with_index_retries(Duration::from_secs(5), 1);
+        let e = c.blame(&id, "f").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Indexing, "{e}");
+        assert_eq!(heads.lock().unwrap().len(), 3);
+        let (url, heads) = recording_stub(answers());
+        let c = Client::new(&url).with_index_retries(Duration::from_secs(5), 1);
+        let e = c.log(&id, &LogQuery::default()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Indexing, "{e}");
+        assert_eq!(heads.lock().unwrap().len(), 3);
+        // A time limit the first wait and the pause after the cut (at
+        // least 200 ms) use up. A slow machine may use it up sooner, with
+        // fewer requests; a wait started afresh would make a 4th.
+        let (url, heads) = recording_stub(answers());
+        let c = Client::new(&url).with_index_retries(Duration::from_millis(250), u32::MAX);
+        let e = c.log(&id, &LogQuery::default()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Indexing, "{e}");
+        assert!(heads.lock().unwrap().len() <= 3);
     }
 
     #[test]
