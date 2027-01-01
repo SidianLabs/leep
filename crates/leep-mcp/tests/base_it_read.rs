@@ -538,3 +538,35 @@ fn a_side_a_conflict_report_showed_counts_as_read_there() {
     landed(&r);
     assert!(data(&r).get("replaced_unread").is_none(), "{}", text(&r));
 }
+
+#[test]
+fn reads_on_other_refs_do_not_push_out_the_read_at_the_head() {
+    let (a, b) = setup();
+    let main = head(&a);
+    let mine = read(&a, "a.txt");
+    // Alice compares with five review refs of bob's, each with its own a.txt.
+    for i in 0..5 {
+        let r = format!("review/bob-{i}");
+        landed(&land(
+            &b,
+            "bob's own a",
+            json!([{ "path": "a.txt", "content": format!("bob {i}\n") }]),
+            json!({ "target_ref": r, "create_ref": true, "base": main }),
+        ));
+        read_at(&a, "a.txt", &r);
+    }
+    landed(&land(
+        &b,
+        "bob changes two",
+        json!([{ "path": "a.txt", "content": mine.replace("two", "TWO") }]),
+        json!({}),
+    ));
+    let r = land(
+        &a,
+        "alice changes seven",
+        json!([{ "path": "a.txt", "content": mine.replace("seven", "SEVEN") }]),
+        json!({}),
+    );
+    let t = refused(&r, &["a.txt"]);
+    assert!(t.contains(&format!("a.txt: read at {main}")), "{t}");
+}

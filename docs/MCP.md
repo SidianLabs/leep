@@ -121,9 +121,10 @@ land by someone else on those files is a `landed` notice again:
   also answers a fresh context pack. Give `ref` again: left out, it moves
   the session to `main`. It sets the title and approach from `task`,
   replaces the scope with `paths`, and keeps the claims.
-- `leep_session_start` with only `title` is enough: every field it is not
-  given keeps its value (scope, claims, `target_ref`, `task_key`,
-  approach). A field it is given replaces the declared one (`[]` clears
+- `leep_session_start` with any one field is enough: every field it is not
+  given keeps its value (title, scope, claims, `target_ref`, `task_key`,
+  approach). Only a session not declared yet needs `title`; without it the
+  call is refused and says so. A field it is given replaces the declared one (`[]` clears
   `scope` or `claims`).
 
 There is no tool
@@ -155,10 +156,10 @@ moves") from the CLI. `leep_reflog` shows the moves.
 | `leep_merge_base` | `a`, `b` | `base` (the newest common ancestor, null if unrelated) and `a_is_ancestor_of_b` / `b_is_ancestor_of_a` |
 | `leep_provenance` | `rev?`, `path?`, `limit?` (changesets scanned, default 1000, max 10000), `top?` (rows per group, default 10, max 100) | per agent model and session, and per human author: changesets, distinct files touched, first and last timestamps; `agent_changesets` / `human_changesets` totals, `*_omitted` counts past `top`, `scanned` and `truncated` |
 | `leep_commit_and_land` | `message`, `changes[]`, `base?`, `target_ref?`, `create_ref?`, `prompt?`, `tests?`, `request_id?`, `force?`; or `changeset` (with `force?`) alone | landed id, a conflict report, or `stopped` by the pre-flight check (below) |
-| `leep_resolve_and_land` | `conflict_id` (or `onto`), `resolutions[]` (`{path, content}` or `{path, delete: true}`, `executable?`), `message?`, `force?` | finishes a conflict report sending only the conflicting files; same result shape as `leep_commit_and_land`, pre-flight check included |
+| `leep_resolve_and_land` | `conflict_id` (or `onto`), `resolutions[]` (`{path, content}` or `{path, delete: true}`, `executable?`), `message?`, `force?` | finishes a conflict report sending only the conflicting files; same result shape as `leep_commit_and_land`, pre-flight check included; the same `conflict_id` again after it landed answers `already_landed` with `landed`, while the process remembers it (256 conflicts) |
 | `leep_merge` | `ref`, `from?` (default `main`), `message?`, `request_id?` | brings `from` into the review ref `ref` on the server: `merged` (a merge of both heads, landed on `ref`), `fast_forward`, `unchanged`, or a conflict report that `leep_resolve_and_land` finishes as a merge |
 | `leep_land_squash` | `ref`, `message`, `target_ref?` (default `main`), `exact?`, `request_id?` | lands the review ref on the target as one changeset with exactly its tree: `landed` (with `rebased`), `nothing_to_land`, `landed_earlier` (an earlier call's land), or a refusal or conflict that names the way on |
-| `leep_session_start` | `title`, `approach?`, `task_key?`, `scope?[]`, `claims?[]`, `target_ref?`, `base?` | declares (or updates) this agent's session (ADR 0095); a field left out keeps its declared value (`target_ref` is `main` for a new session), so calling it again after a land revives the session as it was: `session`, `created`, `agent_session` (the key; one is made when `LEEP_AGENT_SESSION` is unset, and later commits record it) and `others_nearby`, the other live sessions on or near the scope and claims |
+| `leep_session_start` | `title?` (required for a new session), `approach?`, `task_key?`, `scope?[]`, `claims?[]`, `target_ref?`, `base?` | declares (or updates) this agent's session (ADR 0095); a field left out keeps its declared value (`target_ref` is `main` for a new session), so calling it again after a land revives the session as it was: `session`, `created`, `agent_session` (the key; one is made when `LEEP_AGENT_SESSION` is unset, and later commits record it) and `others_nearby`, the other live sessions on or near the scope and claims |
 | `leep_who` | `path?`, `task_key?`, `principal?`, `all?`, `limit?` (default 20, max 200) | the sessions working on, above or below `path` (or of a task key or principal), newest first, each with principal, agent session, state (`active`, `idle`; with `all` also `landed`, `abandoned`, `expired`), scope, claims and touched paths; then the sessions whose work landed on their review ref and waits for review (an open review request for what they landed), as `leep who` finds them, live ones too, since a land onto a review ref keeps the session: at most 10 in the text and in `waiting_review`, with `waiting_review_more` counting the rest (a narrower `path`, `task_key` or `principal` shows them) and `waiting_review_cut` set when older ones were not looked at, also when none was found. When the lookup failed, was refused or got no answer within 2 s, a line says that finished work waiting for review could not be looked up, and `waiting_review_failed` says why (one line, at most 200 characters); a server without review requests gets no such line. With no live session but some waiting, the text starts `No live session works there.` |
 | `leep_overlaps` | – | everything overlapping this agent's session now, highest level first (ADR 0096): `{session, overlaps: [Notice]}`; an error before `leep_session_start` or a commit |
 | `leep_task_start` | `task`, `task_key?`, `paths?[]`, `ref?` (default `main`), `budget_bytes?` (default 32768, 1024 to 262144) | the first call of a task (ADR 0097): declares or resumes this agent's session (the task's first line its title, the rest its approach, `paths` its scope; a key is made when `LEEP_AGENT_SESSION` is unset; a session without a base takes the head the pack describes, so a later land on its files is a `landed` notice) and answers the context pack for it: `{session, created, agent_session, context: ContextPack}`. A pack the server shed (`Leep-Refused`, ADR 0060) with a `Retry-After` of at most 2 s is asked once more after that pause; otherwise, or when shed again, the result says "Context unavailable" with `retry_after` |
@@ -428,7 +429,10 @@ resolutions and lands it; its pre-flight check looks only at the paths
 the agent resolved or added, not at what came in from `from`, so other
 agents' work on files `main` changed does not stop it. After an MCP
 server restart the conflict is not remembered: `leep_merge` again with
-the same arguments gives the same report and `conflict_id`.
+the same arguments gives the same report and `conflict_id`. A merge's
+`conflict_id` begins `merge-`, so a restarted server that no longer knows
+it still says to call `leep_merge` again rather than
+`leep_commit_and_land`.
 
 If the review ref moves between the merge and its land, the land refuses
 to replay a merge rather than flatten it: `leep_merge` reads the ref again
@@ -571,7 +575,7 @@ the ref's history (`leep_log` with `rev` set to the ref and `fresh: true`;
 **Without `base`.** The head of `target_ref` is then the base, and each
 file sent replaces the whole file there. So that a copy read before another
 agent changed the file cannot undo that change without a conflict, the MCP
-server remembers, for each path, the last four versions `leep_read_file`
+server remembers, for each path, the last sixteen versions `leep_read_file`
 served (the revision and the file's content) or a conflict report showed
 whole (the ref's side, as at `onto`), and the last four versions this
 process landed itself (in `leep_commit_and_land`, and the files sent to
@@ -592,7 +596,10 @@ refused, before anything is stored and with `force` too, when:
 - one is the head's, but another version was seen at a changeset in the
   head's history, and the head's version was not seen at or after it: the
   file was put back since (a revert). This goes by history, not by the
-  order of reading, so a look at an old revision to compare refuses nothing.
+  order of reading, so a look at an old revision to compare refuses nothing
+  when the head's version was read too, before or after it: the old one is
+  then seen before the head's in history. Without that read the old
+  version alone decides.
 
 A version the head's line never had (a file the client made on another ref)
 says nothing of this head, and the file is then as one never read. The
@@ -613,8 +620,9 @@ call with the same changes got no answer, it may have landed, and the
 refusal says so instead of that nothing was done.
 
 A file this process neither read nor landed (never read, or read before a
-restart, or dropped from the memory, which keeps the last 4,096 paths) is
-not refused; the answer of a land that replaced or deleted such a file lists
+restart, or dropped from the memory, which keeps the last 4,096 paths, and
+the changesets it made up to 65,536 paths in all until their answer says
+they landed) is not refused; the answer of a land that replaced or deleted such a file lists
 it in `replaced_unread` and says so in a line after the answer. With `base`
 given nothing of this applies: the server merges from it.
 `leep_resolve_and_land` builds on the report's `onto`: the files it is given
@@ -689,7 +697,19 @@ before or not: a context pack or `leep_task_start` listing a session does
 not let the next commit land over that session's claim or its edits of the
 same file. Changing the work after a stop is stopped again while another
 session still claims or edits one of the files; land it with `force: true`
-once you have agreed. A possible duplicate of the task (which stops
+once you have agreed.
+
+**A notice forced past stops a session's land once** (ADR 0096 amendment
+of 2026-12-31). The MCP server remembers, per agent session, the notices a
+land was forced past: those that would have stopped it, and those of the
+stop it lands. They stop no later land of that session; the land goes on,
+and its answer says so after it in one line, `Not stopped for N notice(s)
+this session forced a land past before: ...`, and in `passed_over`, one
+`[level] session #N of principal` (or `changeset X`) each. A notice is the
+same one when all but its title and similarity is the same (an agent may
+reword the title, and the similarity follows it): another file, session,
+changeset or count is new, and stops. The memory holds 512 notices per
+process, the oldest forgotten first; after a restart each stops once more. A possible duplicate of the task (which stops
 whatever the files) is said once per session (30 minutes), so it stops
 once. A session that is a possible duplicate and also claims or edits one
 of the files is two notices, the duplicate and the claim (or `same_file`),

@@ -7,7 +7,7 @@ use leep_core::ChangesetId;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::{describe, parse_args, short, ToolError, ToolOutput, ToolResult, DEFAULT_REF};
+use super::{parse_args, short, ToolError, ToolOutput, ToolResult, DEFAULT_REF};
 use crate::Server;
 
 const DEFAULT_REFLOG_LIMIT: usize = 20;
@@ -136,14 +136,7 @@ impl Server {
         if rev.is_empty() {
             return Err(ToolError::new("rev must not be empty"));
         }
-        let fail = |e: leep_cli::error::CliError| {
-            ToolError(format!(
-                "cannot resolve `{rev}`: {}. Use a ref name from leep_refs, a changeset id, or \
-                 a unique prefix of one (at least 4 hex digits), optionally with git-style \
-                 `~N` / `^N` suffixes.",
-                describe(&e)
-            ))
-        };
+        let fail = |e: leep_cli::error::CliError| super::rev_error("cannot resolve", rev, &e);
         let (id, via) = self.client.resolve_rev(rev).map_err(fail)?;
         let via = match via {
             RevVia::Id => "id",

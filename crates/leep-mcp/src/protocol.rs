@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 
 use leep_cli::client::Client;
+use leep_core::api::Notice;
 use leep_core::{ChangesetId, LandId};
 use serde_json::{json, Value};
 
@@ -97,10 +98,15 @@ pub struct Server {
     /// process talks to one server, so the path alone is the key.
     pub(crate) known: Mutex<Recent<String, tools::Known, { tools::MAX_KNOWN }>>,
     /// Changesets this process made, with what each gives its paths, until
-    /// an answer says one landed and `known` takes its versions. One
-    /// dropped before that lands unrecorded: its files are then as never
-    /// sent.
+    /// an answer says one landed and `known` takes its versions. Bounded by
+    /// changesets and by paths (`tools::known::MADE_PATHS`); one dropped
+    /// before its answer lands unrecorded, its files then as never read.
     pub(crate) made: Mutex<Recent<ChangesetId, tools::Gives, 256>>,
+    /// Notices a land was forced past, by agent session: they do not stop
+    /// that session's lands again.
+    pub(crate) passed: Mutex<Recent<(String, Notice), (), { tools::MAX_PASSED }>>,
+    /// Those the current land tool call passed over, for its answer.
+    pub(crate) passed_now: Mutex<Vec<Notice>>,
 }
 
 impl Server {
@@ -137,6 +143,8 @@ impl Server {
             report_limits: tools::ReportLimits::default(),
             known: Mutex::default(),
             made: Mutex::default(),
+            passed: Mutex::default(),
+            passed_now: Mutex::default(),
         }
     }
 
