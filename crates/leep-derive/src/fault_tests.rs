@@ -470,9 +470,15 @@ async fn lands_under_faults_lose_nothing_and_duplicate_nothing() {
 
 /// A land whose commit is answered with an error after it applied: the
 /// caller may retry, and the retry must find its own work already landed.
+/// The same for a database that stopped answering after the commit.
 #[tokio::test(start_paused = true)]
 async fn ambiguous_cas_is_resolved_not_replayed() {
-    for in_call_retry in [true, false] {
+    for (in_call_retry, fault) in [
+        (true, Fault::FailAfter),
+        (false, Fault::FailAfter),
+        (true, Fault::UnavailableAfter),
+        (false, Fault::UnavailableAfter),
+    ] {
         let w = World::new(1);
         let clean = &w.clean;
         let base = commit_file(1, clean, None, "base.txt", "base\n", "base").await;
@@ -487,7 +493,7 @@ async fn ambiguous_cas_is_resolved_not_replayed() {
             .unwrap();
 
         // The first commit attempt applies and then reports an error.
-        w.plan.script(Op::CasRef, 1, Fault::FailAfter);
+        w.plan.script(Op::CasRef, 1, fault);
         let server = w.server();
         let first = server.land(s2, "main").await;
         let landed_once = w.meta.get_ref("main").await.unwrap().unwrap();
@@ -727,26 +733,34 @@ async fn land_cancelled_after_commit_is_idempotent() {
 }
 
 /// A commit that keeps failing is reported, not retried forever, and leaves
-/// the ref alone; the same land succeeds once the store recovers.
+/// the ref alone; the same land succeeds once the store recovers. A database
+/// that cannot be reached is reported as that, which the server answers 503.
 #[tokio::test(start_paused = true)]
 async fn land_reports_a_commit_that_keeps_failing() {
-    let w = World::new(3);
-    let base = commit_file(3, &w.clean, None, "base.txt", "base\n", "base").await;
-    w.meta.cas_ref("main", None, Some(base)).await.unwrap();
-    let next = commit_file(3, &w.clean, Some(base), "n.txt", "n\n", "next").await;
+    for fault in [Fault::Fail, Fault::Unavailable] {
+        let w = World::new(3);
+        let base = commit_file(3, &w.clean, None, "base.txt", "base\n", "base").await;
+        w.meta.cas_ref("main", None, Some(base)).await.unwrap();
+        let next = commit_file(3, &w.clean, Some(base), "n.txt", "n\n", "next").await;
 
-    w.plan.rate(&[Op::CasRef], 1000, Fault::Fail);
-    let err = w.server().land(next, "main").await.unwrap_err();
-    assert!(is_injected(&err), "{err}");
-    assert_eq!(w.plan.calls(Op::CasRef), 3, "bounded retries");
-    assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(base));
+        w.plan.rate(&[Op::CasRef], 1000, fault);
+        let err = w.server().land(next, "main").await.unwrap_err();
+        assert!(is_injected(&err), "{err}");
+        assert_eq!(
+            matches!(err, Error::DatabaseUnavailable(_)),
+            fault == Fault::Unavailable,
+            "{err}"
+        );
+        assert_eq!(w.plan.calls(Op::CasRef), 3, "bounded retries");
+        assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(base));
 
-    w.plan.clear();
-    match w.server().land(next, "main").await.unwrap() {
-        LandResponse::Landed { landed, .. } => assert_eq!(landed, next),
-        other => panic!("{other:?}"),
+        w.plan.clear();
+        match w.server().land(next, "main").await.unwrap() {
+            LandResponse::Landed { landed, .. } => assert_eq!(landed, next),
+            other => panic!("{other:?}"),
+        }
+        assert_ref_log_replays(3, &*w.meta).await;
     }
-    assert_ref_log_replays(3, &*w.meta).await;
 }
 
 /// A land that rebases a squash (ADR 0129) writes the copy's squash-of row

@@ -84,7 +84,9 @@ pub(crate) fn code_of(e: &Error) -> &'static str {
         Error::Conflict(m) if m.contains(FORWARD_FAILED_MARKER) => error_code::FORWARD_FAILED,
         Error::Conflict(_) | Error::Stale(_) => error_code::CAS_LOST,
         Error::Indexing { .. } => error_code::INDEXING,
-        Error::Refused { .. } | Error::Unanswered { .. } => error_code::UNAVAILABLE,
+        Error::Refused { .. } | Error::Unanswered { .. } | Error::DatabaseUnavailable(_) => {
+            error_code::UNAVAILABLE
+        }
         Error::Encoding(_) | Error::Storage(_) | Error::Other(_) => error_code::INTERNAL,
     }
 }
@@ -262,6 +264,76 @@ mod tests {
         ] {
             assert!(error_code::ALL.contains(&code_of_status(s)), "{s}");
         }
+    }
+
+    /// A database that cannot be reached answers 503 `unavailable` with a
+    /// `Retry-After`, never `Leep-Refused` (a commit may have taken effect),
+    /// and none of the driver's words; every other storage error stays 500.
+    #[tokio::test]
+    async fn an_unreachable_database_is_503_without_a_refusal() {
+        let refused = leep_core::api::REFUSED_HEADER;
+        let detail = "pool timed out while waiting for an open connection to postgres://leep@db.internal:5432/leep";
+        let cases = [
+            (
+                Error::DatabaseUnavailable(detail.into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                true,
+                false,
+            ),
+            (
+                Error::Storage(detail.into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                false,
+                false,
+            ),
+            (
+                Error::Unanswered {
+                    retry_after_ms: 1000,
+                },
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                true,
+                false,
+            ),
+            (
+                Error::Refused {
+                    refused: leep_core::api::REFUSED_ADMISSION,
+                    retry_after_ms: 1000,
+                    message: "x".into(),
+                },
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                true,
+                true,
+            ),
+        ];
+        for (e, status, code, retry_after, has_refused) in cases {
+            let what = format!("{e:?}");
+            let resp = crate::ApiError::from(e).into_response();
+            assert_eq!(resp.status(), status, "{what}");
+            assert_eq!(
+                resp.headers().contains_key(header::RETRY_AFTER),
+                retry_after,
+                "{what}"
+            );
+            assert_eq!(resp.headers().contains_key(refused), has_refused, "{what}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let e: ErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(e.code.as_deref(), Some(code), "{what}");
+            assert!(
+                !e.error.contains("db.internal") && !e.error.contains("pool"),
+                "{}",
+                e.error
+            );
+        }
+        let resp = crate::ApiError::from(Error::DatabaseUnavailable(detail.into())).into_response();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let e: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(e.error, leep_core::api::DATABASE_UNAVAILABLE);
+        // Says what to do, and never that nothing was done.
+        assert!(e.error.contains("try again") && !e.error.contains("nothing was done"));
     }
 
     #[tokio::test]

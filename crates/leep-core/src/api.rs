@@ -174,7 +174,14 @@
 //! a rebase's expected base that moved, a git style already chosen, an
 //! agent name used before) → 409 with `retry: false` and the same
 //! `cas_lost` code, `Error::Indexing` → 503 with `Retry-After` and [`IndexingInfo`]
-//! (ADR 0058), anything else → 500, whose `error` is a generic message:
+//! (ADR 0058), `Error::DatabaseUnavailable` (the server could not reach its
+//! Postgres database or got no connection to it: a pool timeout, a refused or
+//! reset connection, a database starting up, shutting down or out of
+//! connections) → 503 `unavailable` with `Retry-After: 2` and without
+//! [`REFUSED_HEADER`], since a statement or a commit may have taken effect
+//! before the database stopped answering; its `error` says that, and to try
+//! again, and never names the database (the driver's words are in the server
+//! log), anything else → 500, whose `error` is a generic message:
 //! the detail is in the server log under the response's `request_id`.
 //!
 //! # Error codes
@@ -219,7 +226,7 @@
 //! | 503 | `login_unavailable` | the server could not sign a token it would issue (ADR 0117) |
 //! | 503 | `indexing` | the index is too far behind; see `indexing` and `Retry-After` (ADR 0058) |
 //! | 503 | `not_leader` | the server no longer coordinates lands on that ref; send again (ADR 0056) |
-//! | 503 | `unavailable` | overloaded or busy, including request bodies in flight at the server's limit (`--max-inflight-bytes`), an expensive read whose class is full (`--read-concurrency`) and a land whose ref's queue is full (`--land-queue-batches`), with `Retry-After` when known: back off and retry. With [`REFUSED_HEADER`] the server refused before any work and the request may be sent again; without it nothing is promised |
+//! | 503 | `unavailable` | overloaded or busy, including request bodies in flight at the server's limit (`--max-inflight-bytes`), an expensive read whose class is full (`--read-concurrency`) and a land whose ref's queue is full (`--land-queue-batches`), or a metadata database the server cannot reach for now, with `Retry-After` when known: back off and retry. With [`REFUSED_HEADER`] the server refused before any work and the request may be sent again; without it nothing is promised: a write may have taken effect, so a client looks before repeating one that is not safe to repeat (a land under the same land id is) |
 //!
 //! A 409 error body ([`ErrorResponse`], `cas_lost` or `forward_failed`)
 //! carries `retry` from a server that knows the field. An older server leaves it out, and
@@ -532,7 +539,9 @@ pub mod error_code {
     /// including request bodies in flight at the server's limit
     /// (`--max-inflight-bytes`), an expensive read whose class is full and a
     /// land whose ref's queue is full (ADR 0060). Back off and retry. With
-    /// [`super::REFUSED_HEADER`] the request was refused before any work.
+    /// [`super::REFUSED_HEADER`] the request was refused before any work;
+    /// without it (a land whose earlier forward got no answer, a database
+    /// the server cannot reach) it may have taken effect.
     pub const UNAVAILABLE: &str = "unavailable";
     /// 500, 502: the server failed (500), or a service it depends on, such
     /// as GitHub for a login, could not be reached (502). A 500 includes a
@@ -587,6 +596,15 @@ pub const UNANSWERED_FORWARD: &str =
     "land not admitted this time: the server is busy. The land was sent before to the server \
      coordinating its ref and the answer was lost, so it may have landed, or may still land. \
      Send it again under the same land id; without one, read the ref first";
+
+/// The text of a request that failed because the server could not reach its
+/// metadata database or got no connection to it: `503` `unavailable`
+/// without [`REFUSED_HEADER`]. A write may have been done before the
+/// database stopped answering, so it says to look before repeating one.
+pub const DATABASE_UNAVAILABLE: &str =
+    "the server cannot reach its database right now; this is usually short, so try again in \
+     a few seconds. A write may have taken effect before the database stopped answering: \
+     look at what it would have changed before you repeat it";
 
 /// Stable end of the 400 for a page that would end at a path too long for a
 /// cursor; the server maps it to [`error_code::CURSOR_UNREPRESENTABLE`]. The
