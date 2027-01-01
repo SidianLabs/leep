@@ -711,6 +711,16 @@ fn a_run_ended_at_each_step_is_finished_by_the_next() {
         } else {
             assert!(!st.status.success(), "{step}: {}", text(&st.stdout));
             assert!(!commit.status.success(), "{step}: {}", text(&commit.stdout));
+            // Both name the run that finishes it, before the manual steps.
+            for err in [text(&st.stderr), text(&commit.stderr)] {
+                let said = err.find("was cut off before it finished; running it again finishes");
+                let rerun = err.find("`leep init --keep-files ");
+                let steps = err.find("1. make a working copy");
+                assert!(
+                    said.is_some() && said < rerun && rerun < steps,
+                    "{step}: {err}"
+                );
+            }
             let o = env.kept(&[]);
             assert!(o.contains("(from the old .leep/state.json)"), "{step}: {o}");
             let (st, _) = env.ok(&env.repo(), &["status"]);

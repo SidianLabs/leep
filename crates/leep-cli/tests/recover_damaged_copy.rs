@@ -180,6 +180,8 @@ fn a_cut_off_state_names_its_base_in_every_commands_hint() {
             "{args:?}: {err}"
         );
         assert!(!err.contains("commits not landed"), "{args:?}: {err}");
+        // No `--keep-files` run was cut off here.
+        assert!(!err.contains("was cut off before"), "{args:?}: {err}");
     }
     assert_eq!(
         std::fs::read_to_string(env.repo().join("a.txt")).unwrap(),

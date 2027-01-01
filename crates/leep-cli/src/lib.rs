@@ -12,6 +12,7 @@ pub mod answer;
 pub mod bisect;
 pub mod cache;
 pub mod cache_gc;
+pub mod changes;
 pub mod cli;
 pub mod client;
 pub mod commands;
