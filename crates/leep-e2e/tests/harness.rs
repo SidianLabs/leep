@@ -192,7 +192,14 @@ fn only_the_named_places_pick_a_port_with_free_port() {
         ),
         // leep-git mirror's own listener: not a Leep server, and it does
         // not log the address it bound.
-        ("mirror.rs", "start_env"),
+        ("mirror.rs", "start_url"),
+        // The port of a server started only after the mirror, which must
+        // find nothing there first; a taken port fails the test on the
+        // server's bind error, never passes it.
+        (
+            "mirror.rs",
+            "a_mirror_started_before_its_server_waits_for_it",
+        ),
         // The helper's own tests: a port to offer `start_advertised_from`.
         ("harness.rs", "servers_listen_where_their_own_log_says"),
     ];
