@@ -9,3 +9,6 @@
   no `Leep-Refused`, since a write may have taken effect before the
   database stopped answering, and a land still answers `Landed` when its
   commit applied. Other database errors stay 500, and SQLite is unchanged.
+- **Changed.** `leep` no longer tells you to report such a 503 as a server
+  failure: its hint says that this usually passes in a few seconds, and
+  to see first whether a change the command was making was made.
