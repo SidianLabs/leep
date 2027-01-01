@@ -2223,11 +2223,14 @@ fn a_mirror_started_before_its_server_waits_for_it() {
     assert_eq!(code, 200, "{body}");
     assert!(m.child.is_some());
     std::thread::sleep(Duration::from_millis(1500));
-    assert!(
-        m.log_text().contains("cannot reach the server yet"),
-        "{}",
-        m.log_text()
-    );
+    let said = format!("cannot reach the server at {url} yet");
+    assert!(m.log_text().contains(&said), "{}", m.log_text());
+    assert!(m.log_text().contains("check --server"), "{}", m.log_text());
+    let waiting = m.status().1["waiting"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(waiting.contains(&url), "{waiting}");
 
     let server = Server::start_on(port, &stores, root);
     let client = Client::new(&server.url, &root.join("cache"));
