@@ -23,8 +23,9 @@ use crate::drop::{self, nothing_left, Cursor, KEY_BATCH};
 use crate::migrate::{self, AppliedMigration, Migration, MigrationReport, Session};
 use crate::transaction::{begin, outside_transaction};
 use crate::{
-    derived_columns, land_columns, lands_in_order, log_entry, log_insert_error, storage, to_hash,
-    to_id, unique, values_in_order, LandRow, LogRow, SchemaMode,
+    derived_columns, land_columns, lands_in_order, log_entry,
+    pg_log_insert_error as log_insert_error, pg_storage as storage, to_hash, to_id, unique,
+    values_in_order, LandRow, LogRow, SchemaMode,
 };
 
 /// The compiled migration list (ADR 0023). Append only.

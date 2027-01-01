@@ -4387,6 +4387,19 @@ fn next_step(e: CliError, server: &str, echoed: bool) -> CliError {
             "`leep whoami` shows which token was sent and where it comes from; log in \
              again with `leep auth login --server {server}`{again}"
         ),
+        // Not a fault of the server (a database it cannot reach for now,
+        // a land it could not admit after a forward got no answer), and
+        // without `Leep-Refused` the request may have taken effect.
+        ErrorKind::Server
+            if echoed
+                && e.http_status() == Some(503)
+                && e.refused().is_none()
+                && e.server_code() == Some(leep_core::api::error_code::UNAVAILABLE) =>
+        {
+            "this usually passes in a few seconds: run the command again then; if it was \
+             changing something, see first whether the change was made"
+                .to_string()
+        }
         ErrorKind::Server if echoed => "the server failed; run the command again, and if it \
                                         keeps failing, report it with the request id below"
             .to_string(),
@@ -6875,6 +6888,49 @@ mod tests {
         let (client, _) = recording(Client::new(&url));
         client.land_resending(&req).unwrap();
         assert_eq!(seen.lock().unwrap().len(), 6);
+    }
+
+    /// A database the server cannot reach (503 `unavailable` with
+    /// `Retry-After`, without `Leep-Refused`): the request is sent once, is
+    /// not taken as refused, and the hint says to try again soon after
+    /// looking, not to report a fault. A 500 keeps its hint.
+    #[test]
+    fn an_unreachable_database_says_wait_and_look() {
+        let body = format!(
+            r#"{{"error":"{}","code":"unavailable"}}"#,
+            leep_core::api::DATABASE_UNAVAILABLE
+        );
+        let db = || reply("503 Service Unavailable", "retry-after: 2\r\n", &body);
+        for (what, ok, ask) in requests_of_a_commit() {
+            let (url, seen) = body_stub(vec![db(), ok.clone()]);
+            let (client, _) = recording(Client::new(&url));
+            let e = ask(&client).unwrap_err();
+            assert_eq!(seen.lock().unwrap().len(), 1, "{what}");
+            assert_eq!((e.kind(), e.refused()), (ErrorKind::Server, None), "{what}");
+            assert!(
+                e.to_string().contains("cannot reach its database"),
+                "{what}: {e}"
+            );
+            let hint = e.hint().unwrap_or_default();
+            assert!(
+                hint.contains("few seconds") && hint.contains("see first"),
+                "{what}: {hint}"
+            );
+            assert!(!hint.contains("report it"), "{what}: {hint}");
+
+            let (url, _) = body_stub(vec![reply(
+                "500 Internal Server Error",
+                "",
+                r#"{"error":"internal server error","code":"internal"}"#,
+            )]);
+            let (client, _) = recording(Client::new(&url));
+            let hint = ask(&client)
+                .unwrap_err()
+                .hint()
+                .unwrap_or_default()
+                .to_string();
+            assert!(hint.contains("report it"), "{what}: {hint}");
+        }
     }
 
     /// Only the server's own word that nothing was done is waited on, and

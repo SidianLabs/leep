@@ -118,7 +118,10 @@ authentication span (DEBUG) records the token's name, never its value.
 Server-side failures additionally log an ERROR line with the error text.
 A 500 answers the client with a generic message and its `request_id`, never
 that text (a database or object store message can name hosts, buckets or
-paths): look the id up in the log.
+paths): look the id up in the log. A request that failed because the
+Postgres database could not be reached or gave no connection logs a WARN,
+`request failed: the database is unavailable`, with the driver's words, and
+answers 503 `unavailable` (see "When the database cannot be reached" below).
 
 ## Metrics
 
@@ -2723,6 +2726,22 @@ apply to the server and to its tools (`verify`, `repair`, `upgrade-index`,
 | `--malloc-trim-bytes` / `LEEP_MALLOC_TRIM_BYTES` | 67108864 (64 MiB) | Linux with glibc: give freed memory back to the kernel once more than this is resident and not in use, looked at every 10 s. `0` leaves it to malloc. See [Malloc arenas](#malloc-arenas). |
 
 `--cache-bytes` (256 MiB) is separate: it caches blobs.
+
+**When the database cannot be reached.** A request that fails because the
+Postgres metadata database is down, restarting, failing over, out of
+connections (`max_connections`), or because no pooled connection came free
+within the pool's 30 s wait, is answered 503 `unavailable` with
+`Retry-After: 2`, and logged as a WARN with the driver's words under the
+request id. The answer never carries `Leep-Refused`: the request may have
+taken effect before the database stopped answering (a land under a land id
+is safe to send again and answers `Landed` if it had; `leep land` does so).
+Its text says the database is not reachable, that this is usually short,
+and to try again; it names no host or user. Every other database error (a
+statement timeout, a lock timeout, a full disk, a constraint) stays a 500.
+The server needs no restart: the next request opens a new connection, and
+dead idle ones are replaced as above. The 5xx alerts (`LeepServerErrors`,
+`LeepLandErrors`) count these 503s, so an outage longer than a few minutes
+still pages. SQLite is unchanged: a busy database or a full disk is a 500.
 
 
 ### Memory per process

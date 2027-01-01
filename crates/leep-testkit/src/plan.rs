@@ -115,6 +115,13 @@ pub enum Fault {
     /// Apply the call, then sleep before answering. A caller that gives up
     /// during the stall has an applied write it never heard about.
     Stall(Duration),
+    /// [`Fault::Fail`], answered as a database that could not be reached
+    /// (`Error::DatabaseUnavailable`). Counted as `fail`.
+    Unavailable,
+    /// [`Fault::FailAfter`], answered as a database that stopped answering
+    /// after the call took effect (`Error::DatabaseUnavailable`). Counted
+    /// as `fail_after`.
+    UnavailableAfter,
     /// Flip one seeded bit in the bytes a read returns (a bad disk or row).
     /// Treated as `Fail` for calls that return no bytes.
     Corrupt,
@@ -263,11 +270,12 @@ impl FaultPlan {
         let fault = match fault {
             Fault::Corrupt if !op.returns_bytes() => Fault::Fail,
             Fault::FailAfter if !op.is_write() => Fault::Fail,
+            Fault::UnavailableAfter if !op.is_write() => Fault::Unavailable,
             f => f,
         };
         match fault {
-            Fault::Fail => s.injected.fail += 1,
-            Fault::FailAfter => s.injected.fail_after += 1,
+            Fault::Fail | Fault::Unavailable => s.injected.fail += 1,
+            Fault::FailAfter | Fault::UnavailableAfter => s.injected.fail_after += 1,
             Fault::Delay(_) => s.injected.delay += 1,
             Fault::Stall(_) => s.injected.stall += 1,
             Fault::Corrupt => s.injected.corrupt += 1,
@@ -317,6 +325,11 @@ impl FaultPlan {
                 call.await?;
                 Err(injected(op, "failed after applying"))
             }
+            Some(Fault::Unavailable) => Err(unavailable(op, "failed")),
+            Some(Fault::UnavailableAfter) => {
+                call.await?;
+                Err(unavailable(op, "failed after applying"))
+            }
             Some(Fault::Corrupt) => call.await.map(|v| damage(self, v)),
             Some(Fault::Panic) => panic!("{PREFIX}: {op:?} panicked"),
         }
@@ -329,10 +342,14 @@ fn injected(op: Op, what: &str) -> Error {
     Error::Storage(format!("{PREFIX}: {op:?} {what}"))
 }
 
+fn unavailable(op: Op, what: &str) -> Error {
+    Error::DatabaseUnavailable(format!("{PREFIX}: {op:?} {what}"))
+}
+
 /// Whether `e` came from a [`FaultPlan`] rather than a real failure, so a
 /// test can tell a tolerated fault from a bug.
 pub fn is_injected(e: &Error) -> bool {
-    matches!(e, Error::Storage(m) if m.starts_with(PREFIX))
+    matches!(e, Error::Storage(m) | Error::DatabaseUnavailable(m) if m.starts_with(PREFIX))
 }
 
 #[cfg(test)]

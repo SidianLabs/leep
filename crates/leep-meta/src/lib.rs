@@ -223,6 +223,49 @@ fn storage(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
 }
 
+/// [`storage`] for Postgres: an error that means the database could not be
+/// reached or gave no connection is [`Error::DatabaseUnavailable`], which
+/// the server answers with a 503. SQLite keeps [`storage`]: its pool and
+/// busy waits are not this.
+fn pg_storage(e: impl std::fmt::Display + 'static) -> Error {
+    match (&e as &dyn std::any::Any).downcast_ref::<sqlx::Error>() {
+        Some(s) if unreachable(s) => Error::DatabaseUnavailable(s.to_string()),
+        _ => storage(e),
+    }
+}
+
+/// Whether `e` says that Postgres could not be reached or gave no
+/// connection, rather than that it refused or failed one statement.
+fn unreachable(e: &sqlx::Error) -> bool {
+    use std::io::ErrorKind as K;
+    match e {
+        sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Io(io) => matches!(
+            io.kind(),
+            K::ConnectionRefused
+                | K::ConnectionReset
+                | K::ConnectionAborted
+                | K::NotConnected
+                | K::BrokenPipe
+                | K::UnexpectedEof
+                | K::TimedOut
+                | K::HostUnreachable
+                | K::NetworkUnreachable
+        ),
+        sqlx::Error::Database(d) => d
+            .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+            .is_some_and(|d| unreachable_state(d.code())),
+        _ => false,
+    }
+}
+
+/// SQLSTATEs of a database that is not there for now: a connection
+/// exception (class 08), too many connections (53300), and a server shutting
+/// down, crashed or starting up (57P01, 57P02, 57P03).
+fn unreachable_state(code: &str) -> bool {
+    code.starts_with("08") || matches!(code, "53300" | "57P01" | "57P02" | "57P03")
+}
+
 fn to_id(bytes: &[u8]) -> Result<leep_core::ChangesetId> {
     let arr: [u8; 32] = bytes
         .try_into()
@@ -887,6 +930,14 @@ fn log_insert_error(name: &str, e: sqlx::Error) -> Error {
         ));
     }
     storage(e)
+}
+
+/// [`log_insert_error`] for Postgres, through [`pg_storage`].
+fn pg_log_insert_error(name: &str, e: sqlx::Error) -> Error {
+    if unreachable(&e) {
+        return pg_storage(e);
+    }
+    log_insert_error(name, e)
 }
 
 /// `(land_id, land_changeset, new_target, seq)` as selected by `find_lands`.

@@ -177,7 +177,8 @@ provenance in `agent.model`; that is what the feature is for (below).
 ## Conventions
 
 - Errors: `leep_core::Error`. `Invalid` → 400, `NotFound` → 404,
-  `Conflict` and ref CAS loss → 409, `Storage`/`Other` → 500.
+  `Conflict` and ref CAS loss → 409, `Storage`/`Other` → 500,
+  `DatabaseUnavailable` (Postgres not reachable, no connection) → 503.
 - Async traits use `async-trait`; stores are passed around as
   `Arc<dyn BlobStore>` / `Arc<dyn MetaStore>`.
 - Test logic against `leep_core::memory` stores. Every backend must call the

@@ -2507,3 +2507,119 @@ async fn postgres_small_row_decoding_large_reads_back() {
     };
     check_small_row_decoding_large_reads_back(&s).await;
 }
+
+/// Errors that say Postgres could not be reached or gave no connection are
+/// `DatabaseUnavailable`; a statement Postgres refused or failed, and every
+/// error that is not the driver's, stays `Storage`, as SQLite's all do.
+#[test]
+fn an_unreachable_postgres_is_told_apart() {
+    use std::io::ErrorKind as K;
+    let io = |k: K| sqlx::Error::Io(std::io::Error::from(k));
+    for e in [
+        sqlx::Error::PoolTimedOut,
+        io(K::ConnectionRefused),
+        io(K::ConnectionReset),
+        io(K::ConnectionAborted),
+        io(K::UnexpectedEof),
+        io(K::BrokenPipe),
+        io(K::TimedOut),
+    ] {
+        let what = e.to_string();
+        assert!(
+            matches!(pg_storage(e), Error::DatabaseUnavailable(_)),
+            "{what}"
+        );
+    }
+    for e in [
+        sqlx::Error::RowNotFound,
+        sqlx::Error::PoolClosed,
+        sqlx::Error::Protocol("unexpected message".into()),
+        io(K::PermissionDenied),
+        io(K::NotFound),
+    ] {
+        let what = e.to_string();
+        assert!(matches!(pg_storage(e), Error::Storage(_)), "{what}");
+    }
+    assert!(matches!(
+        pg_storage("bad id length in db"),
+        Error::Storage(_)
+    ));
+    // SQLite's errors keep `storage`, whatever they are.
+    assert!(matches!(
+        storage(sqlx::Error::PoolTimedOut),
+        Error::Storage(_)
+    ));
+    for c in [
+        "08000", "08001", "08006", "53300", "57P01", "57P02", "57P03",
+    ] {
+        assert!(unreachable_state(c), "{c}");
+    }
+    // A statement timeout, a lock timeout, a serialization failure, a full
+    // disk, a unique violation, a missing table: the database answered.
+    for c in ["57014", "55P03", "40001", "53100", "23505", "42P01"] {
+        assert!(!unreachable_state(c), "{c}");
+    }
+}
+
+/// Nothing listening where the store points: the driver's error is
+/// `DatabaseUnavailable`, with no Postgres needed.
+#[tokio::test]
+async fn a_refused_connection_is_unavailable() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_lazy(&format!("postgres://leep@127.0.0.1:{port}/leep"))
+        .unwrap();
+    let e = sqlx::query("SELECT 1").execute(&pool).await.unwrap_err();
+    let what = e.to_string();
+    assert!(
+        matches!(pg_storage(e), Error::DatabaseUnavailable(_)),
+        "{what}"
+    );
+}
+
+/// A connection Postgres ends under a statement (a restart, an operator's
+/// `pg_terminate_backend`) is `DatabaseUnavailable`, and the store answers
+/// again at once, without a restart.
+#[tokio::test]
+async fn postgres_a_terminated_connection_is_unavailable_and_passes() {
+    use sqlx::Connection;
+    let Some(admin) = crate::pg_test::admin_url() else {
+        return;
+    };
+    let Some((s, _schema)) = pg_store("terminated").await else {
+        return;
+    };
+    let id = ChangesetId(Hash([7; 32]));
+    s.cas_ref("main", None, Some(id)).await.unwrap();
+    let mut conn = s.pool.acquire().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let killer = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
+        sqlx::query("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .execute(&mut c)
+            .await
+            .unwrap();
+    });
+    let e = sqlx::query("SELECT pg_sleep(30)")
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    killer.await.unwrap();
+    drop(conn);
+    let what = e.to_string();
+    assert!(
+        matches!(pg_storage(e), Error::DatabaseUnavailable(_)),
+        "{what}"
+    );
+    assert_eq!(s.get_ref("main").await.unwrap(), Some(id));
+}
