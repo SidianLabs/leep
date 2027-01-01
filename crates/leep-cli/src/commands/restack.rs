@@ -1334,14 +1334,39 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
         ctx.wc.save_state()?;
     }
     pause_at("journal");
-    let made = ctx.client.cas_ref(
-        &j.name,
-        &CasRefRequest {
-            expected: None,
-            new: Some(tip),
-            ..CasRefRequest::default()
-        },
-    )?;
+    let req = CasRefRequest {
+        expected: None,
+        new: Some(tip),
+        ..CasRefRequest::default()
+    };
+    // Its ref is made at a copy this restack made, which nobody else has:
+    // found there, it is this restack's own (this run's, or an earlier
+    // run's cut off after it).
+    use super::branch::Wrote;
+    let made = match super::branch::cas_or_look(ctx, &j.name, &req, true)? {
+        Wrote::Answer(r) => r,
+        Wrote::Found | Wrote::MaybeEarlier => {
+            eprintln!(
+                "note: the answer to making ref {} was lost; it stands at {}, a copy this \
+                 restack made, so this goes on",
+                one_line(&j.name),
+                short(tip)
+            );
+            leep_core::api::CasRefResponse {
+                ok: true,
+                current: Some(tip),
+            }
+        }
+        Wrote::Unsure(e, why) => {
+            return Err(super::branch::unsure(
+                e,
+                why,
+                &format!("every copy is made, and making ref {}", one_line(&j.name)),
+                "`leep restack --continue` finishes it once the server answers: it looks at the \
+                 ref and makes it only if it is not there",
+            ));
+        }
+    };
     if !made.ok {
         // Made by this restack before it was cut off, or by someone else.
         match ctx.client.get_ref(&j.name)?.target {

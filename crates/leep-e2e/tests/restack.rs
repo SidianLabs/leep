@@ -1021,7 +1021,19 @@ fn killed_at_any_point_it_goes_on_or_gives_up_cleanly() {
                     expect_b_on_main(&b);
                 }
                 ("journal" | "created", Some(_)) => {
-                    exits(&w.run(&b, &["land"]), 5, "is stopped here");
+                    // Stopped making the ref: no conflict is named, and
+                    // `--continue` is.
+                    let all = exits(&w.run(&b, &["land"]), 5, "is stopped here");
+                    assert!(all.contains("every copy is made"), "{point}: {all}");
+                    assert!(
+                        all.contains("`leep restack --continue` finishes it"),
+                        "{all}"
+                    );
+                    assert!(!all.contains("conflict"), "{point}: {all}");
+                    let out = w.run(&b, &["status"]);
+                    let said = format!("{}{}", stdout(&out), stderr(&out));
+                    assert!(said.contains("every copy made"), "{point}: {said}");
+                    assert!(!said.contains("conflict"), "{point}: {said}");
                     let made = w.has_ref(&b, "review/b-2");
                     assert_eq!(made, point == "created", "{point}");
                     if end == "--continue" {
@@ -1052,7 +1064,8 @@ fn killed_at_any_point_it_goes_on_or_gives_up_cleanly() {
             let (before, tip) = (files(&b), w.head(&b, "@"));
             kill_at(&w, &b, &["restack"], point);
             assert!(w.target(&b).starts_with("restack:"), "{point}");
-            exits(&w.run(&b, &["land"]), 5, "is stopped here");
+            let all = exits(&w.run(&b, &["land"]), 5, "is stopped here");
+            assert!(all.contains("resolve any conflicts"), "{point}: {all}");
             if end == "--continue" {
                 // The commit is copied again and stops again, properly.
                 exits(&w.run(&b, &["restack", end]), 5, "1 of 3");
