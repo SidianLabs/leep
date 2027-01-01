@@ -29,6 +29,14 @@ use crate::Server;
 /// Per-side cap for text shown in a conflict report.
 const MAX_CONFLICT_TEXT: usize = 64 * 1024;
 
+/// How long a landed call may spend, every request together, counting the
+/// files its changeset changes; as `leep branch` gives its own extra.
+const COUNT_WITHIN: Duration = Duration::from_secs(1);
+
+/// Above this many files sent, a land reports the count sent instead of
+/// asking the server what changed.
+const COUNT_UP_TO: usize = 1000;
+
 /// What a conflict report may return, so an agent's context does not pay
 /// for every conflicting file in full.
 #[derive(Clone, Copy, Debug)]
@@ -1548,19 +1556,34 @@ impl Server {
     }
 
     /// How many files `landed` changes from its first parent (`parent`, or
-    /// read when `None`); `None` when that cannot be read.
-    fn changed_files(&self, landed: ChangesetId, parent: Option<ChangesetId>) -> Option<usize> {
+    /// read when `None`; a root compares with the empty tree); `None` when
+    /// that is not known within [`COUNT_WITHIN`], or `sent` is over
+    /// [`COUNT_UP_TO`]. The land is done: a slow or busy server must not
+    /// hold its answer up.
+    fn changed_files(
+        &self,
+        landed: ChangesetId,
+        parent: Option<Option<ChangesetId>>,
+        sent: usize,
+    ) -> Option<usize> {
+        if sent > COUNT_UP_TO {
+            return None;
+        }
+        let client = self
+            .client
+            .for_an_extra()
+            .until(Instant::now() + COUNT_WITHIN);
         let parent = match parent {
             Some(p) => p,
-            None => *self
-                .client
+            None => client
                 .get_changeset(&landed)
                 .ok()?
                 .changeset
                 .parents
-                .first()?,
+                .first()
+                .copied(),
         };
-        let diff = self.client.diff(Some(&parent), &landed, None).ok()?;
+        let diff = client.diff(parent.as_ref(), &landed, None).ok()?;
         Some(diff.entries.len())
     }
 
@@ -1604,24 +1627,14 @@ impl Server {
                     // A file sent as the head has it changes nothing: the
                     // count is what the landed changeset changes.
                     let parent = match (rebased, made) {
-                        (false, Some(m)) => m.parents.first().copied(),
+                        // The key of a call without `base` keeps no parents: read them.
+                        (false, Some(m)) if !m.parents.is_empty() => {
+                            Some(m.parents.first().copied())
+                        }
                         _ => None,
                     };
-                    let changed = self.changed_files(landed, parent);
-                    if let Some(n) = changed {
-                        v["files_changed"] = json!(n);
-                    }
-                    if changed != Some(0) {
-                        return Ok(ToolOutput::json(v));
-                    }
-                    v["nothing_changed"] = json!(true);
-                    let mut out = ToolOutput::json(v);
-                    out.text = format!(
-                        "LANDED, BUT NOTHING CHANGED: every file this call sent was as \
-                         {target_ref} already had it, so {landed} changes no file.\n{}",
-                        out.text
-                    );
-                    return Ok(out);
+                    let changed = self.changed_files(landed, parent, files_changed);
+                    return Ok(counted(v, changed, target_ref, landed));
                 }
                 // The request landed before, from another call or process.
                 let r = request_id.unwrap_or_default();
@@ -1665,7 +1678,8 @@ impl Server {
                         "request_id `{r}` had already landed changeset {landed_cs} on \
                          {target_ref}; it was not landed again."
                     ));
-                    return Ok(ToolOutput::json(v));
+                    let changed = self.changed_files(landed, None, earlier.len());
+                    return Ok(counted(v, changed, target_ref, landed));
                 }
                 v["status"] = json!("already_landed");
                 v["differing_paths"] = json!(differ);
@@ -2560,6 +2574,31 @@ fn refused_changeset(refusal: &CliError, land_id: &LandId) -> Option<ChangesetId
         .split_once("already landed ")
         .and_then(|(_, rest)| rest.get(..64))
         .and_then(|hex| hex.parse::<ChangesetId>().ok())
+}
+
+/// The answer to a landed call, `v`, with `files_changed` set to the count
+/// of files the landed changeset changes when that is known, and said
+/// plainly when that count is 0.
+fn counted(
+    mut v: Value,
+    changed: Option<usize>,
+    target_ref: &str,
+    landed: ChangesetId,
+) -> ToolOutput {
+    if let Some(n) = changed {
+        v["files_changed"] = json!(n);
+    }
+    if changed != Some(0) {
+        return ToolOutput::json(v);
+    }
+    v["nothing_changed"] = json!(true);
+    let mut out = ToolOutput::json(v);
+    out.text = format!(
+        "LANDED, BUT NOTHING CHANGED: every file this call sent was as {target_ref} \
+         already had it, so {landed} changes no file.\n{}",
+        out.text
+    );
+    out
 }
 
 /// Paths whose change differs between two change maps (content or delete;

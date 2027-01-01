@@ -30,6 +30,9 @@ const CASES: [(&str, &str); 4] = [
 ];
 
 const BIG: usize = 300 * 1024;
+/// A file whose cut falls inside a two-byte character.
+const WIDE_CHARS: usize = 200 * 1024;
+const HIDDEN: &str = "a\u{200b}b\n";
 const LINK_TO: &str = "../elsewhere/target.txt";
 
 /// A server with tokens for two agents, main holding [`CASES`], a file of
@@ -72,6 +75,8 @@ fn setup() -> (Repo, String, Server, Server) {
     put("link", LINK_TO.as_bytes().to_vec(), FileKind::Symlink);
     put("bin.dat", vec![0, 159, 146, 150, 0, 1], FileKind::Regular);
     put("touch.txt", b"seed\n".to_vec(), FileKind::Regular);
+    put("wide.txt", wide().into_bytes(), FileKind::Regular);
+    put("hidden.txt", HIDDEN.as_bytes().to_vec(), FileKind::Regular);
     let cs = block(r.create_changeset(Changeset {
         parents: vec![],
         author: "seed".into(),
@@ -85,6 +90,7 @@ fn setup() -> (Repo, String, Server, Server) {
     let (a, b) = (agent("ana"), agent("ben"));
     let mut scope: Vec<&str> = CASES.iter().map(|(p, _)| *p).collect();
     scope.push("touch.txt");
+    scope.push("hidden.txt");
     let started = call(
         &b,
         "leep_session_start",
@@ -92,6 +98,12 @@ fn setup() -> (Repo, String, Server, Server) {
     );
     assert_eq!(started["isError"], false, "{}", text(&started));
     (r, url, a, b)
+}
+
+/// One byte, then [`WIDE_CHARS`] two-byte characters: every cut at an
+/// even byte count falls inside one.
+fn wide() -> String {
+    format!("a{}", "\u{e9}".repeat(WIDE_CHARS))
 }
 
 /// `path` read by `b` after `a` landed on a file of `b`'s scope, until the
@@ -231,4 +243,50 @@ fn notices_on_an_error_come_after_its_text() {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     panic!("no error answer carried the notice of the land");
+}
+
+#[test]
+fn a_cut_inside_a_character_shows_the_characters_before_it() {
+    let (_r, _url, _a, b) = setup();
+    let max = leep_mcp::tools::MAX_TEXT_BYTES;
+    assert_eq!(max % 2, 0, "the cut must fall inside a character");
+    let r = call(&b, "leep_read_file", json!({ "path": "wide.txt" }));
+    let shown = first(&r);
+    assert_eq!(shown.len(), max - 1);
+    assert!(wide().starts_with(&shown));
+    let size = 1 + 2 * WIDE_CHARS;
+    let note = r["content"][1]["text"].as_str().unwrap();
+    assert!(
+        note.contains(&format!("first {} of the {size} bytes", max - 1)),
+        "{note}"
+    );
+    assert!(
+        note.contains(&format!("drop the last {} bytes", size - (max - 1))),
+        "{note}"
+    );
+    let meta = &r["_meta"]["leep_file"];
+    assert_eq!(meta["shown_bytes"], max - 1, "{r}");
+    assert_eq!(meta["truncated"], true, "{r}");
+}
+
+/// A file with hidden characters: its text, then the note on them, then
+/// the notices, each an item of its own.
+#[test]
+fn hidden_characters_and_notices_each_get_an_item() {
+    let (_r, _url, a, b) = setup();
+    let r = read_with_notice(&a, &b, 0, "hidden.txt", HIDDEN);
+    let items: Vec<&str> = r["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(items.len(), 3, "{items:?}");
+    assert!(
+        items[1].starts_with("Characters most viewers do not show"),
+        "{items:?}"
+    );
+    assert!(items[1].contains("U+200B"), "{items:?}");
+    assert!(!items[1].contains("Notices"), "{items:?}");
+    assert!(items[2].contains("Notices"), "{items:?}");
 }

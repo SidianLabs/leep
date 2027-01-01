@@ -767,7 +767,8 @@ pub fn definitions() -> Vec<Value> {
              another process, are not known here: read them with leep_read_file first, or give \
              base. On conflict NOTHING is landed and the result lists each conflicting path with base/ours/theirs text and a `conflict_id`; \
              finish it with leep_resolve_and_land, sending only the conflicting files. Landing onto a ref that does not exist needs create_ref:true. Text \
-             files only. If a call fails without an answer (timeout, lost connection), it may \
+             files only. A land whose files were all as the ref had them says \
+             nothing_changed:true. If a call fails without an answer (timeout, lost connection), it may \
              have landed: call again with `changeset` set to the id the error names, or with \
              the same `request_id`; that never lands the change twice. PRE-FLIGHT: before \
              landing, the tool checks the notices its commit got; when one says another agent \

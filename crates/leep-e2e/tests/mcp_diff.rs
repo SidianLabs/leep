@@ -161,7 +161,10 @@ impl Mcp {
             json!({ "name": "leep_diff", "arguments": args }),
         );
         assert_eq!(r["isError"], false, "{r}");
-        r["content"][0]["text"].as_str().unwrap().to_string()
+        // The diff, then any notices, each an item of its own.
+        let items = r["content"].as_array().unwrap();
+        let texts: Vec<&str> = items.iter().map(|i| i["text"].as_str().unwrap()).collect();
+        texts.join("\n\n")
     }
 }
 

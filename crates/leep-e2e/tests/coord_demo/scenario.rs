@@ -522,7 +522,14 @@ impl Agent {
         self.step(w, &format!("{tool} answered"));
         let r = &reply["result"];
         assert!(r.is_object(), "{} {tool}: {reply}", self.name);
-        let text = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+        // The answer's text, then its notices, each an item of its own.
+        let text = r["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let o = ToolOut {
             data: r["structuredContent"].clone(),
             is_error: r["isError"] == true,

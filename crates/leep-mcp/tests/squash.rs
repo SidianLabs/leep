@@ -879,6 +879,7 @@ fn a_lost_answer_is_finished_by_the_same_call() {
         (None, true, None),
         (Some("q-1"), true, Some("q-1")),
         (Some("q-1"), false, Some("q-2")),
+        (None, false, Some("q-3")),
     ] {
         let r = repo();
         let armed = Arc::new(AtomicBool::new(false));
@@ -920,11 +921,16 @@ fn a_lost_answer_is_finished_by_the_same_call() {
         let v = data(&out);
         let case = format!("{rid:?} moved {moved} again {again:?}");
         assert_eq!(v["landed_as"], landed.to_string(), "{case}: {v}");
-        if rid == again {
+        // The squash records the request_id given, or the id made from the
+        // review ref's head, which every call without one makes.
+        if rid == again || rid.is_none() {
             assert_eq!(v["status"], "already_landed", "{case}: {v}");
             let t = text(&out);
             assert!(t.starts_with("ALREADY LANDED"), "{case}: {t}");
             assert!(t.contains(&landed.to_string()), "{case}: {t}");
+            // Only a request_id given says whose squash it is.
+            let ours = t.contains("made by this request");
+            assert_eq!(ours, rid.is_some(), "{case}: {t}");
         } else {
             assert_eq!(v["status"], "nothing_to_land", "{case}: {v}");
         }
