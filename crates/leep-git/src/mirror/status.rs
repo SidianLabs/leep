@@ -316,6 +316,10 @@ pub struct Status {
     /// The most recent of those, oldest first.
     #[serde(default)]
     pub deleted_refs: Vec<DeletedBranch>,
+    /// Set while the mirror is starting and cannot reach the server yet:
+    /// since when, and the last error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 pub fn now() -> u64 {
