@@ -287,6 +287,7 @@ fn switch_inner(
     crate::error::naming_discarded(ctx.wc.save_config(), &stats.discarded)?;
     let note = settle_leaving(ctx, leaving, name, &old_target);
     let earlier = settle_earlier(ctx, head, name);
+    crate::materialize::test_hook::abort_at(crate::materialize::BEFORE_NOTES);
     let left_here = left_for(ctx, name, Some(head), left, 3);
     let since = resumed
         .then(|| ref_since_cut_off(ctx, name, head))
@@ -320,7 +321,9 @@ fn switch_inner(
         if !earlier.is_empty() {
             v["left_earlier"] = serde_json::json!(earlier);
         }
-        return print_json(&v).map(|()| 0);
+        let printed = print_json(&v);
+        save_settled(ctx);
+        return printed.map(|()| 0);
     }
     let kept = match stats.kept_edits.len() {
         0 => String::new(),
@@ -358,6 +361,7 @@ fn switch_inner(
     for note in &earlier {
         eprintln!("{note}");
     }
+    save_settled(ctx);
     if let Some(l) = left_here {
         eprintln!("note: {}", l.line(name, false));
     }
@@ -423,23 +427,6 @@ fn missing_branch(ctx: &Ctx, name: &str) -> CliError {
     CliError::not_found(msg)
 }
 
-/// [`left_behind_note`], and remember `left` for `leep branch --left` when
-/// there is one. The record is saved first, as unsettled, and settled once
-/// the server has answered: a failed question, or a Ctrl-C while a busy
-/// server makes it wait, leaves it for `leep branch --left` to check. Best
-/// effort: the working copy has already moved.
-pub fn leave_behind(
-    ctx: &mut Ctx,
-    left: ChangesetId,
-    head: ChangesetId,
-    name: &str,
-    old_target: &str,
-) -> Option<String> {
-    let before = record_leaving(ctx, left, head, old_target)?;
-    let _ = ctx.wc.save_state();
-    settle_left(ctx, left, head, name, old_target, before)
-}
-
 /// What a move records before it writes anything: the old base, as
 /// [`record_leaving`] left it in memory, with the list as it was.
 pub struct Leaving {
@@ -478,8 +465,9 @@ pub fn unrecord_leaving(ctx: &mut Ctx, l: Option<Leaving>) {
     }
 }
 
-/// After the move: settle what [`leaving`] recorded, as [`leave_behind`]
-/// does, and the note to print when nothing reaches the old base.
+/// After the move: settle what [`leaving`] recorded, in memory, and the
+/// note to print when nothing reaches the old base. [`save_settled`] saves
+/// it once the note is out.
 pub fn settle_leaving(
     ctx: &mut Ctx,
     l: Option<Leaving>,
@@ -518,9 +506,9 @@ fn record_leaving(
     Some(before)
 }
 
-/// Ask whether anything reaches `left` and settle its entry: settled when
-/// nothing does, the list as it was (`before`) when something does, left
-/// unsettled when the server did not answer.
+/// Ask whether anything reaches `left` and settle its entry, in memory:
+/// settled when nothing does, the list as it was (`before`) when something
+/// does, left unsettled when the server did not answer.
 fn settle_left(
     ctx: &mut Ctx,
     left: ChangesetId,
@@ -543,15 +531,15 @@ fn settle_left(
         // Something reaches it: as if it was never asked.
         Some(false) => *list = before,
     }
-    let _ = ctx.wc.save_state();
     answer
         .unwrap_or(false)
         .then(|| left_behind_line(left, name))
 }
 
 /// Entries an earlier move recorded and never settled, as a move killed
-/// just after its last write leaves them: settled now, with the note that
-/// move would have printed for each that nothing reaches. Best effort.
+/// just after its last write leaves them: settled now, in memory, with the
+/// note that move would have printed for each that nothing reaches.
+/// [`save_settled`] saves them. Best effort.
 pub fn settle_earlier(ctx: &mut Ctx, head: ChangesetId, name: &str) -> Vec<String> {
     let open: Vec<(ChangesetId, String)> = ctx
         .wc
@@ -580,9 +568,25 @@ pub fn settle_earlier(ctx: &mut Ctx, head: ChangesetId, name: &str) -> Vec<Strin
     }
     if changed {
         bound_left(&mut ctx.wc.state.left_behind);
-        let _ = ctx.wc.save_state();
     }
     notes
+}
+
+/// Save what [`settle_leaving`] and [`settle_earlier`] settled, once their
+/// notes are printed: a move ended before that keeps the entries unsettled
+/// on disk, for `leep status` and the next move to name. The marks a look
+/// saved meanwhile ([`settle`]) are kept. Best effort.
+pub fn save_settled(ctx: &mut Ctx) {
+    if let Ok(disk) = WorkCopy::open(&ctx.wc.root) {
+        for l in ctx.wc.state.left_behind.iter_mut() {
+            l.held |= disk
+                .state
+                .left_behind
+                .iter()
+                .any(|d| d.id == l.id && d.held);
+        }
+    }
+    let _ = ctx.wc.save_state();
 }
 
 /// Keep the newest [`MAX_LEFT_BEHIND`] settled entries and, apart from
@@ -644,7 +648,7 @@ fn forget_left(ctx: &mut Ctx, given: &str) -> Result<i32> {
 
 /// The commits left behind that nothing has picked up since: not the base's
 /// history, nor that of the branch they were made for, nor a branch's head.
-/// One recorded before the server answered ([`leave_behind`]) is settled
+/// One recorded before the server answered ([`leaving`]) is settled
 /// here: dropped when something reaches it, kept as left behind otherwise.
 fn list_left(ctx: &mut Ctx) -> Result<i32> {
     let refs = ctx.client.refs()?.refs;

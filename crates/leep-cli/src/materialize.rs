@@ -364,6 +364,10 @@ pub fn materialize_listed(
 /// the command that made it saves anything else.
 pub const AFTER_MOVE: &str = "after-move";
 
+/// For the tests of a kill after a move asked about the commits it left
+/// behind and before it printed what it found.
+pub const BEFORE_NOTES: &str = "before-notes";
+
 /// For the tests of a kill after a switch saved its target ref and before
 /// the state without the cut-off mark is saved.
 pub const SWITCH_TARGET_SAVED: &str = "(switch: target saved)";

@@ -76,9 +76,14 @@ impl Wc {
     /// Run `args` and end it, as a kill would, just after the move's last
     /// save.
     fn ended_after_move(&self, args: &[&str]) {
+        self.ended_at(args, "after-move")
+    }
+
+    /// Run `args` and end it at the debug point `at`, as a kill would.
+    fn ended_at(&self, args: &[&str], at: &str) {
         let out = self
             .cmd()
-            .env("LEEP_DEBUG_ABORT_AT", "after-move")
+            .env("LEEP_DEBUG_ABORT_AT", at)
             .args(args)
             .output()
             .unwrap();
@@ -189,6 +194,26 @@ fn a_discarding_sync_ended_after_the_move_names_the_commit_it_left() {
     wc.ended_after_move(&["sync", "--no-rebase", "--discard"]);
     recorded_after(&wc, local, moved);
     next_move_names(&wc, &["switch", "main"], local);
+}
+
+/// Ended after the server was asked about the commit and before the note
+/// was printed: the entry is still unsettled on disk, so status and the
+/// next move name it.
+#[test]
+fn a_move_ended_before_its_note_leaves_the_commit_to_be_named() {
+    for checkout in [false, true] {
+        let (wc, local, feat) = Wc::new();
+        let id = feat.to_string();
+        let args: &[&str] = if checkout {
+            &["checkout", &id]
+        } else {
+            &["switch", "feature"]
+        };
+        wc.ended_at(args, "before-notes");
+        recorded_after(&wc, local, feat);
+        status_names(&wc, local);
+        next_move_names(&wc, args, local);
+    }
 }
 
 /// A move refused before it wrote anything leaves the list as it was.

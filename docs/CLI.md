@@ -2769,7 +2769,9 @@ the commit recorded nowhere. The record then stays unsettled; `leep status`
 names it ("left behind by a move and not yet checked against the refs",
 `--json`: `left_unchecked`, a list of ids) without asking the server, the
 next `leep switch` or `leep checkout` asks again and prints the note the
-move would have printed, and `leep branch --left` asks again too. Each
+move would have printed, and `leep branch --left` asks again too. A move
+saves an entry as settled only after it has printed its note, so one
+ended in between leaves it to be named again. Each
 lists it when nothing reaches it and drops it when something does. A move
 refused before it wrote anything leaves the list as it was.
 

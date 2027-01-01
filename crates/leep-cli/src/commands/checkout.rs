@@ -154,11 +154,13 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     report(ctx, "Checked out", id, &stats, None)?;
     let note = super::branch::settle_leaving(ctx, leaving, &target, &target);
     let earlier = super::branch::settle_earlier(ctx, id, &target);
+    crate::materialize::test_hook::abort_at(crate::materialize::BEFORE_NOTES);
     if !ctx.json {
         for note in note.iter().chain(&earlier) {
             eprintln!("{note}");
         }
     }
+    super::branch::save_settled(ctx);
     Ok(0)
 }
 
@@ -512,6 +514,7 @@ fn strict_sync(
             ""
         }
     );
+    super::branch::save_settled(ctx);
     Ok(code)
 }
 
