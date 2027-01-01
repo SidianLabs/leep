@@ -1352,7 +1352,7 @@ refs to report `diverged`.
 GitHub or GitLab at `POST http://<mirror>/poke`, through a proxy that only
 forwards that path. The poke carries no data and needs no secret: at worst
 a forged one makes the mirror poll sooner. A poke also tries a ref in
-`error` or backing off again at once, so after fixing a hook or branch
+`error` or backing off, or waiting for a lock file, again at once, so after fixing a hook or branch
 protection, `curl -X POST http://<mirror>/poke` instead of waiting out
 `--max-backoff`; a refusal again counts no new failure.
 
@@ -1376,12 +1376,20 @@ repository (404), a style that does not match, a 500.
 **What a push failure means.** A push the remote refuses (a hook, branch
 protection) is `the remote rejected the push` and is retried with backoff.
 A remote that could not lock the ref because a `.lock` file is left there
-(the remote says `cannot lock ref '<ref>': Unable to create '...lock': File
-exists`) is `the remote could not update`, counts no failure and is tried
-again every `--git-poll`; its log line is written once while it lasts. The
-same holds for a diverged branch and a land branch the mirror pushes or
-deletes. A ref that moved or appeared on the remote during the push gets
-the same status from git but is a race, and stays a refusal. After a push that failed
+is `the remote could not update`, counts no failure and is tried again
+every `--git-poll`, or at once on `POST /poke`; its log line is written
+once while it lasts. The same holds for a diverged branch and a land branch
+the mirror pushes or deletes. git's words for a lock depend on its version
+on the remote. The remote's `cannot lock ref '<ref>': Unable to create
+'...lock': File exists.` line marks a lock whenever git sends it (2.39 and
+2.56 do). Some versions (2.52, for one) send only the status `reference
+already exists`, which the mirror takes as a lock for a ref it read as
+existing; for a new ref the same words also mean another push created it
+first, so there it stays a refusal, retried with backoff. A ref that moved
+or appeared on the remote during the push is a race, and stays a refusal:
+git 2.39 gives it the same status as a lock (`failed to update ref`) and
+only the remote's line tells them apart; 2.52 and 2.56 say `incorrect old
+value provided` or `reference already exists`. After a push that failed
 without an answer, the mirror reads the remote ref: if it holds exactly the
 pushed commit the push is counted done, logged as `the answer was lost; the
 remote has it`; otherwise it is an `error` as before.

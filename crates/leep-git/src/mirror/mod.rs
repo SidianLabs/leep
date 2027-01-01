@@ -75,14 +75,13 @@ pub use status::{read_status, LandBranchStatus, LandState, RefState, RefStatus, 
 
 /// Ref log label of the mirror's moves of Leep refs.
 pub const CAS_OPERATION: &str = "git-mirror";
-/// How long `--once` waits for an unreachable server at start before it
-/// gives up ([`Mirror::agree_git_style`]); `run` waits as long as it takes.
 /// Longest pause between tries to reach the server at start: a supervisor
 /// used to restart a mirror that exited within seconds, and the running
 /// loop asks again every `--interval`.
 pub const START_PAUSE_MAX: Duration = Duration::from_secs(15);
 
-/// How long `--once` waits for a server it cannot reach at start.
+/// How long `--once` waits for an unreachable server at start before it
+/// gives up ([`Mirror::agree_git_style`]); `run` waits as long as it takes.
 pub const ONCE_WAIT: Duration = Duration::from_secs(60);
 
 /// Test hook: the mirror aborts, as a SIGKILL would stop it, when it reaches
@@ -844,6 +843,8 @@ struct Tracked {
     /// What was last logged about the diverged branch, logged again only
     /// when it changes.
     side_note: Option<String>,
+    /// Pushing the diverged branch waits for a lock file on the remote.
+    side_locked: bool,
     /// Set from configuration, or discovered (`--tags`, `--ref-prefix`).
     configured: bool,
     /// The `--ref-prefix` it was discovered under: push-only, and deleted on
@@ -899,6 +900,7 @@ impl Tracked {
             retry_at: None,
             side_retry: None,
             side_note: None,
+            side_locked: false,
             configured,
             prefix: None,
             pushed: None,
@@ -1197,17 +1199,20 @@ impl<'a> Mirror<'a> {
         }
     }
 
-    /// `POST /poke`: poll the remote, and try refs in error or backing off
-    /// again at once (an operator who fixed a hook or branch protection
-    /// wants it now). A refusal again counts no new failure before the
-    /// backoff step ends.
+    /// `POST /poke`: poll the remote, and try again at once refs in error
+    /// or backing off, and diverged and land branches waiting for a lock
+    /// file (an operator who fixed a hook or branch protection, or removed
+    /// a lock, wants it now). A refusal again counts no new failure before
+    /// the backoff step ends.
     pub fn poked(&mut self) {
         self.remote_stale = true;
         for r in &mut self.refs {
-            if r.st.state == RefState::Error || r.st.failures > 0 {
+            if r.st.state == RefState::Error || r.st.failures > 0 || r.side_locked {
                 r.next_try = Instant::now();
             }
+            r.side_retry = None;
         }
+        self.poke_lands();
     }
 
     /// Cycle until a cycle changes nothing (at most a few), for `--once`.
@@ -1576,7 +1581,7 @@ impl<'a> Mirror<'a> {
         let due = r.side_retry.is_none_or(|t| Instant::now() >= t);
         if let (Some(side), Some(name), true) = (r.side, r.side_ref(&prefix), due) {
             let git_poll = self.cfg.git_poll;
-            let note = match self.remote.push(&name, None, Some(Some(side))) {
+            let note = match self.remote.push(&name, None, Some(Some(side)), true) {
                 Ok(PushOutcome::Ok) => {
                     let r = &mut self.refs[i];
                     r.side = None;
@@ -1601,7 +1606,8 @@ impl<'a> Mirror<'a> {
     fn push(&mut self, i: usize, e: ObjectId, lease: Option<Option<ObjectId>>) -> Result<()> {
         let git_ref = self.refs[i].spec.git.clone();
         let status = self.status.clone();
-        let outcome = self.remote.push(&git_ref, Some(e), lease);
+        let had = self.refs[i].remote.is_some();
+        let outcome = self.remote.push(&git_ref, Some(e), lease, had);
         let r = &mut self.refs[i];
         mark_pending(r);
         match outcome {
@@ -1814,7 +1820,7 @@ impl<'a> Mirror<'a> {
         // Found before the branch goes: GitHub closes it then, and closed
         // pull requests are not listed by branch.
         let pull = self.pull_to_close(i);
-        match self.remote.push(&git_ref, None, Some(Some(g))) {
+        match self.remote.push(&git_ref, None, Some(Some(g)), true) {
             Ok(PushOutcome::Ok) => {
                 crash_point("prefix-deleted");
                 if let Some(number) = pull {
@@ -2017,10 +2023,11 @@ impl<'a> Mirror<'a> {
         if let Some(name) = &side_name {
             let side = self.refs[i].side;
             if side != Some(e) {
-                match self.remote.push(name, Some(e), Some(side)) {
+                match self.remote.push(name, Some(e), Some(side), side.is_some()) {
                     Ok(PushOutcome::Ok) => {
                         crash_point("diverged-pushed");
                         let r = &mut self.refs[i];
+                        r.side_locked = false;
                         r.side = Some(e);
                         r.st.diverged_branch = Some(name.clone());
                     }
@@ -2028,7 +2035,8 @@ impl<'a> Mirror<'a> {
                         self.remote_stale = true;
                         let git_poll = self.cfg.git_poll;
                         let r = &mut self.refs[i];
-                        if matches!(other, PushOutcome::NotUpdated(_)) {
+                        r.side_locked = matches!(other, PushOutcome::NotUpdated(_));
+                        if r.side_locked {
                             r.retry_at = Some(Instant::now() + git_poll);
                         }
                         side_log(

@@ -3513,7 +3513,7 @@ fn a_ref_the_remote_cannot_lock_is_tried_again_on_the_git_poll_clock() {
     );
     leep.set_ref("main", c1);
     let mut cfg = config(&f, false);
-    cfg.git_poll = Duration::from_millis(300);
+    cfg.git_poll = Duration::from_secs(3600);
     cfg.max_backoff = Duration::from_secs(600);
     let mut m = mirror::Mirror::open(cfg, &leep).unwrap();
     assert!(m.run_once());
@@ -3534,11 +3534,16 @@ fn a_ref_the_remote_cannot_lock_is_tried_again_on_the_git_poll_clock() {
         detail.contains("could not update refs/heads/main"),
         "{detail}"
     );
+    assert!(detail.contains("trying again every 3600s"), "{detail}");
     assert!(!detail.contains("rejected the push"), "{detail}");
     assert_eq!(failures(&m, "main"), 0);
 
+    // Not before the git-poll clock says (an hour here)...
     std::fs::remove_file(&lock).unwrap();
-    std::thread::sleep(Duration::from_millis(400));
+    m.cycle();
+    assert_eq!(state(&m, "main").0, RefState::Error);
+    // ... or a poke.
+    m.poked();
     m.cycle();
     assert_eq!(
         state(&m, "main").0,
@@ -3747,8 +3752,8 @@ fn start_up_waits_for_a_server_that_cannot_be_reached_and_not_for_a_refusal() {
 }
 
 /// A lock file on the remote for a ref's diverged branch: the branch is
-/// pushed, and later deleted, on the git-poll clock once the lock is gone,
-/// not every interval and not after the pause for a ref a person must clear.
+/// pushed, and later deleted, on the git-poll clock (an hour here) or at a
+/// poke once the lock is gone, not every interval.
 #[test]
 fn a_locked_diverged_branch_is_tried_again_on_the_git_poll_clock() {
     let f = fixture();
@@ -3760,7 +3765,7 @@ fn a_locked_diverged_branch_is_tried_again_on_the_git_poll_clock() {
     );
     leep.set_ref("main", c1);
     let mut cfg = config(&f, true);
-    cfg.git_poll = Duration::from_millis(700);
+    cfg.git_poll = Duration::from_secs(3600);
     cfg.max_backoff = Duration::from_secs(600);
     let mut m = mirror::Mirror::open(cfg, &leep).unwrap();
     assert!(m.run_once());
@@ -3787,7 +3792,7 @@ fn a_locked_diverged_branch_is_tried_again_on_the_git_poll_clock() {
     std::fs::remove_file(&lock).unwrap();
     m.cycle();
     assert_eq!(remote_head(&f, "refs/heads/leep-diverged/main"), None);
-    std::thread::sleep(Duration::from_millis(800));
+    m.poked();
     m.cycle();
     assert!(
         remote_head(&f, "refs/heads/leep-diverged/main").is_some(),
@@ -3809,13 +3814,14 @@ fn a_locked_diverged_branch_is_tried_again_on_the_git_poll_clock() {
     std::fs::remove_file(&lock).unwrap();
     m.cycle();
     assert!(remote_head(&f, "refs/heads/leep-diverged/main").is_some());
-    std::thread::sleep(Duration::from_millis(800));
+    m.poked();
     m.cycle();
     assert_eq!(remote_head(&f, "refs/heads/leep-diverged/main"), None);
 }
 
 /// A land branch the remote cannot delete for a lock file: plain words in
-/// its status, and deleted on the git-poll clock once the lock is gone.
+/// its status, and deleted on the git-poll clock (an hour here) or at a
+/// poke once the lock is gone, not every interval.
 #[test]
 fn a_locked_land_branch_is_deleted_on_the_git_poll_clock() {
     let f = fixture();
@@ -3827,7 +3833,7 @@ fn a_locked_land_branch_is_deleted_on_the_git_poll_clock() {
     );
     leep.set_ref("main", c1);
     let mut cfg = merge_config(&f);
-    cfg.git_poll = Duration::from_millis(700);
+    cfg.git_poll = Duration::from_secs(3600);
     cfg.max_backoff = Duration::from_secs(600);
     let mut m = mirror::Mirror::open(cfg, &leep).unwrap();
     assert!(m.run_once());
@@ -3849,8 +3855,65 @@ fn a_locked_land_branch_is_deleted_on_the_git_poll_clock() {
     std::fs::remove_file(&lock).unwrap();
     m.cycle();
     assert!(remote_head(&f, "refs/heads/leep-land/main/ff").is_some());
-    std::thread::sleep(Duration::from_millis(800));
+    m.poked();
     m.cycle();
     assert_eq!(remote_head(&f, "refs/heads/leep-land/main/ff"), None);
     assert!(land_branch(&m, "leep-land/main/ff").is_none());
+}
+
+/// The diverged branch held by a lock is pushed once --git-poll has passed,
+/// not after the longer pause for a ref a person must clear (30s here).
+/// Only a lower bound on time: a slower machine waits longer, never less.
+#[test]
+fn a_locked_diverged_branch_goes_at_the_next_git_poll_not_the_diverged_pause() {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(
+        vec![],
+        "one",
+        vec![leep.file("a", "1\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", c1);
+    let mut cfg = config(&f, true);
+    cfg.git_poll = Duration::from_secs(1);
+    cfg.max_backoff = Duration::from_secs(600);
+    let mut m = mirror::Mirror::open(cfg, &leep).unwrap();
+    assert!(m.run_once());
+    clone_human(&f);
+    // The diverged branch is there from before, so its push is an update:
+    // git 2.52 words a lock on a create like a create that lost a race,
+    // with no line to tell them apart, and that stays a refusal.
+    let old = remote_head(&f, "refs/heads/main").unwrap();
+    git(
+        &f.remote,
+        &["update-ref", "refs/heads/leep-diverged/main", &old],
+    );
+    let lock = f.remote.join("refs/heads/leep-diverged/main.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    let agent = leep.native(
+        vec![c1],
+        "agent change",
+        vec![leep.file("agent.txt", "agent\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", agent);
+    write(&f.human, "human.txt", "from git\n");
+    commit(&f.human, "human change");
+    git(&f.human, &["push", "-q", "origin", "main"]);
+    m.cycle();
+    m.cycle();
+    assert_eq!(state(&m, "main").0, RefState::Diverged);
+    assert_eq!(
+        remote_head(&f, "refs/heads/leep-diverged/main").as_deref(),
+        Some(old.as_str())
+    );
+    std::fs::remove_file(&lock).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    m.cycle();
+    assert_ne!(
+        remote_head(&f, "refs/heads/leep-diverged/main").as_deref(),
+        Some(old.as_str()),
+        "{:?}",
+        state(&m, "main")
+    );
 }

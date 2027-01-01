@@ -30,6 +30,8 @@ pub(super) struct LandBranch {
     /// The last result counted in the target's counters, so a retry of the
     /// same commit is not counted twice.
     counted: Option<LandState>,
+    /// Its deletion waits for a lock file on the remote; a poke ends the wait.
+    locked: bool,
     pub st: LandBranchStatus,
 }
 
@@ -94,8 +96,17 @@ impl Mirror<'_> {
                     next_try: Instant::now(),
                     failures: 0,
                     counted: None,
+                    locked: false,
                 },
             );
+        }
+    }
+
+    /// `POST /poke`: land branches waiting for a lock file on the remote
+    /// are tried again at once.
+    pub(super) fn poke_lands(&mut self) {
+        for b in self.lands.values_mut().filter(|b| b.locked) {
+            b.next_try = Instant::now();
         }
     }
 
@@ -181,7 +192,7 @@ impl Mirror<'_> {
                 if let Some(r) = self.refs.iter_mut().find(|r| r.spec.leep == target) {
                     r.next_try = Instant::now();
                 }
-                match self.remote.push(name, None, Some(Some(commit))) {
+                match self.remote.push(name, None, Some(Some(commit)), true) {
                     Ok(PushOutcome::Ok) => {
                         crash_point("land-deleted");
                         self.lands.remove(name);
@@ -196,7 +207,8 @@ impl Mirror<'_> {
                         let git_poll = self.cfg.git_poll;
                         let words = super::push_words(&other, name, git_poll);
                         let b = self.lands.get_mut(name).expect("listed");
-                        if matches!(other, PushOutcome::NotUpdated(_)) {
+                        b.locked = matches!(other, PushOutcome::NotUpdated(_));
+                        if b.locked {
                             b.next_try = Instant::now() + git_poll;
                         }
                         set_land_state(

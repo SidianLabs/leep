@@ -13,6 +13,6 @@
 - **Fixed.** A push the remote took whose answer was lost is counted done
   once the remote ref reads the pushed commit, instead of failed.
 - **Fixed.** A remote ref held by a left-behind lock file gets its own
-  message and is tried again every `--git-poll`, for mirrored refs,
+  message and is tried again every `--git-poll` or at a poke, for mirrored refs,
   diverged branches and land branches alike, instead of being reported as
   a refusal with backoff.

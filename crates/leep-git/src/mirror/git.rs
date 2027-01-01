@@ -26,29 +26,47 @@ pub enum PushOutcome {
     Ok,
     Rejected(String),
     /// The remote could not lock the ref: a lock file was left there, not a
-    /// refusal ([`lock_left_behind`]). Holds the remote's own line.
+    /// refusal ([`lock_left_behind`]). Holds the remote's own words.
     NotUpdated(String),
     Failed(String),
 }
 
-/// The remote's own line when it could not write `git_ref` because a lock
+/// The remote's words when it could not write `git_ref` because a lock
 /// file was left there (a git process that crashed, or one still running).
-/// git's status line says `(failed to update ref)` for that and for races
-/// alike (the ref moved or appeared during the push, "is at X but expected
-/// Y", "reference already exists") and for a name clash; only the remote's
-/// `cannot lock ref` line tells them apart, so only a lock file counts.
-pub fn lock_left_behind(status: &str, stderr: &str, git_ref: &str) -> Option<String> {
+/// git's status line differs by version (see the test): 2.39 says
+/// `(failed to update ref)` for a lock, a race (the ref moved or appeared
+/// during the push) and a name clash alike; 2.52 and later say
+/// `(reference already exists)` for a lock and for a create that lost a
+/// race, and name the other races apart. A lock is what the remote's
+/// `cannot lock ref '<ref>': Unable to create '...lock': File exists.` line
+/// says, under any of those statuses. Without that line (2.52, for one,
+/// sends none) only `(reference already exists)` for a ref the mirror read as
+/// existing (`had`) is a lock: for a create it is a race, a refusal.
+pub fn lock_left_behind(status: &str, stderr: &str, git_ref: &str, had: bool) -> Option<String> {
     let s = status.trim();
     let s = s.strip_prefix("[remote rejected]").unwrap_or(s).trim();
-    if !matches!(s, "(failed to update ref)" | "(failed to lock)") {
+    let exists = s == "(reference already exists)";
+    let lock_status = exists
+        || matches!(
+            s,
+            "(failed to update ref)" | "(failed to update refs)" | "(failed to lock)"
+        );
+    if !lock_status {
         return None;
     }
     let want = format!("cannot lock ref '{git_ref}': Unable to create '");
-    stderr
+    let line = stderr
         .lines()
         .map(|l| l.trim().trim_start_matches("remote:").trim())
-        .find(|l| l.contains(&want) && l.ends_with(".lock': File exists."))
-        .map(String::from)
+        .find(|l| l.contains(&want) && l.ends_with(".lock': File exists."));
+    match line {
+        Some(l) => Some(l.to_string()),
+        None if exists && had => Some(format!(
+            "{s} for {git_ref}, which exists there (git's words for a lock file it \
+             could not create)"
+        )),
+        None => None,
+    }
 }
 
 /// The mirror's local bare repository and the remote it pushes to.
@@ -198,6 +216,7 @@ impl Remote {
         git_ref: &str,
         new: Option<ObjectId>,
         lease: Option<Option<ObjectId>>,
+        had: bool,
     ) -> Result<PushOutcome, String> {
         let spec = match new {
             Some(n) => format!("{n}:{git_ref}"),
@@ -224,7 +243,7 @@ impl Remote {
         Ok(match line {
             Some(l) if l.starts_with('!') => {
                 let why = l.split('\t').nth(2).unwrap_or("rejected").to_string();
-                match lock_left_behind(&why, &err, git_ref) {
+                match lock_left_behind(&why, &err, git_ref, had) {
                     Some(line) => PushOutcome::NotUpdated(line),
                     None if err.is_empty() => PushOutcome::Rejected(why),
                     None => PushOutcome::Rejected(format!("{why}: {}", last_line(&err))),
@@ -342,53 +361,126 @@ fn parse_ls_remote(
 mod tests {
     use super::*;
 
-    /// git 2.39's words: a lock file left on the remote, and the races and
-    /// the name clash that get the same status line.
+    /// What real git says (`git push --porcelain`, local bare remote) for a
+    /// lock file left on the remote and for what is not one: 2.39.5, 2.52.0
+    /// and 2.56.1. Each case: status, the remote's line (or none), whether
+    /// the ref existed, and whether it is a lock.
     #[test]
     fn only_a_lock_file_left_on_the_remote_is_not_updated() {
-        let status = "[remote rejected] (failed to update ref)";
         let lock = "remote: error: cannot lock ref 'refs/heads/main': Unable to create \
                     '/srv/r.git/./refs/heads/main.lock': File exists.        \n\
                     remote: \n\
                     remote: Another git process seems to be running in this repository, e.g.\n\
                     error: failed to push some refs to '/srv/r.git'\n";
+        let moved = "remote: error: cannot lock ref 'refs/heads/main': is at \
+                     683d5af02e2b437e781c6f00ce838dea55a6af7c but expected \
+                     71e71c7f5cf2288ac0bea70d7adbdc98dbcbaa47        \n";
+        let appeared =
+            "remote: error: cannot lock ref 'refs/heads/main': reference already exists\n";
+        let clash = "remote: error: cannot lock ref 'refs/heads/main': 'refs/heads/main/x' \
+                     exists; cannot create 'refs/heads/main'        \n";
+        let none = "error: failed to push some refs to '/srv/r.git'\n";
+        let rejected = "[remote rejected] (failed to update ref)";
+        let exists = "[remote rejected] (reference already exists)";
+        let cases: &[(&str, &str, &str, bool, bool)] = &[
+            // 2.39.5: one status for all; the line tells.
+            ("2.39 lock, update", rejected, lock, true, true),
+            ("2.39 lock, create", rejected, lock, false, true),
+            ("2.39 moved", rejected, moved, true, false),
+            ("2.39 appeared", rejected, appeared, false, false),
+            ("2.39 name clash", rejected, clash, false, false),
+            ("2.39 no line", rejected, none, true, false),
+            // 2.52.0: no line at all.
+            ("2.52 lock, update or delete", exists, none, true, true),
+            ("2.52 lock or race, create", exists, none, false, false),
+            (
+                "2.52 moved",
+                "[remote rejected] (incorrect old value provided)",
+                none,
+                true,
+                false,
+            ),
+            (
+                "2.52 name clash",
+                "[remote rejected] (refname conflict)",
+                none,
+                false,
+                false,
+            ),
+            // 2.56.1: the 2.52 statuses and the line again.
+            ("2.56 lock, update", exists, lock, true, true),
+            ("2.56 lock, create", exists, lock, false, true),
+            ("2.56 appeared", exists, appeared, false, false),
+            (
+                "2.56 moved",
+                "[remote rejected] (incorrect old value provided)",
+                moved,
+                true,
+                false,
+            ),
+            (
+                "2.56 name clash",
+                "[remote rejected] (refname conflict)",
+                clash,
+                false,
+                false,
+            ),
+            // A whole transaction that failed.
+            (
+                "transaction, lock",
+                "[remote rejected] (failed to update refs)",
+                lock,
+                true,
+                true,
+            ),
+            // Refusals, whatever the line says.
+            (
+                "hook",
+                "[remote rejected] (pre-receive hook declined)",
+                lock,
+                true,
+                false,
+            ),
+            (
+                "protected",
+                "[remote rejected] (protected branch hook declined)",
+                lock,
+                true,
+                false,
+            ),
+            (
+                "fast-forward",
+                "[rejected] (non-fast-forward)",
+                lock,
+                true,
+                false,
+            ),
+            ("lease", "[rejected] (stale info)", lock, true, false),
+            (
+                "hook words",
+                "[remote rejected] (failed to update ref because a hook said no)",
+                lock,
+                true,
+                false,
+            ),
+        ];
+        for (what, status, err, had, is_lock) in cases {
+            let got = lock_left_behind(status, err, "refs/heads/main", *had);
+            assert_eq!(got.is_some(), *is_lock, "{what}: {got:?}");
+        }
         assert_eq!(
-            lock_left_behind(status, lock, "refs/heads/main").as_deref(),
+            lock_left_behind(rejected, lock, "refs/heads/main", true).as_deref(),
             Some(
                 "error: cannot lock ref 'refs/heads/main': Unable to create \
                  '/srv/r.git/./refs/heads/main.lock': File exists."
             )
         );
         // Another ref's lock is not this ref's.
-        assert_eq!(lock_left_behind(status, lock, "refs/heads/ma"), None);
-        for err in [
-            "remote: error: cannot lock ref 'refs/heads/main': is at \
-             683d5af02e2b437e781c6f00ce838dea55a6af7c but expected \
-             71e71c7f5cf2288ac0bea70d7adbdc98dbcbaa47        \n",
-            "remote: error: cannot lock ref 'refs/heads/main': reference already exists        \n",
-            "remote: error: cannot lock ref 'refs/heads/main': 'refs/heads/main/x' exists; \
-             cannot create 'refs/heads/main'        \n",
-            "",
-        ] {
-            assert_eq!(
-                lock_left_behind(status, err, "refs/heads/main"),
-                None,
-                "{err}"
-            );
-        }
-        for status in [
-            "[remote rejected] (pre-receive hook declined)",
-            "[remote rejected] (protected branch hook declined)",
-            "[rejected] (non-fast-forward)",
-            "[rejected] (stale info)",
-            "[remote rejected] (failed to update ref because a hook said no)",
-        ] {
-            assert_eq!(
-                lock_left_behind(status, lock, "refs/heads/main"),
-                None,
-                "{status}"
-            );
-        }
+        assert_eq!(
+            lock_left_behind(rejected, lock, "refs/heads/ma", true),
+            None
+        );
+        assert_eq!(lock_left_behind(exists, lock, "refs/heads/ma", false), None);
     }
 
     /// An annotated tag counts as the commit it names; a lightweight tag and
