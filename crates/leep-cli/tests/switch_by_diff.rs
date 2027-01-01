@@ -85,12 +85,19 @@ impl Wc {
         fs::write(self.state_path(), serde_json::to_vec(v).unwrap()).unwrap();
     }
 
-    /// The record without file times, which differ between two copies.
+    /// The record without file times, which differ between two copies, or
+    /// the second each commit was left behind at, as the clock may pass to
+    /// the next second between the two copies' moves.
     fn record(&self) -> serde_json::Value {
         let mut v = self.state();
         if let Some(files) = v.get_mut("files").and_then(|f| f.as_object_mut()) {
             for f in files.values_mut() {
                 f.as_object_mut().unwrap().remove("mtime_ns");
+            }
+        }
+        if let Some(left) = v.get_mut("left_behind").and_then(|l| l.as_array_mut()) {
+            for e in left {
+                e.as_object_mut().unwrap().remove("timestamp");
             }
         }
         v
