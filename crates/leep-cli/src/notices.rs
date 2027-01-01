@@ -57,7 +57,7 @@ impl NoticeFocus {
     /// Narrow the command to `paths` (added to any named before). Nothing
     /// is narrowed by an empty list.
     pub fn about(&mut self, paths: impl IntoIterator<Item = String>) {
-        let mut paths = paths.into_iter().map(|p| norm(&p).to_string()).peekable();
+        let mut paths = paths.into_iter().map(|p| norm(&p)).peekable();
         if paths.peek().is_some() {
             self.paths.get_or_insert_with(Vec::new).extend(paths);
         }
@@ -195,12 +195,15 @@ pub fn key(n: &Notice) -> String {
     .to_string()
 }
 
-fn norm(p: &str) -> &str {
-    let p = p.trim_start_matches("./").trim_matches('/');
-    if p == "." {
-        ""
+/// A path as the server reads a declared one ([`declared_path`]):
+/// `./src/a/`, `src//a` and `/src/./a` are `src/a`. A form naming the
+/// root is `""`, which holds everything.
+fn norm(p: &str) -> String {
+    let d = leep_core::coord::declared_path(p);
+    if leep_core::path::normalize(&d).is_empty() {
+        String::new()
     } else {
-        p
+        d
     }
 }
 
@@ -208,6 +211,7 @@ fn norm(p: &str) -> &str {
 /// everything).
 fn related(a: &str, b: &str) -> bool {
     let (a, b) = (norm(a), norm(b));
+    let (a, b) = (a.as_str(), b.as_str());
     let under = |x: &str, dir: &str| {
         dir.is_empty() || x == dir || x.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
     };
@@ -681,6 +685,18 @@ mod tests {
         dup.untrusted.path = None;
         dup.untrusted.other_path = None;
         assert!(is_about(&dup, &["docs".into()]));
+        // Paths are read as the server reads declared ones.
+        for q in ["src//lib.rs", "./src/lib.rs/", "/src/./lib.rs", "src/"] {
+            assert!(is_about(&n, &[q.into()]), "{q}");
+        }
+        for q in [".", "/./", "./"] {
+            assert!(is_about(&n, &[q.into()]), "{q}");
+        }
+        let odd = notice("same_file", 1, "src", "src//lib.rs");
+        assert!(is_about(&odd, &["src/lib.rs".into()]));
+        let mut f = NoticeFocus::default();
+        f.about(["./src//a/".to_string()]);
+        assert_eq!(f.paths.as_deref(), Some(&["src/a".to_string()][..]));
         // An empty list narrows nothing.
         let mut f = NoticeFocus::default();
         f.about(Vec::<String>::new());

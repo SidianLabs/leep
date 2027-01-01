@@ -1440,31 +1440,34 @@ pub(super) fn review_guidance(ctx: &Ctx, e: CliError, target_ref: &str) -> CliEr
     let id = refused_changeset(e.message());
     let client = ctx.client.for_an_extra();
     let st = id.and_then(|id| client.review_status(&id, target_ref).ok());
-    let text = needs_review_text(e.message(), id, st.as_ref());
+    let text = needs_review_text(e.message(), id, st.as_ref(), ctx.json);
     e.with_guidance(text)
 }
 
 /// The guidance text of a `needs review` refusal: from the review status
 /// when there is one, every path still waiting with what it needs; else the
 /// server's first line without its `server:` prefix and HTTP status.
+/// Up to [`super::review::WAITING_LISTED`] of them unless `all`, then
+/// how many more wait.
 fn needs_review_text(
     message: &str,
     id: Option<ChangesetId>,
     st: Option<&ReviewStatusResponse>,
+    all: bool,
 ) -> String {
-    let waiting: Vec<(&'static str, String, String)> = st
-        .map(|st| {
-            st.paths
-                .iter()
-                .filter_map(|p| {
-                    let (state, why) = super::review::path_state(p);
-                    // The server's names, escaped, so a name cannot break a
-                    // row; the width is the escaped one.
-                    (state != "ok").then(|| (state, one_line(&why), one_line(p.path.as_str())))
-                })
-                .collect()
-        })
+    // The rows `review status` would show, chosen by the same function.
+    let (rows, more) = st
+        .map(|st| super::review::waiting_rows(st, all))
         .unwrap_or_default();
+    let waiting: Vec<(&'static str, String, String)> = rows
+        .into_iter()
+        .map(|p| {
+            let (state, why) = super::review::path_state(p);
+            // The server's names, escaped, so a name cannot break a row;
+            // the width is the escaped one.
+            (state, one_line(&why), one_line(p.path.as_str()))
+        })
+        .collect();
     match (id, st) {
         (Some(id), Some(st)) if !waiting.is_empty() => {
             let width = waiting
@@ -1479,6 +1482,10 @@ fn needs_review_text(
             );
             for (state, why, path) in waiting {
                 out.push_str(&format!("\n  {state:<8} {path:<width$}  {why}"));
+            }
+            if let Some(m) = more {
+                out.push('\n');
+                out.push_str(&m);
             }
             out
         }
@@ -1890,7 +1897,7 @@ mod tests {
         );
         // No status from the server: its words, without prefix and status.
         assert_eq!(
-            needs_review_text(&raw, Some(id), None),
+            needs_review_text(&raw, Some(id), None, false),
             format!("changeset {id} needs review: path a.rs needs approval from one of [rhea]")
         );
         assert_eq!(plain_server_text("server: x (y)"), "x (y)");
@@ -1924,7 +1931,7 @@ mod tests {
             origins: vec![],
         };
         assert_eq!(
-            needs_review_text(&raw, Some(id), Some(&st)),
+            needs_review_text(&raw, Some(id), Some(&st), false),
             format!(
                 "{} needs review before it can land on main:\n  \
                  PENDING  src/lib.rs  needs one of: rhea (from src/OWNERS, OWNERS)",
@@ -1940,7 +1947,7 @@ mod tests {
             ],
             ..st
         };
-        let text = needs_review_text(&raw, Some(id), Some(&st));
+        let text = needs_review_text(&raw, Some(id), Some(&st), false);
         let rows: Vec<&str> = text.lines().skip(1).collect();
         assert_eq!(rows.len(), 2, "{text:?}");
         assert!(
@@ -1954,6 +1961,57 @@ mod tests {
         assert!(
             !text.chars().any(|c| c != '\n' && c.is_control()),
             "{text:?}"
+        );
+        // A first land of a whole tree: ten rows, then the count and the
+        // command that lists every path; --json lists them all.
+        let st = ReviewStatusResponse {
+            paths: (0..116)
+                .map(|i| p(&format!("src/f{i:03}.rs"), "pending", &[]))
+                .collect(),
+            ..st
+        };
+        let text = needs_review_text(&raw, Some(id), Some(&st), false);
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(rows.len(), 11, "{text}");
+        assert_eq!(
+            rows[10],
+            format!(
+                "  ... and 106 more paths need review (`leep review status {} --ref main --all` \
+                 lists every path)",
+                short(id)
+            )
+        );
+        let all = needs_review_text(&raw, Some(id), Some(&st), true);
+        assert_eq!(all.lines().count(), 117, "{all}");
+        // The 50th rejected and the 80th that no owner can approve come
+        // first, as `review status` lists them.
+        let mut st = st;
+        st.paths[49].rule = "rejected".into();
+        st.paths[49].rejected_by = vec!["dan".into()];
+        st.paths[79].approvable = Some(false);
+        let text = needs_review_text(&raw, Some(id), Some(&st), false);
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        assert!(
+            rows[0].contains("REJECTED") && rows[0].contains("src/f049.rs"),
+            "{text}"
+        );
+        assert!(rows[1].contains("src/f079.rs"), "{text}");
+        assert!(rows[2].contains("src/f000.rs"), "{text}");
+        let status = super::super::review::status_lines_with(&st, None, &[], false);
+        let status_rows: Vec<&String> = status
+            .iter()
+            .filter(|l| l.starts_with("  PENDING") || l.starts_with("  REJECTED"))
+            .collect();
+        for (a, b) in rows[..10].iter().zip(&status_rows) {
+            assert_eq!(
+                a.split_whitespace().nth(1),
+                b.split_whitespace().nth(1),
+                "{text}"
+            );
+        }
+        assert!(
+            rows[10].starts_with("  ... and 106 more paths need review ("),
+            "{text}"
         );
     }
 
